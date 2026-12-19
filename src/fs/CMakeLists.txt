@@ -1,8 +1,9 @@
 # Sources for filesystem access (file and directory handling).
 set(DIGAMMA_FS_SOURCES)
 
-# Append new sources here, for example:
-# list(APPEND DIGAMMA_FS_SOURCES file.cpp)
+list(APPEND DIGAMMA_FS_SOURCES path.cpp)
+list(APPEND DIGAMMA_FS_SOURCES file_io.cpp)
+list(APPEND DIGAMMA_FS_SOURCES walk.cpp)
 
 if(NOT DIGAMMA_FS_SOURCES)
     # Keeps the OBJECT target valid while the directory is still empty.
