@@ -1,0 +1,18 @@
+# Sources for the core layer: shared primitives used by every other layer.
+set(DIGAMMA_CORE_SOURCES)
+
+# Append new sources here, for example:
+# list(APPEND DIGAMMA_CORE_SOURCES archive.cpp)
+
+if(NOT DIGAMMA_CORE_SOURCES)
+    # Keeps the OBJECT target valid while the directory is still empty.
+    set(DIGAMMA_CORE_PLACEHOLDER "${CMAKE_CURRENT_BINARY_DIR}/placeholder.cpp")
+    file(WRITE "${DIGAMMA_CORE_PLACEHOLDER}" "namespace digamma::core::detail { void placeholder() {} }\n")
+    list(APPEND DIGAMMA_CORE_SOURCES "${DIGAMMA_CORE_PLACEHOLDER}")
+endif()
+
+add_library(digamma_core_objects OBJECT ${DIGAMMA_CORE_SOURCES})
+target_include_directories(digamma_core_objects PRIVATE
+    "${PROJECT_SOURCE_DIR}/include"
+    "${DIGAMMA_GENERATED_DIR}")
+digamma_set_warnings(digamma_core_objects)

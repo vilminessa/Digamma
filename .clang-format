@@ -1,0 +1,10 @@
+BasedOnStyle: LLVM
+Standard: c++20
+IndentWidth: 4
+ContinuationIndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 120
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+PointerAlignment: Left

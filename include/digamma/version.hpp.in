@@ -1,0 +1,15 @@
+#pragma once
+
+// Generated from include/digamma/version.hpp.in by CMake.
+
+#define DIGAMMA_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define DIGAMMA_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define DIGAMMA_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define DIGAMMA_VERSION_STRING "@PROJECT_VERSION@"
+
+namespace digamma {
+
+inline constexpr char kProjectName[] = "Digamma";
+inline constexpr char kVersion[] = DIGAMMA_VERSION_STRING;
+
+}  // namespace digamma
