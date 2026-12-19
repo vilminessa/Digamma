@@ -1,0 +1,5 @@
+add_subdirectory(cli)
+add_subdirectory(format)
+add_subdirectory(codec)
+add_subdirectory(fs)
+add_subdirectory(util)
