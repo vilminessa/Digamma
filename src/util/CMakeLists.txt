@@ -1,5 +1,9 @@
 # Sources for shared utilities (strings, endian helpers, error handling).
-set(DIGAMMA_UTIL_SOURCES)
+set(DIGAMMA_UTIL_SOURCES
+    byte_io.cpp
+    crc32c.cpp
+    hex.cpp
+    varint.cpp)
 
 # Append new sources here, for example:
 # list(APPEND DIGAMMA_UTIL_SOURCES strings.cpp)
