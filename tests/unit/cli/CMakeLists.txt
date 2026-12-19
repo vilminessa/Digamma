@@ -1,0 +1,11 @@
+add_executable(digamma_args_test args_test.cpp)
+target_link_libraries(digamma_args_test PRIVATE digamma_core digamma_cli digamma_test_support)
+digamma_set_warnings(digamma_args_test)
+
+add_test(NAME unit.args COMMAND digamma_args_test)
+
+add_executable(digamma_cli_options_test cli_options_test.cpp)
+target_link_libraries(digamma_cli_options_test PRIVATE digamma_core digamma_cli digamma_test_support)
+digamma_set_warnings(digamma_cli_options_test)
+
+add_test(NAME unit.cli_options COMMAND digamma_cli_options_test)

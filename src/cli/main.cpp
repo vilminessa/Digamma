@@ -3,6 +3,7 @@
 #include "args.hpp"
 #include "digamma/status.hpp"
 #include "digamma/version.hpp"
+#include "output.hpp"
 
 int main(int argc, char** argv) {
     using digamma::cli::CommandKind;
@@ -27,12 +28,12 @@ int main(int argc, char** argv) {
     }
 
     if (!result.ok()) {
-        std::cerr << "dgm: error: " << result.message << '\n';
+        digamma::cli::print_error(std::cerr, result.message);
         return digamma::to_int(ExitCode::kUsage);
     }
 
     if (result.args.command == CommandKind::kNone) {
-        std::cerr << "dgm: error: no command given\n";
+        digamma::cli::print_error(std::cerr, "no command given");
         digamma::cli::print_help(std::cerr);
         return digamma::to_int(ExitCode::kUsage);
     }

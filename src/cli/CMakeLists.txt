@@ -1,5 +1,5 @@
 # Command-line front end: argument parsing plus the `dgm` executable.
-add_library(digamma_cli OBJECT args.cpp)
+add_library(digamma_cli OBJECT args.cpp output.cpp)
 target_include_directories(digamma_cli PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(digamma_cli PRIVATE
