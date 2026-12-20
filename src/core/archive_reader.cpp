@@ -111,9 +111,12 @@ struct ChunkData {
 };
 
 // Reads one chunk at `offset`, validating the header, the stored payload CRC,
-// the padding and (when compressed) the codec frame.
+// the padding and (when compressed) the codec frame. `config` carries the
+// codec parameters from the TOC codec table (DGLZ v1 defaults when unknown,
+// e.g. for the TOC chunk itself, whose table is inside it).
 Result<ChunkData> read_chunk_at(std::ifstream& stream, std::uint64_t file_size, std::uint64_t offset,
-                                bool allow_compression) {
+                                bool allow_compression,
+                                const codec::dglz::Config& config = codec::dglz::Config{}) {
     if (offset > file_size || file_size - offset < format::kChunkHeaderSize) {
         return {CoreError::kFormatError, "chunk header out of range"};
     }
@@ -189,7 +192,8 @@ Result<ChunkData> read_chunk_at(std::ifstream& stream, std::uint64_t file_size, 
         return {CoreError::kCodecError, "unknown chunk codec"};
     }
     const codec::dglz::Result decompressed = codec::dglz::decompress_with(
-        static_cast<std::uint8_t>(codec_id), std::span<const std::byte>(stored).subspan(6), uncompressed_size);
+        static_cast<std::uint8_t>(codec_id), std::span<const std::byte>(stored).subspan(6), uncompressed_size,
+        config);
     if (!decompressed.ok()) {
         return codec_status(decompressed.status, "decompress chunk");
     }
@@ -198,6 +202,7 @@ Result<ChunkData> read_chunk_at(std::ifstream& stream, std::uint64_t file_size, 
 }
 
 Result<void> validate_blocks(OpenedArchive& archive, std::uint64_t content_start) {
+    archive.checksum_supported.assign(archive.blocks.size(), true);
     std::uint64_t previous_end = content_start;
     for (std::uint64_t index = 0; index < archive.blocks.size(); ++index) {
         const format::BlockIndexEntry& entry = archive.blocks[static_cast<std::size_t>(index)];
@@ -238,6 +243,9 @@ Result<void> validate_blocks(OpenedArchive& archive, std::uint64_t content_start
                 return {CoreError::kFormatError, "checksum flag without an algorithm in block " +
                                                      std::to_string(index)};
             }
+            // Only CRC32C is implemented; 2..4 are reserved in v1 and unknown
+            // values are treated the same way (FORMAT.md §12).
+            archive.checksum_supported[static_cast<std::size_t>(index)] = entry.checksum_alg == 1;
         }
         previous_end = entry.offset + format::kBlockHeaderSize + entry.compressed_size;
     }
@@ -254,8 +262,36 @@ Result<void> validate_blocks(OpenedArchive& archive, std::uint64_t content_start
     return {};
 }
 
-std::int64_t add_saturating(std::int64_t left, std::int64_t right) noexcept {
-    if (right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) {
+// Reads the DGLZ parameters from the TOC codec table (FORMAT.md §8.3). The
+// table is authoritative for decoding; when it has no DGLZ entry the codec v1
+// defaults are used. Only codecs that are actually used fail later; an unknown
+// id in the table is allowed here.
+Result<void> configure_codecs(OpenedArchive& archive) {
+    archive.dglz_params = codec::dglz::CodecParams{};
+    archive.dglz_config = codec::dglz::Config{};
+    archive.has_dglz_params = false;
+
+    for (const format::CodecInfo& codec : archive.toc.codecs) {
+        if (codec.codec_id != format::kCodecDglz) {
+            continue;
+        }
+        codec::dglz::CodecParams params;
+        const codec::dglz::Status status = codec::dglz::decode_params(codec.params, params);
+        if (status != codec::dglz::Status::kOk) {
+            return codec_status(status, "DGLZ codec table entry");
+        }
+        archive.dglz_params = params;
+        archive.has_dglz_params = true;
+        archive.dglz_config.lanes = params.lanes;
+        archive.dglz_config.segment_shift = params.segment_shift;
+        // window 0 means "no extra limit": use the codec's physical maximum.
+        archive.dglz_config.max_window =
+            params.window == 0 ? codec::dglz::Config{}.max_window : params.window;
+    }
+    return {};
+}
+
+std::int64_t add_saturating(std::int64_t left, std::int64_t right) noexcept {    if (right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) {
         return std::numeric_limits<std::int64_t>::max();
     }
     if (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right) {
@@ -316,27 +352,10 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
     }
 
     std::uint64_t content_start = format::kFileHeaderSize;
-    if (archive.header.has_meta()) {
-        const Result<ChunkData> meta =
-            read_chunk_at(archive.stream, archive.file_size, format::kFileHeaderSize, true);
-        if (!meta.ok()) {
-            return meta.status();
-        }
-        if (meta.value().header.type != format::kChunkMeta) {
-            return {CoreError::kFormatError, "META chunk expected at header_size"};
-        }
-        if (meta.value().header.version != 1) {
-            return {CoreError::kFormatError, "unsupported META version"};
-        }
-        const format::Result<format::MetaInfo> decoded = format::decode_meta(meta.value().payload);
-        if (!decoded.ok()) {
-            return format_status(decoded.error(), "META");
-        }
-        archive.meta = decoded.value();
-        archive.has_meta = true;
-        content_start = meta.value().next_offset;
-    }
 
+    // TOC first: it carries the codec table that parameterises every later
+    // payload. The TOC chunk itself can only be decoded with the defaults
+    // (a compressed TOC cannot describe its own codec parameters).
     const Result<ChunkData> toc_chunk =
         read_chunk_at(archive.stream, archive.file_size, archive.footer.toc_offset, true);
     if (!toc_chunk.ok()) {
@@ -359,6 +378,33 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
         archive.toc = toc.value();
     }
     std::uint64_t tail_cursor = toc_chunk.value().next_offset;
+
+    if (const Result<void> codecs = configure_codecs(archive); !codecs.ok()) {
+        return codecs.status();
+    }
+
+    // META sits right after the header; it may be compressed with parameters
+    // from the TOC table, so it is decoded once the table is known.
+    if (archive.header.has_meta()) {
+        const Result<ChunkData> meta = read_chunk_at(archive.stream, archive.file_size,
+                                                    format::kFileHeaderSize, true, archive.dglz_config);
+        if (!meta.ok()) {
+            return meta.status();
+        }
+        if (meta.value().header.type != format::kChunkMeta) {
+            return {CoreError::kFormatError, "META chunk expected at header_size"};
+        }
+        if (meta.value().header.version != 1) {
+            return {CoreError::kFormatError, "unsupported META version"};
+        }
+        const format::Result<format::MetaInfo> decoded = format::decode_meta(meta.value().payload);
+        if (!decoded.ok()) {
+            return format_status(decoded.error(), "META");
+        }
+        archive.meta = decoded.value();
+        archive.has_meta = true;
+        content_start = meta.value().next_offset;
+    }
 
     if (archive.footer.blkx_offset != format::kNoOffset) {
         if (archive.footer.blkx_offset < tail_cursor) {
@@ -403,8 +449,9 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
         if (archive.footer.pathx_offset < tail_cursor) {
             return {CoreError::kFormatError, "PATHX overlaps the previous chunk"};
         }
-        const Result<ChunkData> pathx =
-            read_chunk_at(archive.stream, archive.file_size, archive.footer.pathx_offset, true);
+        const Result<ChunkData> pathx = read_chunk_at(archive.stream, archive.file_size,
+                                                     archive.footer.pathx_offset, true,
+                                                     archive.dglz_config);
         if (!pathx.ok()) {
             return pathx.status();
         }
@@ -449,7 +496,8 @@ Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t 
         }
         data = std::move(payload);
     } else if (entry.codec_id == format::kCodecDglz) {
-        const codec::dglz::Result decompressed = codec::dglz::decompress(payload, entry.uncompressed_size);
+        const codec::dglz::Result decompressed =
+            codec::dglz::decompress(payload, entry.uncompressed_size, archive.dglz_config);
         if (!decompressed.ok()) {
             return codec_status(decompressed.status, "decompress block " + std::to_string(index));
         }

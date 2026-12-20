@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "digamma/codec/dglz/dglz.hpp"
+#include "digamma/codec/dglz/params.hpp"
 #include "digamma/core/reader.hpp"
 #include "digamma/core/writer.hpp"
 #include "digamma/format/constants.hpp"
@@ -527,4 +529,128 @@ TEST(cancellation_writer) {
         ++children;
     }
     REQUIRE_EQ(children, std::size_t{1});
+}
+
+TEST(dglz_parameters_from_codec_table) {
+    struct Case {
+        std::uint8_t lanes;
+        std::uint8_t segment_shift;
+    };
+    const std::array<Case, 3> cases{Case{1, 16}, Case{32, 16}, Case{8, 0}};
+    for (const Case& item : cases) {
+        TempTree tree;
+        const std::vector<std::byte> data = pattern_bytes(100 * 1024);
+
+        digamma::codec::dglz::Config config;
+        config.lanes = item.lanes;
+        config.segment_shift = item.segment_shift;
+        digamma::codec::dglz::CodecParams params;
+        params.lanes = item.lanes;
+        params.segment_shift = item.segment_shift;
+        const std::vector<std::byte> table_params = digamma::codec::dglz::encode_params(params);
+
+        const std::filesystem::path archive = tree.root() / "params.v6";
+        write_file(archive, build_dglz_archive(data, config, table_params));
+
+        ExtractOptions extract;
+        extract.out_dir = tree.root() / "out";
+        REQUIRE(extract_archive(archive, extract).ok());
+        REQUIRE(read_file(extract.out_dir / "data.bin") == data);
+        REQUIRE(test_archive(archive).ok());
+
+        const Result<ArchiveInfo> info = inspect_archive(archive);
+        REQUIRE(info.ok());
+        REQUIRE_EQ(info.value().codecs.size(), std::size_t{1});
+        REQUIRE_EQ(info.value().codecs[0].version, std::uint8_t{1});
+    }
+}
+
+TEST(dglz_defaults_without_codec_table) {
+    TempTree tree;
+    const std::vector<std::byte> data = pattern_bytes(80 * 1024);
+    const std::filesystem::path archive = tree.root() / "defaults.v6";
+    write_file(archive, build_dglz_archive(data, digamma::codec::dglz::Config{}, {}));
+
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    REQUIRE(extract_archive(archive, extract).ok());
+    REQUIRE(read_file(extract.out_dir / "data.bin") == data);
+    REQUIRE(test_archive(archive).ok());
+}
+
+TEST(dglz_parameter_mismatch_is_rejected) {
+    TempTree tree;
+    const std::vector<std::byte> data = pattern_bytes(100 * 1024);
+    digamma::codec::dglz::CodecParams params;
+    params.lanes = 1;  // the payload was encoded with the default 8 lanes
+    const std::filesystem::path archive = tree.root() / "mismatch.v6";
+    write_file(archive, build_dglz_archive(data, digamma::codec::dglz::Config{},
+                                           digamma::codec::dglz::encode_params(params)));
+
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    const Result<void> result = extract_archive(archive, extract);
+    REQUIRE(!result.ok());
+    REQUIRE_EQ(result.error(), CoreError::kCodecError);
+}
+
+TEST(dglz_invalid_codec_table_params_are_rejected) {
+    TempTree tree;
+    const std::vector<std::byte> data = pattern_bytes(64 * 1024);
+    const std::vector<std::byte> garbage{std::byte{1}, std::byte{2}};
+    const std::filesystem::path archive = tree.root() / "garbage.v6";
+    write_file(archive, build_dglz_archive(data, digamma::codec::dglz::Config{}, garbage));
+
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    const Result<void> result = extract_archive(archive, extract);
+    REQUIRE(!result.ok());
+    REQUIRE_EQ(result.error(), CoreError::kCodecError);
+}
+
+TEST(unsupported_checksum_policy) {
+    TempTree tree;
+    const std::vector<std::byte> data = random_bytes(512 * 1024, 13);
+    tree.write_bytes("data/random.bin", data);
+    const std::filesystem::path source = tree.root() / "data";
+    const std::filesystem::path archive = tree.root() / "a.v6";
+    AddOptions add;
+    add.block_size = 256u * 1024u;
+    const std::array<std::filesystem::path, 1> items{source};
+    REQUIRE(create_archive(archive, items, add).ok());
+    patch_block_checksum_alg(archive, 0, 4);  // reserved BLAKE3-32
+
+    // `l`: structures only, the payload is not touched.
+    REQUIRE(list_archive(archive).ok());
+
+    // Default extract: succeeds with a warning in the status message.
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    const Result<void> extracted = extract_archive(archive, extract);
+    REQUIRE(extracted.ok());
+    REQUIRE(!extracted.status().message().empty());
+    REQUIRE(read_file(extract.out_dir / "data/random.bin") == data);
+
+    // Strict extract: the unverifiable block is an error.
+    ExtractOptions strict = extract;
+    strict.out_dir = tree.root() / "strict";
+    strict.strict_checksums = true;
+    const Result<void> refused = extract_archive(archive, strict);
+    REQUIRE(!refused.ok());
+    REQUIRE_EQ(refused.error(), CoreError::kUnsupportedEntry);
+
+    // `t` counts the block as unverified.
+    const Result<TestReport> report = test_archive_report(archive);
+    REQUIRE(report.ok());
+    REQUIRE_EQ(report.value().blocks_unverified, std::uint64_t{1});
+    REQUIRE_EQ(report.value().blocks_checked, std::uint64_t{1});
+    REQUIRE_EQ(report.value().bytes_checked, std::uint64_t{256 * 1024});
+    REQUIRE(!report.value().checksums_complete);
+
+    // Strict `t`: error instead of a silent skip.
+    TestOptions strict_test;
+    strict_test.strict_checksums = true;
+    const Result<void> failed = test_archive(archive, strict_test);
+    REQUIRE(!failed.ok());
+    REQUIRE_EQ(failed.error(), CoreError::kUnsupportedEntry);
 }

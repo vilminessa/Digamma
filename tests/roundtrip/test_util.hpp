@@ -6,6 +6,7 @@
 // need the block index use the lower-level format primitives).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,8 @@
 #include <string_view>
 #include <vector>
 
+#include "digamma/codec/dglz/dglz.hpp"
+#include "digamma/codec/dglz/params.hpp"
 #include "digamma/format/block.hpp"
 #include "digamma/format/chunk.hpp"
 #include "digamma/format/constants.hpp"
@@ -24,6 +27,8 @@
 #include "digamma/format/footer.hpp"
 #include "digamma/format/toc.hpp"
 #include "digamma/fs/path.hpp"
+#include "digamma/util/byte_io.hpp"
+#include "digamma/util/crc32c.hpp"
 #include "test.hpp"
 
 namespace roundtrip_test {
@@ -235,6 +240,133 @@ inline const digamma::format::TocEntry* find_entry(const digamma::format::Toc& t
         }
     }
     return nullptr;
+}
+
+// Builds a minimal one-file, one-block DGLZ archive by hand, so tests can use
+// codec parameters the writer never exposes. `table_params` is the raw params
+// blob of the TOC codec table entry; empty means "no table entry" (the reader
+// then uses the DGLZ v1 defaults).
+inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data,
+                                                const digamma::codec::dglz::Config& encode_config,
+                                                std::span<const std::byte> table_params) {
+    using namespace digamma::format;
+
+    const digamma::codec::dglz::Result compressed = digamma::codec::dglz::compress(data, encode_config);
+    REQUIRE(compressed.ok());
+    const std::vector<std::byte>& payload = compressed.bytes;
+    const std::uint32_t checksum = digamma::util::crc32c(data);
+
+    const std::uint64_t block_start = align_up(kFileHeaderSize, kDefaultBlockAlignment);
+
+    BlockHeader block;
+    block.block_index = 0;
+    block.compressed_size = static_cast<std::uint32_t>(payload.size());
+    block.uncompressed_size = static_cast<std::uint32_t>(data.size());
+    block.codec_id = kCodecDglz;
+    block.flags = kBlkfCompressed | kBlkfChecksum;
+    block.payload_checksum = checksum;
+    std::array<std::byte, kBlockHeaderSize> block_header{};
+    REQUIRE_EQ(encode_block_header(block, block_header), FormatError::kOk);
+
+    BlockIndexEntry index;
+    index.offset = block_start;
+    index.compressed_size = block.compressed_size;
+    index.uncompressed_size = block.uncompressed_size;
+    index.codec_id = kCodecDglz;
+    index.flags = block.flags;
+    index.checksum_alg = 1;
+    index.checksum = checksum;
+    const std::array<BlockIndexEntry, 1> index_array{index};
+    const std::vector<std::byte> blkx_payload = encode_block_index(index_array);
+
+    Toc toc;
+    toc.toc_flags = kTocfNamesUtf8;
+    if (!table_params.empty()) {
+        CodecInfo codec;
+        codec.codec_id = kCodecDglz;
+        codec.name = bytes_of("dglz");
+        codec.params.assign(table_params.begin(), table_params.end());
+        toc.codecs.push_back(std::move(codec));
+    }
+    TocEntry entry;
+    entry.type = EntryType::kFile;
+    entry.name = bytes_of("data.bin");
+    entry.size = data.size();
+    entry.extents = std::vector<Extent>{Extent{0, 0, data.size()}};
+    toc.entries.push_back(std::move(entry));
+
+    const digamma::format::Result<std::vector<std::byte>> toc_payload = encode_toc(toc);
+    REQUIRE(toc_payload.ok());
+    const std::vector<std::byte> toc_chunk = build_store_chunk(kChunkToc, 1, toc_payload.value());
+    const std::vector<std::byte> blkx_chunk = build_store_chunk(kChunkBlkx, 1, blkx_payload);
+
+    const std::uint64_t after_block = block_start + kBlockHeaderSize + payload.size();
+    const std::uint64_t toc_offset = align_up(after_block, 8);
+    const std::uint64_t blkx_offset = toc_offset + toc_chunk.size();
+    const std::uint64_t footer_offset = blkx_offset + blkx_chunk.size();
+    const std::uint64_t archive_size = footer_offset + kFooterSize;
+
+    FileHeader header;
+    header.flags_optional = kHdrfNamesUtf8 | kHdrfSolid | kHdrfBlkx;
+    header.toc_offset = toc_offset;
+    header.blkx_offset = blkx_offset;
+    header.pathx_offset = kNoOffset;
+    header.total_size_original = data.size();
+    header.total_size_payload = payload.size();
+    header.block_count = 1;
+    header.entry_count = 1;
+    header.block_alignment = kDefaultBlockAlignment;
+    header.default_block_size = kDefaultBlockSize;
+    std::array<std::byte, kFileHeaderSize> header_bytes{};
+    REQUIRE_EQ(encode_file_header(header, header_bytes), FormatError::kOk);
+
+    Footer footer;
+    footer.archive_size = archive_size;
+    footer.toc_offset = toc_offset;
+    footer.blkx_offset = blkx_offset;
+    footer.pathx_offset = kNoOffset;
+    footer.toc_size = static_cast<std::uint32_t>(toc_payload.value().size());
+    footer.blkx_size = static_cast<std::uint32_t>(blkx_payload.size());
+    footer.pathx_size = 0;
+    std::array<std::byte, kFooterSize> footer_bytes{};
+    REQUIRE_EQ(encode_footer(footer, footer_bytes), FormatError::kOk);
+
+    std::vector<std::byte> archive(static_cast<std::size_t>(archive_size), std::byte{0});
+    const auto put = [&archive](std::uint64_t offset, std::span<const std::byte> bytes) {
+        std::copy(bytes.begin(), bytes.end(),
+                  archive.begin() + static_cast<std::ptrdiff_t>(offset));
+    };
+    put(0, header_bytes);
+    put(block_start, block_header);
+    put(block_start + kBlockHeaderSize, payload);
+    put(toc_offset, toc_chunk);
+    put(blkx_offset, blkx_chunk);
+    put(footer_offset, footer_bytes);
+    return archive;
+}
+
+// Rewrites one BLKX record's checksum_alg and refreshes the BLKX chunk CRC,
+// simulating an archive written with a reserved checksum algorithm.
+inline void patch_block_checksum_alg(const std::filesystem::path& archive,
+                                     std::uint64_t block_index, std::uint32_t algorithm) {
+    const InspectedArchive inspected = inspect_container(archive);
+    REQUIRE(block_index < inspected.blocks.size());
+    REQUIRE(inspected.footer.blkx_offset != digamma::format::kNoOffset);
+
+    std::vector<std::byte> bytes = read_file(archive);
+    const std::uint64_t blkx_offset = inspected.footer.blkx_offset;
+    const std::uint64_t payload_offset = blkx_offset + digamma::format::kChunkHeaderSize;
+    const std::uint64_t payload_size = inspected.footer.blkx_size;
+    REQUIRE((block_index + 1) * digamma::format::kBlockIndexEntrySize <= payload_size);
+
+    digamma::util::store_u32_le(
+        bytes.data() + static_cast<std::size_t>(payload_offset) +
+            static_cast<std::size_t>(block_index) * digamma::format::kBlockIndexEntrySize + 0x14,
+        algorithm);
+    const std::uint32_t crc = digamma::util::crc32c(std::span<const std::byte>(bytes).subspan(
+        static_cast<std::size_t>(payload_offset), static_cast<std::size_t>(payload_size)));
+    digamma::util::store_u32_le(bytes.data() + static_cast<std::size_t>(blkx_offset) + 0x18, crc);
+    write_file(archive, bytes);
 }
 
 }  // namespace roundtrip_test

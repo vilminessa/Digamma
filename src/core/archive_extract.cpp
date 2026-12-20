@@ -233,6 +233,8 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
     ProgressReporter progress(options, archive.toc.entries.size(), bytes_total);
     std::vector<std::pair<std::filesystem::path, std::int64_t>> directory_times;
     std::vector<std::string> skipped;
+    std::vector<std::uint64_t> unverified_blocks;
+    std::vector<bool> unverified_seen(archive.blocks.size(), false);
 
     for (std::size_t index = 0; index < archive.toc.entries.size(); ++index) {
         if (detail::is_cancelled(options.cancel)) {
@@ -375,6 +377,19 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
                     std::uint64_t written = 0;
                     if (entry.extents) {
                         for (const format::Extent& extent : *entry.extents) {
+                            if (!archive.checksum_supported[static_cast<std::size_t>(extent.block)]) {
+                                const std::string algorithm = std::to_string(
+                                    archive.blocks[static_cast<std::size_t>(extent.block)].checksum_alg);
+                                if (options.strict_checksums) {
+                                    return {CoreError::kUnsupportedEntry,
+                                            "block " + std::to_string(extent.block) + ": checksum algorithm " +
+                                                algorithm + " is not supported"};
+                                }
+                                if (!unverified_seen[static_cast<std::size_t>(extent.block)]) {
+                                    unverified_seen[static_cast<std::size_t>(extent.block)] = true;
+                                    unverified_blocks.push_back(extent.block);
+                                }
+                            }
                             const Result<std::span<const std::byte>> block = cache.get(extent.block);
                             if (!block.ok()) {
                                 return block.status();
@@ -435,26 +450,47 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
 
     progress.final_event();
 
-    if (!skipped.empty()) {
-        std::string message = std::to_string(skipped.size()) +
-                              (skipped.size() == 1 ? " entry skipped" : " entries skipped") +
-                              " (destination exists): ";
+    if (!skipped.empty() || !unverified_blocks.empty()) {
+        std::string message;
         constexpr std::size_t kMaxListed = 8;
-        for (std::size_t index = 0; index < skipped.size() && index < kMaxListed; ++index) {
-            if (index > 0) {
-                message += ", ";
+        if (!skipped.empty()) {
+            message = std::to_string(skipped.size()) +
+                      (skipped.size() == 1 ? " entry skipped" : " entries skipped") +
+                      " (destination exists): ";
+            for (std::size_t index = 0; index < skipped.size() && index < kMaxListed; ++index) {
+                if (index > 0) {
+                    message += ", ";
+                }
+                message += skipped[index];
             }
-            message += skipped[index];
+            if (skipped.size() > kMaxListed) {
+                message += ", ...";
+            }
         }
-        if (skipped.size() > kMaxListed) {
-            message += ", ...";
+        if (!unverified_blocks.empty()) {
+            if (!message.empty()) {
+                message += "; ";
+            }
+            message += std::to_string(unverified_blocks.size()) +
+                       (unverified_blocks.size() == 1 ? " block not verified" : " blocks not verified") +
+                       " (unsupported checksum algorithm): ";
+            for (std::size_t index = 0; index < unverified_blocks.size() && index < kMaxListed; ++index) {
+                if (index > 0) {
+                    message += ", ";
+                }
+                message += std::to_string(unverified_blocks[index]);
+            }
+            if (unverified_blocks.size() > kMaxListed) {
+                message += ", ...";
+            }
         }
         return Result<void>(Status(CoreError::kOk, std::move(message)));
     }
     return {};
 }
 
-Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) {
+Result<TestReport> test_archive_report(const std::filesystem::path& archive_path,
+                                       const TestOptions& options) {
     Result<OpenedArchive> opened = detail::open_archive(archive_path);
     if (!opened.ok()) {
         return opened.status();
@@ -466,14 +502,32 @@ Result<void> test_archive(const std::filesystem::path& archive_path, const TestO
         bytes_total += block.uncompressed_size;
     }
 
+    TestReport report;
     std::uint64_t bytes_done = 0;
     for (std::uint64_t index = 0; index < archive.blocks.size(); ++index) {
         if (detail::is_cancelled(options.cancel)) {
             return {CoreError::kInterrupted, "integrity check cancelled"};
         }
+        const bool supported = archive.checksum_supported[static_cast<std::size_t>(index)];
+        if (!supported) {
+            ++report.blocks_unverified;
+            report.checksums_complete = false;
+            if (options.strict_checksums) {
+                return {CoreError::kUnsupportedEntry,
+                        "block " + std::to_string(index) + ": checksum algorithm " +
+                            std::to_string(archive.blocks[static_cast<std::size_t>(index)].checksum_alg) +
+                            " is not supported"};
+            }
+        }
+        // Unverified blocks are still decoded: the codec payload itself must
+        // be valid even when its checksum cannot be checked.
         const Result<std::vector<std::byte>> block = detail::load_block(archive, index);
         if (!block.ok()) {
             return block.status();
+        }
+        if (supported) {
+            ++report.blocks_checked;
+            report.bytes_checked += block.value().size();
         }
         bytes_done += block.value().size();
 
@@ -485,6 +539,19 @@ Result<void> test_archive(const std::filesystem::path& archive_path, const TestO
         event.bytes_total = bytes_total;
         event.block_index = index;
         detail::report_progress(options.progress, event);
+    }
+    return report;
+}
+
+Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) {
+    const Result<TestReport> report = test_archive_report(archive_path, options);
+    if (!report.ok()) {
+        return report.status();
+    }
+    if (!report.value().checksums_complete) {
+        return Result<void>(Status(CoreError::kOk,
+                                   std::to_string(report.value().blocks_unverified) +
+                                       " block(s) not verified (unsupported checksum algorithm)"));
     }
     return {};
 }

@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/dglz/dglz.hpp"
+#include "digamma/codec/dglz/params.hpp"
 #include "digamma/core/errors.hpp"
 #include "digamma/core/progress.hpp"
 #include "digamma/format/block.hpp"
@@ -34,6 +36,14 @@ struct OpenedArchive {
     std::vector<format::BlockIndexEntry> blocks;
     format::MetaInfo meta;
     bool has_meta = false;
+    // DGLZ decoder settings taken from the TOC codec table (FORMAT.md §8.3).
+    // Without a table entry these are the DGLZ v1 defaults.
+    codec::dglz::CodecParams dglz_params;
+    codec::dglz::Config dglz_config;
+    bool has_dglz_params = false;
+    // Per block: false when BLKF_CHECKSUM is set but checksum_alg is not
+    // implemented in this build (algorithms 2..4 are reserved in v1).
+    std::vector<bool> checksum_supported;
 };
 
 // Validates the header, locates the footer, decodes META (if present), TOC,

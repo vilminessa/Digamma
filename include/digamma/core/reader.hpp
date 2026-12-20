@@ -29,7 +29,8 @@ struct EntryInfo {
 };
 
 // Reads the header, footer, TOC and block index and returns one record per
-// TOC entry in archive order. Block payloads are not read.
+// TOC entry in archive order. Block payloads are not read (verification level
+// `l`, FORMAT.md §12.1): only structures are checked.
 [[nodiscard]] Result<std::vector<EntryInfo>> list_archive(const std::filesystem::path& archive);
 
 // What to do when the destination already exists during extraction.
@@ -57,6 +58,11 @@ struct ExtractOptions {
     // stops with CoreError::kInterrupted; files are only published atomically,
     // so the output directory never contains a partial file.
     std::atomic_bool* cancel = nullptr;
+    // false (default): blocks whose BLKF_CHECKSUM algorithm this build cannot
+    // verify (reserved algorithms 2..4) are extracted anyway and the result
+    // message carries a warning. true: such a block is an error
+    // (kUnsupportedEntry).
+    bool strict_checksums = false;
 };
 
 // Extracts every selected TOC entry below options.out_dir.
@@ -72,21 +78,47 @@ struct ExtractOptions {
 // effort. File mtimes are restored best effort too. Symlink / hardlink /
 // special entries are rejected with kUnsupportedEntry.
 //
-// On success with OverwriteMode::kSkip the returned status is ok but carries a
-// warning message listing the skipped destinations (status().message()).
+// On success with OverwriteMode::kSkip or with blocks whose checksum could not
+// be verified, the returned status is ok but carries a warning message
+// (status().message()), never an error.
 //
-// Blocks are decompressed on demand with a one-block cache; the whole archive
-// is never held in memory.
+// Blocks are decompressed on demand with a one-block cache and verified as
+// they are extracted (FORMAT.md §12.1); the whole archive is never held in
+// memory. DGLZ parameters come from the TOC codec table.
 [[nodiscard]] Result<void> extract_archive(const std::filesystem::path& archive, const ExtractOptions& options);
 
 struct TestOptions {
     std::function<void(const ProgressEvent&)> progress;
     std::atomic_bool* cancel = nullptr;
+    // See ExtractOptions::strict_checksums.
+    bool strict_checksums = false;
 };
 
-// Decompresses every block and verifies its checksum. A mismatch is reported
-// with the block index in the message.
-[[nodiscard]] Result<void> test_archive(const std::filesystem::path& archive, const TestOptions& options = {});
+// Summary of one integrity check (`t`).
+struct TestReport {
+    // Blocks decoded whose payload checksum was verified (or that carry no
+    // checksum at all).
+    std::uint64_t blocks_checked = 0;
+    // Blocks with BLKF_CHECKSUM whose algorithm is not implemented in this
+    // build: they were decoded to validate the codec, but not checksummed.
+    std::uint64_t blocks_unverified = 0;
+    // Uncompressed bytes of blocks_checked.
+    std::uint64_t bytes_checked = 0;
+    // False when at least one block could not be verified.
+    bool checksums_complete = true;
+};
+
+// Decompresses every block and verifies its checksum (verification level `t`:
+// structures plus every decodable payload). A mismatch is reported with the
+// block index in the message. Unsupported checksum algorithms are counted in
+// the report unless options.strict_checksums turns them into kUnsupportedEntry.
+[[nodiscard]] Result<TestReport> test_archive_report(const std::filesystem::path& archive,
+                                                     const TestOptions& options = {});
+
+// Convenience wrapper around test_archive_report() for callers that only need
+// pass/fail.
+[[nodiscard]] Result<void> test_archive(const std::filesystem::path& archive,
+                                       const TestOptions& options = {});
 
 // One entry of the TOC codec table.
 struct CodecSummary {
