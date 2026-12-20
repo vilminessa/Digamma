@@ -1,6 +1,7 @@
 # DGLZ codec: the LZ token streams compressed with rANS, assembled into the
 # block payload defined by docs/DGLZ.md.
 set(DIGAMMA_CODEC_DGLZ_SOURCES
+    backend.cpp
     dglz.cpp
     params.cpp)
 

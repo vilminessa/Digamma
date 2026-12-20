@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <optional>
 #include <span>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "digamma/codec/byte_io.hpp"
+#include "digamma/codec/dglz/backend.hpp"
 #include "digamma/codec/lz/decoder.hpp"
 #include "digamma/codec/lz/encoder.hpp"
 #include "digamma/codec/rans/codec.hpp"
@@ -222,7 +224,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
 }
 
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
-                                 std::uint32_t lanes, std::uint32_t max_block_size, TokenBlock& out) {
+                                 std::uint32_t lanes, std::uint32_t max_block_size,
+                                 RansBackend* rans_backend, std::uint32_t min_accel_payload,
+                                 std::uint64_t min_accel_raw, TokenBlock& out) {
     if (expected_size == 0 || max_block_size == 0 || expected_size > max_block_size) {
         return Status::kInvalid;
     }
@@ -247,7 +251,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     std::size_t cursor = lz::kLzHeaderSize;
 
     std::array<rans::FrequencyTable, kStreamCount> tables{};
-    std::array<rans::DecodeTable, kStreamCount> luts{};
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
@@ -263,9 +266,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             return Status::kInvalid;
         }
         rans::build_cum(tables[index].freq, tables[index].cum);
-        if (rans::build_lut(tables[index], params.scale, luts[index]) != rans::Status::kOk) {
-            return Status::kInvalid;
-        }
     }
 
     const std::size_t entry_count = popcount(header.stream_mask) * static_cast<std::size_t>(header.num_segments);
@@ -284,6 +284,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
     // First pass over the directory: validate the raw sizes and reserve every
     // stream. The budget is global, so all six streams together stay bounded.
+    std::array<std::uint64_t, kStreamCount> stream_sizes{};
     std::uint64_t raw_budget = 0;
     std::size_t entry_index = 0;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
@@ -312,13 +313,17 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             // A flagged stream must carry at least one symbol.
             return Status::kInvalid;
         }
+        stream_sizes[index] = stream_total;
         streams.data[index].reserve(static_cast<std::size_t>(stream_total));
     }
 
-    // Second pass: parse and decode the frames in directory order.
+    // Second pass: build the backend job. The streams are laid out one after
+    // another in one block buffer, so every frame has a fixed output offset.
+    // Each frame is already cross-checked with its directory record.
     const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
-    rans::FrameView frame;
-    std::vector<std::byte> segment_data;
+    std::vector<RansFrameJob> frames;
+    frames.reserve(entry_count);
+    std::uint64_t total_raw = 0;
     entry_index = 0;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -335,32 +340,70 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             if (entry.comp_size > payload.size() - cursor) {
                 return Status::kTruncated;
             }
-
-            // read_frame reports the whole buffer as consumed on success;
-            // that is exactly entry.comp_size, so it needs no extra check.
-            std::size_t consumed = 0;
-            const Status frame_status =
-                from_rans_status(rans::read_frame(payload.subspan(cursor, entry.comp_size), lanes, frame, consumed));
-            if (!ok(frame_status)) {
-                return frame_status;
-            }
-            if (frame.raw_size != entry.raw_size) {
+            const std::span<const std::byte> frame = payload.subspan(cursor, entry.comp_size);
+            if (load_u32_le(frame.data()) != entry.raw_size) {
                 return Status::kCorrupt;
             }
-
-            const Status decode_status =
-                from_rans_status(rans::decode(frame.state, frame.lane_len, frame.payload, frame.raw_size,
-                                              expected_size, luts[index], params, lanes, segment_data));
-            if (!ok(decode_status)) {
-                return decode_status;
+            if (total_raw + entry.raw_size > std::numeric_limits<std::uint32_t>::max()) {
+                // The seam addresses the block buffer with u32 offsets. This is
+                // unreachable under the default 1 GiB block limit (total <= 3N).
+                return Status::kInvalid;
             }
-            streams.data[index].insert(streams.data[index].end(), segment_data.begin(), segment_data.end());
-            streams.segment_sizes[index][segment] = entry.raw_size;
+            frames.push_back(RansFrameJob{static_cast<std::uint32_t>(index), entry.raw_size,
+                                          static_cast<std::uint32_t>(total_raw), frame});
+            total_raw += entry.raw_size;
             cursor += entry.comp_size;
         }
     }
 
     if (cursor != payload.size()) {
+        return Status::kCorrupt;
+    }
+
+    // Decode every frame into one block buffer, then split it back into the
+    // six streams. The accelerated backend is optional; the CPU backend is the
+    // reference and always produces the same bytes.
+    std::vector<std::byte> token_buffer(static_cast<std::size_t>(total_raw));
+    const std::span<std::byte> token_span(token_buffer);
+    const RansDecodeJob job{lanes, std::span<const rans::FrequencyTable>(tables), frames, total_raw};
+
+    RansDecodeOutcome outcome{RansBackendError::kOk, Status::kOk};
+    bool accelerated = rans_backend != nullptr && payload.size() >= min_accel_payload &&
+                       total_raw >= min_accel_raw;
+    if (accelerated) {
+        outcome = rans_backend->decode(job, token_span);
+        if (outcome.error != RansBackendError::kOk) {
+            // Declined or failed: redo the block on the CPU. A data error
+            // (kOk with a bad status) is never retried.
+            accelerated = false;
+        }
+    }
+    if (!accelerated) {
+        const std::unique_ptr<RansBackend> cpu = make_cpu_rans_backend();
+        outcome = cpu->decode(job, token_span);
+        if (outcome.error != RansBackendError::kOk) {
+            return Status::kInvalid;
+        }
+    }
+    if (!ok(outcome.status)) {
+        return outcome.status;
+    }
+
+    entry_index = 0;
+    std::size_t offset = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
+            streams.segment_sizes[index][segment] = directory[entry_index++].raw_size;
+        }
+        const std::size_t stream_size = static_cast<std::size_t>(stream_sizes[index]);
+        streams.data[index].insert(streams.data[index].end(), token_buffer.begin() + static_cast<std::ptrdiff_t>(offset),
+                                   token_buffer.begin() + static_cast<std::ptrdiff_t>(offset + stream_size));
+        offset += stream_size;
+    }
+    if (offset != token_buffer.size()) {
         return Status::kCorrupt;
     }
 
@@ -378,8 +421,7 @@ Result decompress_impl(std::span<const std::byte> payload, std::uint32_t expecte
     }
 
     TokenBlock block;
-    const Status status =
-        decode_token_streams(payload, expected_size, config.lanes, block, config.max_block_size);
+    const Status status = decode_token_streams(payload, expected_size, config, block);
     if (!ok(status)) {
         return {status, {}};
     }
@@ -403,12 +445,22 @@ Result compress(std::span<const std::byte> data, const Config& config) {
 }
 
 Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
-                            std::uint32_t lanes, TokenBlock& out, std::uint32_t max_block_size) {
+                            const Config& config, TokenBlock& out) {
     try {
-        return decode_token_streams_impl(payload, expected_size, lanes, max_block_size, out);
+        return decode_token_streams_impl(payload, expected_size, config.lanes, config.max_block_size,
+                                         config.rans_backend, config.min_accel_payload,
+                                         config.min_accel_raw, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }
+}
+
+Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                            std::uint32_t lanes, TokenBlock& out, std::uint32_t max_block_size) {
+    Config config;
+    config.lanes = lanes;
+    config.max_block_size = max_block_size;
+    return decode_token_streams(payload, expected_size, config, out);
 }
 
 Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size, const Config& config) {

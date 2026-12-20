@@ -27,6 +27,8 @@
 
 namespace digamma::codec::dglz {
 
+class RansBackend;  // defined in backend.hpp
+
 // Encoder and decoder settings.
 //
 // `max` selects the LZ "max" preset (otherwise "fast"); `lanes` is the rANS
@@ -35,13 +37,21 @@ namespace digamma::codec::dglz {
 // `max_block_size` is the resource limit for one block (default 1 GiB, the
 // container limit; tighten it, or raise it up to the u32 limit, as needed).
 // The decoder reads segment_shift and the window from the payload, so only
-// `lanes`, `max_window` and `max_block_size` matter there.
+// `lanes`, `max_window`, `max_block_size` and the backend fields matter there.
+//
+// `rans_backend` (not owned) lets the decoder hand the rANS stage to another
+// implementation. It is only tried for payloads of at least
+// `min_accel_payload` bytes that expand to at least `min_accel_raw` raw bytes;
+// when it declines or fails, decoding falls back to the CPU path.
 struct Config {
     bool max = false;
     std::uint32_t lanes = rans::kDefaultLanes;
     std::uint8_t segment_shift = kDefaultSegmentShift;
     std::uint32_t max_window = lz::kMaxWindow;
     std::uint32_t max_block_size = kMaxBlockSize;
+    RansBackend* rans_backend = nullptr;
+    std::uint32_t min_accel_payload = 512u << 10;
+    std::uint64_t min_accel_raw = 1u << 20;
 };
 
 struct Result {
@@ -73,6 +83,8 @@ struct TokenBlock {
 [[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
                                          std::uint32_t lanes, TokenBlock& out,
                                          std::uint32_t max_block_size = kMaxBlockSize);
+[[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                         const Config& config, TokenBlock& out);
 
 // Codec registry dispatch. STORE passes bytes through unchanged; DGLZ calls
 // compress()/decompress(). Unknown ids return kUnsupported.

@@ -1,4 +1,5 @@
 add_executable(digamma_dglz_test
+    backend_seam_test.cpp
     errors_test.cpp
     params_test.cpp
     ratio_test.cpp
