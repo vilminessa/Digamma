@@ -3,5 +3,8 @@ build*/
 out/
 *.v6
 bench/corpus/
+bench/results/
+bench/tmp/
+bench/__pycache__/
 CMakeUserPresets.json
 compile_commands.json
