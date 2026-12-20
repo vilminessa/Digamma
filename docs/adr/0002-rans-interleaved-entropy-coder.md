@@ -49,3 +49,14 @@ entropy coder (`src/codec/rans`, `include/digamma/codec/rans`):
   codec layer behind `rans::encode` / `rans::decode`.
 * A future GPU codec can reuse the same frame layout, so the container does not
   care which side produced the payload.
+
+## Errata
+
+- 2026-12-20: The Decision text says each segment uses a static frequency table
+  "serialised with the frame" (and the Consequences repeat "a frequency table
+  per segment"). That is wrong for the implemented DGLZ v1: there is **one**
+  frequency table per token stream per block, stored in the payload before the
+  segment directory; the per-segment frames carry only the rANS states, lane
+  lengths and lane payload. The decision itself (rANS with interleaved lanes,
+  static tables, lookup-table decoding) is unchanged; the normative layout is
+  in `docs/DGLZ.md` §5-§6.

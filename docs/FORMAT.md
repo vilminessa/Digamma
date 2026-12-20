@@ -26,6 +26,11 @@ defines the container and how codec payloads are framed.
 * `UINT64_MAX` (all bits set) is the sentinel for "absent / unknown". Its use is
   restricted as described in §4.4 and §5.
 
+Terminology: **v1** in this document is revision 1 of the `.v6` container
+family (`format_version = 6`). It is independent of codec versions: DGLZ
+(`0x10`) is codec version 1 with parameter block version 1, DGLZ2 (`0x11`) is
+codec version 2 with parameter block version 2 (§11).
+
 ---
 
 ## 2. Magic numbers and version
@@ -317,6 +322,24 @@ A future version may open the tail by chaining chunks through their
 `next_offset` (the end of a chunk including its padding). A v1 reader must not
 follow such a chain.
 
+### 6.7 Payload codecs by chunk type
+
+Compression is framed the same way for every chunk (§6.2), but the codec table
+that applies depends on the chunk:
+
+| Chunk | Codec table | Compression |
+|-------|-------------|-------------|
+| TOC   | none: the TOC is what carries the table, so it is decoded with each codec's defaults (§8.3) | STORE or a codec that needs no parameters (DGLZ `0x10`) |
+| META  | the TOC codec table | STORE or compressed |
+| BLKX  | not applicable | none: `CHF_COMPRESSED` must be 0; the index is always stored |
+| PATHX | the TOC codec table | STORE or compressed |
+| Block payload (BLK) | the TOC codec table | per `codec_id` (§11) |
+
+A payload whose codec needs parameters that the applicable table does not
+provide is rejected with `kUnsupportedEntry` (§8.3). In particular the TOC
+cannot use DGLZ2 (`0x11`), whose parameters are mandatory: a TOC compressed
+with DGLZ2 is unreadable by construction.
+
 ---
 
 ## 7. Blocks
@@ -381,6 +404,26 @@ padding) when present, otherwise 0.
 The concatenation of the uncompressed block payloads in index order is the
 solid stream. Files reference ranges of it through `EXTENTS` (§8.6).
 
+### 7.6 BLK / BLKX consistency
+
+Every BLK header is cross-checked against the BLKX record at its index:
+
+* `block_index` equals the record position; records are in block order.
+* `compressed_size`, `uncompressed_size`, `codec_id` and `flags` are identical
+  in the BLK header and in the BLKX record. A mismatch is corruption.
+* The BLK `payload_checksum` equals the BLKX `checksum`.
+* `checksum_alg` exists **only** in the BLKX record. It defines how `checksum`
+  (and therefore the BLK copy of it) is computed over the **uncompressed**
+  block payload (§12). The BLK header repeats the value, not the algorithm.
+* `BLKF_CHECKSUM` with `checksum_alg = 0` is invalid (`kBadChecksumAlg`).
+  Without `BLKF_CHECKSUM` both checksum fields are meaningless and ignored.
+* The BLK header and its payload lie inside the file and before `toc_offset`,
+  the header starts at a multiple of `block_alignment`, and consecutive blocks
+  do not overlap.
+* The BLKX payload is exactly `block_count * 32` bytes (§7.2); when the
+  FileHeader `block_count` hint is not `UINT64_MAX` it must equal the BLKX
+  count (§4.6).
+
 ---
 
 ## 8. TOC
@@ -421,6 +464,16 @@ after the declared entries. Evolution happens through:
 Bits `6..31` are **required**: an unknown bit there is a hard error.
 Bits `32..63` are **optional**: unknown bits are ignored.
 
+Consistency rules:
+
+* `TOCF_CODEC_TABLE` is normative: it is set if and only if
+  `codec_count > 0`. A mismatch is a hard error.
+* The other defined bits are descriptive hints. The reference writer sets
+  `TOCF_TIMES` and `TOCF_NAMES_UTF8` when it writes entries and does not
+  maintain `TOCF_HASHES`, `TOCF_LINKS` or `TOCF_EXTRA`; a reader must not
+  derive anything from them. The per-entry properties are authoritative
+  (§5.3), and `NAME` carries its own `enc` byte.
+
 ### 8.3 Codec table
 
 ```
@@ -436,12 +489,35 @@ bytes  params
 * An unknown `codec_id` in the table is allowed; it is an error only when the
   codec is actually used.
 
-Codec parameters (`lanes`, `scale_bits`, window, ...) are carried **only** in
-`params` of the TOC codec table. The compressed payload's own header
-(`LzHeader`) does **not** duplicate them. A reader must take the parameters
-from the codec table; when the table has no entry for the codec it uses the
-DGLZ v1 defaults. If the parameters and the payload disagree, the codec
-reports an error.
+Codec parameters (`lanes`, `scale_bits`, window, ...) are carried in `params`
+of the TOC codec table. The compressed payload's own framing header does not
+duplicate them, with one exception: the DGLZ/DGLZ2 payload header repeats
+`segment_shift` (plus the LZ framing flags) as part of the LZ framing.
+
+Authority per field:
+
+* Parameters that exist only in the table (`lanes`, `window`, `lit_ctx_bits`,
+  ...): the table is authoritative.
+* Fields present in both places (`segment_shift` in DGLZ and DGLZ2): the
+  payload header is authoritative for decoding - it defines `num_segments`.
+  The table copy is descriptive. A producer must write the same value in both,
+  and a mismatch is a format error by policy. The reference decoder currently
+  uses the payload value and does not compare the two, so a reader must not
+  trust the table copy.
+* `uncompressed_size` exists only in the payload/chunk frame and must equal the
+  block or chunk size.
+
+Missing table entry:
+
+* When the table has no entry for a codec, the codec's own defaults apply if it
+  has any (DGLZ `0x10`: 8 lanes, `segment_shift = 16`, no extra window).
+* A codec with **mandatory** parameters (DGLZ2 `0x11`) rejects a missing entry
+  with `kUnsupportedEntry`; it must always appear in the table.
+* The TOC itself cannot use the table (it is the table's carrier) and is
+  decoded with defaults only (§6.7).
+
+If the parameters and the payload disagree in a way the codec validates, the
+codec reports an error.
 
 ### 8.4 Entry record
 
@@ -476,7 +552,7 @@ bytes  size                 // value
 | pid  | Name             | Value encoding | Rules |
 |-----:|------------------|----------------|-------|
 | `0x01` | `TYPE`         | u8: 0 file, 1 dir, 2 symlink, 3 hardlink, 4 other | mandatory, exactly once |
-| `0x02` | `NAME`         | u8 encoding + bytes (enc 0 = UTF-8, 1 = raw) | mandatory; 1 byte .. 1 MiB; no NUL, no `/`; not `.` and not `..` |
+| `0x02` | `NAME`         | u8 encoding + bytes (enc 0 = UTF-8, 1 = raw) | mandatory; `enc <= 1`; 1 byte .. 1 MiB; no NUL, no `/`; not `.` and not `..` (the byte rules apply to both encodings; the reference writer always writes `enc = 0`) |
 | `0x03` | `PARENT`       | varint         | index of an earlier `TYPE=dir` entry |
 | `0x04` | `MTIME`        | zigzag varint  | nanoseconds from `time_base` |
 | `0x05` | `CTIME`        | zigzag varint  | |
@@ -486,10 +562,10 @@ bytes  size                 // value
 | `0x09` | `SIZE`         | varint         | required for `file` |
 | `0x0A` | `EXTENTS`      | see below      | required for `file` |
 | `0x0B` | `FILE_HASH`    | u8 alg + 32 bytes | alg 1 = BLAKE3-256 |
-| `0x0C` | `SYMLINK_TARGET`| u8 flags + bytes | bit0 absolute, bit1 raw; no NUL; `<= 1 MiB` |
+| `0x0C` | `SYMLINK_TARGET`| u8 flags + bytes | `flags`: bit0 = target is absolute, bit1 = target is raw (not UTF-8), bits 2..7 reserved (writers emit 0, readers ignore them); no NUL; `<= 1 MiB` |
 | `0x0D` | `LINK_GROUP`   | varint         | index of the first record of the group; required for `hardlink`; forbidden for every other type; must reference an earlier `TYPE=file` non-hardlink entry; chains are forbidden |
 | `0x0E` | `EXTRA`        | nested TLV     | see §8.8 |
-| `0x0F` | `UNSAFE_PATH`  | empty (`size = 0`) | marks a path that failed safety checks |
+| `0x0F` | `UNSAFE_PATH`  | empty (`size = 0`) | advisory: marks a path that failed the writer's safety checks. The reference core does not act on it; `x`/`e` validate every path again before writing and refuse unsafe ones with `kUnsafePath` regardless of the marker |
 
 ### 8.7 EXTENTS
 
@@ -518,14 +594,16 @@ A nested TLV sequence. Known pids in v1:
 
 | pid  | Name            | Value |
 |-----:|-----------------|-------|
-| `0x01` | `SOURCE_PATH` | u8 encoding + bytes |
+| `0x01` | `SOURCE_PATH` | u8 encoding + bytes (enc 0 = UTF-8, 1 = raw; same convention as META `SOURCE_ROOT`) |
 | `0x02` | `WIN_REPARSE_TAG` | varint |
 | `0x03` | `UNIX_UID`    | varint |
 | `0x04` | `UNIX_GID`    | varint |
 | `0x05` | `CREATOR`     | bytes |
 | `0x06` | `COMMENT`     | bytes |
 
-Unknown pids are skipped. `SOURCE_PATH` is not written by default.
+Unknown pids are skipped. EXTRA values are opaque to the container: their
+inner structure (including the `SOURCE_PATH` encoding byte) is not validated by
+the format layer. `SOURCE_PATH` is not written by default.
 
 ---
 
@@ -566,17 +644,28 @@ repeat count times:
 |-------:|---------------------|-------|
 | `0x01` | `CREATOR_NAME`      | UTF-8 |
 | `0x02` | `CREATOR_VERSION`   | UTF-8 |
-| `0x03` | `CREATED_NS`        | zigzag varint |
+| `0x03` | `CREATED_NS`        | zigzag varint | nanoseconds since the Unix epoch (1970-01-01T00:00:00Z), UTC; signed; informational |
 | `0x04` | `OS`                | u8: 0 unknown, 1 Windows, 2 POSIX |
 | `0x05` | `COMMENT`           | bytes |
-| `0x06` | `SOURCE_ROOT`       | u8 encoding + bytes |
-| `0x07` | `COMPRESSION_MODE`  | UTF-8 `fast` or `max` |
+| `0x06` | `SOURCE_ROOT`       | u8 encoding + bytes (enc 0 = UTF-8, 1 = raw) |
+| `0x07` | `COMPRESSION_MODE`  | UTF-8 text: `store`, `fast` or `max`; future values are allowed |
 
 Unknown keys are skipped.
 
-`COMPRESSION_MODE` is a UTF-8 text value (`fast` or `max`) rather than an
-enum: META is ancillary metadata a reader may skip entirely, and a
-human-readable string stays self-describing in diagnostics and logs.
+`CREATED_NS` is the wall-clock creation time in nanoseconds since the Unix
+epoch, the same basis as the TOC `time_base`. It is informational: no other
+field depends on it.
+
+`SOURCE_ROOT` is the root directory the archive was created from, if
+recorded. The encoding byte follows the same convention as `SOURCE_PATH`
+(§8.8): `0` = UTF-8, `1` = raw bytes.
+
+`COMPRESSION_MODE` is a UTF-8 text value rather than an enum: META is
+ancillary metadata a reader may skip entirely, and a human-readable string
+stays self-describing in diagnostics and logs. The reference writer emits
+`store` for `-mx=0`, `fast` for `-mx=1..5` and `max` for `-mx=6..9`. Readers
+treat it as opaque text and must accept unknown values (for example a future
+`ultra`).
 
 ---
 
@@ -586,8 +675,9 @@ human-readable string stays self-describing in diagnostics and logs.
 |--------------|---------|
 | `0x00`       | `STORE` — payload as-is. For a block `compressed_size == uncompressed_size` and `BLKF_COMPRESSED = 0`; for a chunk `CHF_COMPRESSED = 0`. |
 | `0x01..0x0F` | reserved for CPU codecs |
-| `0x10`       | `DGLZ` — LZ + rANS v1 (specified by the codec module); parameters come from the TOC codec table (§8.3) |
-| `0x11..0x1F` | CPU entropy codecs |
+| `0x10`       | `DGLZ` — LZ + rANS v1, see `docs/DGLZ.md`; parameters come from the TOC codec table (§8.3) |
+| `0x11`       | `DGLZ2` — second-generation codec (REP distances, LIT contexts, adaptive feature selection), params v2, see `docs/DGLZ2.md`; the TOC codec table entry is mandatory |
+| `0x12..0x1F` | reserved for CPU codecs |
 | `0x20..0x2F` | GPU codecs |
 | `0x30..0x3F` | experimental |
 
@@ -623,7 +713,9 @@ Coverage:
 | 3 | BLAKE3-64 (first 8 bytes) |
 | 4 | BLAKE3-32 |
 
-A v1 writer uses `0` or `1`, `1` by default.
+A v1 writer uses `0` or `1`, `1` by default. The algorithm id lives only in
+the BLKX record; the BLK header repeats the resulting checksum value, not the
+algorithm (§7.6).
 
 `checksum_alg` values `2..4` (XXH3-64, BLAKE3-64, BLAKE3-32) and `FILE_HASH`
 algorithms other than `1` are **reserved, not implemented in v1**. When
@@ -690,12 +782,16 @@ seekable input.
 Hardlinks **are** in scope: they are metadata (`LINK_GROUP`), not
 deduplication.
 
+The v1 reference extractor implements `file` and `dir` entries only: `x` and
+`e` reject `symlink`, `hardlink` and `other` entries with `kUnsupportedEntry`.
+The format carries their metadata; extraction support is not implemented.
+
 ---
 
 ## 16. Golden vectors
 
 These byte strings are normative; an implementation must reproduce them
-exactly.
+exactly, except for the informational `creator_version` field noted in §16.2.
 
 ### 16.1 CRC32C check value
 
@@ -724,6 +820,11 @@ FF FF FF FF FF FF FF FF 00 00 00 00 00 00 00 00
 00 00 01 00 5B 86 52 6F 00 00 00 00 00 00 00 00
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 ```
+
+`creator_version` at FileHeader offset `0x60` is informational, not a format
+constant: the vector was produced by creator 1.0.0 (`0x00010000`). A build with
+a different tool version reproduces the vector with that field changed - and
+therefore with a different `header_crc32c`.
 
 TOC chunk header of the empty archive (11 zero payload bytes, padded to 16 on
 disk, payload CRC `0xAAD1B6F8`):
@@ -787,4 +888,5 @@ The container layer lives in `include/digamma/format` and `src/format`:
 | `toc.hpp` | TOC model, encode/decode, extent validation |
 | `metadata.hpp` | PATHX and META |
 | `reader.hpp` | `ArchiveReader` (header → footer → tail chunks → blocks) |
+| `byte_source.hpp` | `ByteSource` abstraction (span and file sources) shared by the format and core readers |
 | `writer.hpp` | empty archive builder |

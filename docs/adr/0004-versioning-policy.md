@@ -26,8 +26,13 @@ Two version fields with different jobs (`docs/FORMAT.md` §2.1):
   implements) **and** `min_reader_version <= reader capability` (currently 6).
 * Additive evolution is governed by flags and registries: required flag bits
   are hard errors, optional bits are ignored; unknown TOC `pid >= 0x8000` is a
-  hard error while `pid < 0x8000` is skipped; codec ids are never reused; the
-  tail is closed in v1 (nothing after the Footer).
+  hard error while `pid < 0x8000` is skipped; codec ids are never reused. In
+  v1 the tail is closed (only TOC, BLKX and PATHX between the block region and
+  the Footer) and nothing follows the Footer.
+* Codec versions are separate from the container revision: `codec_id`
+  identifies the codec, and its parameter block carries its own version
+  (DGLZ params v1 for `0x10`, DGLZ2 params v2 for `0x11`). A codec evolves
+  inside the same container family without changing `format_version`.
 
 ## Consequences
 
