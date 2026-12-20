@@ -19,6 +19,7 @@
 
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/dglz2/params.hpp"
+#include "digamma/codec/dglz2/streams.hpp"
 #include "digamma/codec/lz/common.hpp"
 #include "digamma/codec/rans/common.hpp"
 
@@ -28,6 +29,12 @@ namespace digamma::codec::dglz2 {
 // repeat candidates, longer chains); otherwise "fast". `rep` enables repeat
 // distances and `lit_ctx_bits` enables context-modelled literals (0 = off).
 // `segment_shift` is the segment size (16 => 64 KiB, 0 => one segment).
+//
+// With `adaptive` (the default) the encoder may disable REP and LIT contexts
+// per block when they are not expected to pay off: a heuristic for blocks
+// above kAutoTrialLimit, an exact two-way trial at or below it. The payload
+// header records what was actually used, so the decoder needs no extra flag;
+// set `adaptive = false` to force the requested features.
 struct Config {
     bool max = false;
     std::uint32_t lanes = rans::kDefaultLanes;
@@ -36,7 +43,12 @@ struct Config {
     std::uint32_t max_block_size = kMaxBlockSize;
     bool rep = true;
     std::uint8_t lit_ctx_bits = 3;
+    bool adaptive = true;
 };
+
+// Blocks up to this size are packed twice (all requested features and none)
+// and the smaller payload wins; larger blocks use the heuristic only.
+inline constexpr std::uint32_t kAutoTrialLimit = 512u * 1024u;
 
 struct Result {
     Status status = Status::kOk;
@@ -59,5 +71,17 @@ struct Result {
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                                 const CodecParams& params,
                                 std::uint32_t max_block_size = kMaxBlockSize);
+
+// The entropy layer alone: parses the payload and rebuilds the eight token
+// streams without running the LZ reconstruction. Used by decompress() and by
+// the tests that check the LZ/rANS seam.
+struct TokenBlock {
+    BlockHeader header;
+    TokenStreams streams;
+};
+
+[[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                          const CodecParams& params, TokenBlock& out,
+                                          std::uint32_t max_block_size = kMaxBlockSize);
 
 }  // namespace digamma::codec::dglz2

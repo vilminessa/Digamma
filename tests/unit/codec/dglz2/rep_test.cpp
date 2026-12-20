@@ -25,7 +25,8 @@ constexpr std::uint8_t kRepStreamBit = 0x40;
 
 TEST(rep_stream_is_used_for_repeated_distances) {
     const std::vector<std::byte> data = rep_bytes(64 * 1024);
-    const Config config;
+    Config config;
+    config.adaptive = false;
     const std::vector<std::byte> payload = compress_ok(data, config);
     const auto layout = layout_of(payload);
     REQUIRE((layout.header_flags & kRepHeaderFlag) != 0);
@@ -53,9 +54,11 @@ TEST(rep_stream_is_absent_when_rep_is_disabled) {
 TEST(rep_saves_distance_bytes) {
     const std::vector<std::byte> data = rep_bytes(64 * 1024);
     Config with_rep;
+    with_rep.adaptive = false;
     const std::vector<std::byte> rep_payload = compress_ok(data, with_rep);
     Config without_rep;
     without_rep.rep = false;
+    without_rep.adaptive = false;
     const std::vector<std::byte> plain_payload = compress_ok(data, without_rep);
 
     // D0/D1/D2 are only written for new distances once REP is on.
@@ -69,6 +72,7 @@ TEST(rep_max_preset_roundtrip) {
     const std::vector<std::byte> data = rep_bytes(200 * 1024);
     Config config;
     config.max = true;
+    config.adaptive = false;
     const std::vector<std::byte> payload = compress_ok(data, config);
     REQUIRE((layout_of(payload).stream_mask & kRepStreamBit) != 0);
     REQUIRE(decompress_ok(payload, static_cast<std::uint32_t>(data.size()), params_of(config)) == data);

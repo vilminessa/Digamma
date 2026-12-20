@@ -1,4 +1,5 @@
 add_executable(digamma_dglz2_test
+    auto_test.cpp
     errors_test.cpp
     lit_ctx_test.cpp
     params_test.cpp
@@ -7,9 +8,9 @@ add_executable(digamma_dglz2_test
     rep_test.cpp
     roundtrip_test.cpp)
 # digamma_codec_dglz2 is linked explicitly: OBJECT libraries reached through the
-# digamma_codec INTERFACE are not folded into digamma_core.lib. The round-trip
-# suite's header-only archive builder is reused for the registry tests.
-target_include_directories(digamma_dglz2_test PRIVATE "${PROJECT_SOURCE_DIR}/tests/roundtrip")
+# digamma_codec INTERFACE are not folded into digamma_core.lib. src/core is on
+# the include path because the registry is a private header of the core layer.
+target_include_directories(digamma_dglz2_test PRIVATE "${PROJECT_SOURCE_DIR}/src/core")
 target_link_libraries(digamma_dglz2_test PRIVATE digamma_core digamma_codec_dglz2 digamma_test_support)
 digamma_set_warnings(digamma_dglz2_test)
 

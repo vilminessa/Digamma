@@ -243,7 +243,9 @@ TEST(error_rep_stream_without_header_flag) {
 
 TEST(error_rep_header_flag_without_params) {
     const std::vector<std::byte> data = sample();
-    const std::vector<std::byte> payload = sample_payload();
+    Config config;
+    config.adaptive = false;
+    const std::vector<std::byte> payload = compress_ok(data, config);
     auto params = params_of(Config{});
     params.flags = static_cast<std::uint8_t>(params.flags & ~0x02u);  // clear REP
     params.rep_count = 0;

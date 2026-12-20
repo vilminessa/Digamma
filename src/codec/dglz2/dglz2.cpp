@@ -172,43 +172,44 @@ void append_table(const FrequencyTable& table, std::vector<std::byte>& out) {
     }
 }
 
-Result compress_impl(std::span<const std::byte> data, const Config& config) {
-    if (data.empty()) {
-        return {Status::kInvalid, {}};
-    }
-    if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.max_block_size == 0 || data.size() > config.max_block_size) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.lanes == 0 || config.lanes > rans::kMaxLanes) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.segment_shift != 0 && config.segment_shift != kDefaultSegmentShift) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.lit_ctx_bits > kMaxLitCtxBits) {
-        return {Status::kInvalid, {}};
-    }
+// Feature combination actually used for one packed block.
+struct Features {
+    bool rep = false;
+    bool lit_ctx = false;
 
-    ParseOptions parse_options;
-    parse_options.match_finder = config.max ? kMaxParams : kFastParams;
-    parse_options.max_window = config.max_window;
-    parse_options.max_match = lz::kMaxMatchEnc;
-    parse_options.rep = config.rep;
-    parse_options.search_all_reps = config.max;
+    [[nodiscard]] bool operator==(const Features&) const = default;
+};
 
-    const std::vector<Token> tokens = parse(data, parse_options);
+// What the token streams look like, before any feature decision.
+struct BlockStats {
+    std::uint32_t size = 0;
+    std::uint64_t literals = 0;
+    std::uint32_t matches = 0;
+    std::uint32_t rep_matches = 0;
+};
 
-    const std::uint32_t segments =
-        num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
-    TokenStreams streams;
-    streams.resize_segments(segments);
+[[nodiscard]] BlockStats stats_of(const std::vector<Token>& tokens, std::uint32_t size) noexcept {
+    BlockStats stats;
+    stats.size = size;
+    for (const Token& token : tokens) {
+        if (token.kind == Token::Kind::kLiteralRun) {
+            stats.literals += token.length;
+        } else {
+            ++stats.matches;
+            if (token.rep_index >= 0) {
+                ++stats.rep_matches;
+            }
+        }
+    }
+    return stats;
+}
 
+// Distributes the tokens over the eight streams. With `rep` false every match
+// writes its distance bytes, whatever the parser recorded.
+[[nodiscard]] Status build_streams(const std::vector<Token>& tokens, std::span<const std::byte> data,
+                                   const Config& config, bool rep, TokenStreams& streams) {
+    streams = TokenStreams{};
+    streams.resize_segments(num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift));
     for (const Token& token : tokens) {
         const std::uint32_t segment = segment_of(token.position, config.segment_shift);
         if (token.kind == Token::Kind::kLiteralRun) {
@@ -225,12 +226,12 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
             lz::append_lz_value(streams.stream(StreamIndex::kMl), matchlen_code);
             streams.segments(StreamIndex::kMl)[segment] +=
                 static_cast<std::uint32_t>(lz::lz_value_size(matchlen_code));
-            if (config.rep) {
+            if (rep) {
                 streams.stream(StreamIndex::kRep).push_back(
                     static_cast<std::byte>(token.rep_index >= 0 ? token.rep_index : 4));
                 streams.segments(StreamIndex::kRep)[segment] += 1;
             }
-            if (token.rep_index < 0) {
+            if (!rep || token.rep_index < 0) {
                 const std::uint32_t dcode = token.distance - 1;
                 append_distance(streams, StreamIndex::kD0, segment, static_cast<std::uint8_t>(dcode & 0xFFu));
                 append_distance(streams, StreamIndex::kD1, segment,
@@ -240,23 +241,79 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
             }
         }
     }
+    return Status::kOk;
+}
 
-    const bool rep_used = config.rep && !streams.stream(StreamIndex::kRep).empty();
-    const bool lit_ctx = config.lit_ctx_bits > 0 && !streams.stream(StreamIndex::kLit).empty();
+// Contexts that hold at least one literal (the context chain restarts at every
+// segment, exactly like the decoder).
+[[nodiscard]] std::uint8_t lit_presence(const TokenStreams& streams, std::uint32_t segments,
+                                       std::uint8_t ctx_bits) noexcept {
+    std::array<std::uint64_t, kMaxContexts> totals{};
+    const std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
+    std::size_t offset = 0;
+    for (std::uint32_t segment = 0; segment < segments; ++segment) {
+        const std::uint32_t raw = streams.segments(StreamIndex::kLit)[segment];
+        std::uint8_t previous = 0;
+        for (std::uint32_t index = 0; index < raw; ++index) {
+            const std::uint8_t value = byte_value(literals[offset + index]);
+            const std::uint8_t context =
+                ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
+            ++totals[context];
+            previous = value;
+        }
+        offset += raw;
+    }
+    std::uint8_t presence = 0;
+    for (std::size_t context = 0; context < kMaxContexts; ++context) {
+        if (totals[context] != 0) {
+            presence = static_cast<std::uint8_t>(presence | (1u << context));
+        }
+    }
+    return presence;
+}
 
-    BlockHeader header;
-    header.version = kFormatVersion;
-    header.flags = kHdrFlagWindowBlock;
+// Heuristic for blocks above kAutoTrialLimit.
+//
+// REP pays when it replaces the three D streams by one REP stream. That needs
+// either enough repeated distances to amortise the extra table and frames, or
+// a match set that is entirely repeated (then D0/D1/D2 disappear completely).
+// Measured on the corpus set: json_1m has 54 rep matches out of 81 and loses
+// with REP, prose_1m has 5750 out of 6865 and wins by 14%, a_1m has a single
+// all-rep match and wins by 33%.
+//
+// LIT contexts need a literal stream large enough to amortise 512 bytes per
+// context, and few enough contexts that each table stays well trained.
+inline constexpr std::uint32_t kRepAmortiseMatches = 256;
+
+[[nodiscard]] Features choose_features(const BlockStats& stats, std::uint8_t presence,
+                                       const Config& config) noexcept {
+    Features features;
+    const bool rep_worthwhile =
+        stats.matches > 0 &&
+        ((stats.rep_matches >= kRepAmortiseMatches && 2ull * stats.rep_matches >= stats.matches) ||
+         stats.rep_matches == stats.matches);
+    features.rep = config.rep && rep_worthwhile;
+    features.lit_ctx = config.lit_ctx_bits > 0 && stats.size >= (1u << 20) &&
+                       stats.literals >= (64u << 10) && popcount(presence) <= 6;
+    return features;
+}
+
+// Entropy-codes one block: tables (LIT per context when lit_ctx), directory and
+// frames. The feature choice only affects this stage; the token streams come
+// from the LZ parse.
+[[nodiscard]] Status pack_block(const TokenStreams& streams, const BlockHeader& base, bool lit_ctx,
+                                std::uint8_t ctx_bits, std::uint32_t lanes,
+                                std::vector<std::byte>& out) {
+    BlockHeader header = base;
+    header.stream_mask = stream_mask_of(streams);
+    header.flags = base.flags;
+    if ((header.stream_mask & stream_bit(to_index(StreamIndex::kRep))) != 0) {
+        header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagRep);
+    }
     if (lit_ctx) {
         header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagLitCtx);
     }
-    if (rep_used) {
-        header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagRep);
-    }
-    header.uncompressed_size = static_cast<std::uint32_t>(data.size());
-    header.segment_shift = config.segment_shift;
-    header.stream_mask = stream_mask_of(streams);
-    header.num_segments = segments;
+    const std::uint32_t segments = header.num_segments;
 
     const rans::Params params;
     std::array<FrequencyTable, kStreamCount> tables{};
@@ -267,19 +324,19 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         }
         const Status status = build_table(streams.data[index], tables[index]);
         if (!ok(status)) {
-            return {status, {}};
+            return status;
         }
     }
     if ((header.stream_mask & stream_bit(0)) != 0) {
         if (lit_ctx) {
-            const Status status = build_lit_model(streams, segments, config.lit_ctx_bits, lit_model);
+            const Status status = build_lit_model(streams, segments, ctx_bits, lit_model);
             if (!ok(status)) {
-                return {status, {}};
+                return status;
             }
         } else {
             const Status status = build_table(streams.data[0], tables[0]);
             if (!ok(status)) {
-                return {status, {}};
+                return status;
             }
         }
     }
@@ -289,11 +346,11 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
     const std::vector<std::byte> header_bytes = encode_block_header(header);
     const std::size_t stream_count = popcount(header.stream_mask);
     const std::size_t entry_count = stream_count * static_cast<std::size_t>(segments);
-    std::vector<std::byte> out;
+    out.clear();
     out.reserve(header_bytes.size() + stream_count * kTableBytes + entry_count * 8);
     out.insert(out.end(), header_bytes.begin(), header_bytes.end());
 
-    const std::size_t context_count = std::size_t{1} << config.lit_ctx_bits;
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
     if (lit_ctx) {
         const std::size_t bitmap_bytes = (context_count + 7) / 8;
         std::vector<std::byte> bitmap(bitmap_bytes, std::byte{0});
@@ -342,19 +399,19 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
                 const std::span<const std::byte> slice(stream.data() + offset, raw_size);
                 Status status = Status::kInvalid;
                 if (index == 0 && lit_ctx) {
-                    status = encode_lit(slice, lit_model, params, config.lanes, encoded);
+                    status = encode_lit(slice, lit_model, params, lanes, encoded);
                 } else {
                     status = from_rans_status(
-                        rans::encode(slice, tables[index], params, config.lanes, encoded));
+                        rans::encode(slice, tables[index], params, lanes, encoded));
                 }
                 if (!ok(status)) {
-                    return {status, {}};
+                    return status;
                 }
                 if (rans::write_frame(encoded, raw_size, frame) != rans::Status::kOk) {
-                    return {Status::kInvalid, {}};
+                    return Status::kInvalid;
                 }
                 if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
-                    return {Status::kInvalid, {}};
+                    return Status::kInvalid;
                 }
                 detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
                 // `record` is dead after this insert may reallocate `out`.
@@ -364,13 +421,99 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
             offset += raw_size;
         }
         if (offset != stream.size()) {
-            return {Status::kInvalid, {}};
+            return Status::kInvalid;
         }
     }
     if (entry_index != entry_count) {
+        return Status::kInvalid;
+    }
+    return Status::kOk;
+}
+
+Result compress_impl(std::span<const std::byte> data, const Config& config) {
+    if (data.empty()) {
         return {Status::kInvalid, {}};
     }
-    return {Status::kOk, std::move(out)};
+    if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.max_block_size == 0 || data.size() > config.max_block_size) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.lanes == 0 || config.lanes > rans::kMaxLanes) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.segment_shift != 0 && config.segment_shift != kDefaultSegmentShift) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.lit_ctx_bits > kMaxLitCtxBits) {
+        return {Status::kInvalid, {}};
+    }
+
+    ParseOptions parse_options;
+    parse_options.match_finder = config.max ? kMaxParams : kFastParams;
+    parse_options.max_window = config.max_window;
+    parse_options.max_match = lz::kMaxMatchEnc;
+    parse_options.rep = config.rep;
+    parse_options.search_all_reps = config.max;
+
+    const std::vector<Token> tokens = parse(data, parse_options);
+    const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
+
+    BlockHeader base;
+    base.version = kFormatVersion;
+    base.flags = kHdrFlagWindowBlock;
+    base.uncompressed_size = static_cast<std::uint32_t>(data.size());
+    base.segment_shift = config.segment_shift;
+    base.num_segments = num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
+
+    // Candidate feature sets: forced, an exact two-way trial for small blocks,
+    // or the heuristic for large ones.
+    std::vector<Features> candidates;
+    if (!config.adaptive) {
+        candidates.push_back({config.rep, config.lit_ctx_bits > 0});
+    } else if (data.size() <= kAutoTrialLimit) {
+        candidates.push_back({false, false});              // tried first: wins ties
+        candidates.push_back({config.rep, config.lit_ctx_bits > 0});
+    } else {
+        TokenStreams probe;
+        const Status status = build_streams(tokens, data, config, config.rep, probe);
+        if (!ok(status)) {
+            return {status, {}};
+        }
+        const std::uint8_t presence =
+            config.lit_ctx_bits > 0 ? lit_presence(probe, base.num_segments, config.lit_ctx_bits) : 0;
+        candidates.push_back(choose_features(stats, presence, config));
+    }
+
+    TokenStreams streams;
+    std::vector<std::byte> best;
+    std::vector<std::byte> packed;
+    Features packed_features{};
+    bool have_best = false;
+    for (const Features& features : candidates) {
+        if (have_best && features == packed_features) {
+            continue;
+        }
+        const Status stream_status = build_streams(tokens, data, config, features.rep, streams);
+        if (!ok(stream_status)) {
+            return {stream_status, {}};
+        }
+        const Status pack_status =
+            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes, packed);
+        if (!ok(pack_status)) {
+            return {pack_status, {}};
+        }
+        if (!have_best || packed.size() < best.size()) {
+            best.swap(packed);
+            have_best = true;
+            packed_features = features;
+        }
+    }
+    return {Status::kOk, std::move(best)};
 }
 
 // --- decoder ---------------------------------------------------------------
@@ -443,8 +586,9 @@ private:
     return error == StreamReader::Error::kTruncated ? Status::kTruncated : Status::kInvalid;
 }
 
-Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
-                   const CodecParams& params, std::uint32_t max_block_size, std::vector<std::byte>& out) {
+Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                 const CodecParams& params, std::uint32_t max_block_size,
+                                 TokenBlock& out) {
     if (!params.valid()) {
         return Status::kInvalid;
     }
@@ -636,6 +780,19 @@ Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_si
         return Status::kCorrupt;  // bytes after the last frame
     }
 
+    out.header = header;
+    out.streams = std::move(streams);
+    return Status::kOk;
+}
+
+// Rebuilds the block from the entropy-decoded token streams.
+[[nodiscard]] Status reconstruct_impl(const TokenBlock& block, const CodecParams& params,
+                                     std::vector<std::byte>& out) {
+    const BlockHeader& header = block.header;
+    const TokenStreams& streams = block.streams;
+    const std::uint32_t expected_size = header.uncompressed_size;
+    const bool rep = (header.flags & kHdrFlagRep) != 0;
+
     // LZ reconstruction with repeat distances; mirrors the parser's MTF rule.
     StreamReader lit(streams.view(StreamIndex::kLit));
     StreamReader ll(streams.view(StreamIndex::kLl));
@@ -775,6 +932,17 @@ Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_si
     return Status::kOk;
 }
 
+Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
+                   const CodecParams& params, std::uint32_t max_block_size,
+                   std::vector<std::byte>& out) {
+    TokenBlock block;
+    const Status status = decode_token_streams_impl(payload, expected_size, params, max_block_size, block);
+    if (!ok(status)) {
+        return status;
+    }
+    return reconstruct_impl(block, params, out);
+}
+
 }  // namespace
 
 Result compress(std::span<const std::byte> data, const Config& config) {
@@ -815,6 +983,15 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
         return {Status::kOk, std::move(out)};
     } catch (const std::bad_alloc&) {
         return {Status::kOutOfMemory, {}};
+    }
+}
+
+Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                            const CodecParams& params, TokenBlock& out, std::uint32_t max_block_size) {
+    try {
+        return decode_token_streams_impl(payload, expected_size, params, max_block_size, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
     }
 }
 

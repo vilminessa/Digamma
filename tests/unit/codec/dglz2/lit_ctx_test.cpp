@@ -35,7 +35,8 @@ std::vector<std::size_t> present_contexts(std::uint8_t presence) {
 
 TEST(lit_contexts_are_sparse_and_roundtrip) {
     const std::vector<std::byte> data = text_bytes(20000);
-    const Config config;
+    Config config;
+    config.adaptive = false;
     const std::vector<std::byte> payload = compress_ok(data, config);
     const auto layout = layout_of(payload);
     REQUIRE((layout.header_flags & kLitCtxHeaderFlag) != 0);
@@ -56,7 +57,8 @@ TEST(lit_contexts_disabled) {
 
 TEST(lit_context_selected_without_table_is_corrupt) {
     const std::vector<std::byte> data = text_bytes(20000);
-    const Config config;
+    Config config;
+    config.adaptive = false;
     const auto params = params_of(config);
     const std::vector<std::byte> original = compress_ok(data, config);
     const auto layout = layout_of(original);
@@ -86,6 +88,7 @@ TEST(lit_context_bitmap_reserved_bits) {
     const std::vector<std::byte> data = text_bytes(20000);
     Config config;
     config.lit_ctx_bits = 1;  // 2 contexts: 6 reserved bits in the bitmap byte
+    config.adaptive = false;
     const auto params = params_of(config);
     std::vector<std::byte> payload = compress_ok(data, config);
     const auto layout = layout_of(payload, 1);
@@ -96,7 +99,8 @@ TEST(lit_context_bitmap_reserved_bits) {
 
 TEST(lit_context_requires_params_flag) {
     const std::vector<std::byte> data = text_bytes(20000);
-    const Config config;
+    Config config;
+    config.adaptive = false;
     auto params = params_of(config);
     params.flags = static_cast<std::uint8_t>(params.flags & ~0x04u);  // clear LIT_CTX
     const std::vector<std::byte> payload = compress_ok(data, config);

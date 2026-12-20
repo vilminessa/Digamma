@@ -125,6 +125,21 @@ inline std::vector<std::byte> repeat_to(std::vector<std::byte> data, std::size_t
     return out;
 }
 
+// Random bytes restricted to three high-bit classes (0x00, 0x40, 0x60): many
+// literals and few LIT contexts, the shape the context heuristic looks for.
+inline std::vector<std::byte> structured_random_bytes(std::size_t count, std::uint32_t seed) {
+    std::vector<std::byte> out;
+    out.reserve(count);
+    std::uint32_t state = seed;
+    for (std::size_t index = 0; index < count; ++index) {
+        state = state * 1664525u + 1013904223u;
+        const std::uint8_t base = index % 3 == 0 ? 0x00 : (index % 3 == 1 ? 0x40 : 0x60);
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(
+            base | static_cast<std::uint8_t>((state >> 24) & 0x1Fu))));
+    }
+    return out;
+}
+
 struct Corpus {
     std::string name;
     std::vector<std::byte> data;
