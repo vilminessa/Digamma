@@ -13,8 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "digamma/codec/dglz/dglz.hpp"
-#include "digamma/codec/dglz/params.hpp"
 #include "digamma/format/block.hpp"
 #include "digamma/format/chunk.hpp"
 #include "digamma/format/constants.hpp"
@@ -28,6 +26,7 @@
 #include "digamma/util/crc32c.hpp"
 #include "digamma/version.hpp"
 #include "archive_internal.hpp"
+#include "codec_registry.hpp"
 #include "error_map.hpp"
 #include "path_stat.hpp"
 #include "path_util.hpp"
@@ -36,6 +35,9 @@ namespace digamma::core {
 namespace {
 
 using detail::codec_status;
+using detail::CodecEntry;
+using detail::default_compression_codec;
+using detail::find_codec;
 using detail::format_status;
 using detail::io_status;
 using format::align_up;
@@ -318,20 +320,24 @@ private:
         std::uint16_t flags = format::kBlkfChecksum;
         std::span<const std::byte> payload = buffer_;
         // Kept alive until the payload is written: `payload` may point into it.
-        codec::dglz::Result compressed;
+        std::vector<std::byte> compressed;
         if (options_.compression != Compression::kStore) {
-            codec::dglz::Config config;
-            config.max = options_.compression == Compression::kMax;
-            compressed = codec::dglz::compress(buffer_, config);
-            if (!compressed.ok()) {
-                return codec_status(compressed.status, "compress block");
+            const CodecEntry* codec = default_compression_codec();
+            if (codec == nullptr || codec->compress == nullptr) {
+                return {CoreError::kUnsupportedEntry,
+                        "no compression codec is registered in this build"};
             }
-            // kAuto / kFast / kMax all keep DGLZ only when it is strictly
-            // smaller; otherwise the block is stored.
-            if (compressed.bytes.size() < buffer_.size()) {
-                codec_id = format::kCodecDglz;
+            const Status status =
+                codec->compress(buffer_, options_.compression == Compression::kMax, compressed);
+            if (!status.ok()) {
+                return status;
+            }
+            // kAuto / kFast / kMax all keep the compressed payload only when
+            // it is strictly smaller; otherwise the block is stored.
+            if (compressed.size() < buffer_.size()) {
+                codec_id = codec->id;
                 flags |= format::kBlkfCompressed;
-                payload = compressed.bytes;
+                payload = compressed;
             }
         }
 
@@ -529,18 +535,28 @@ Result<void> create_archive(const std::filesystem::path& archive,
         return finished;
     }
 
-    // Self-describing codec table: DGLZ parameters for every archive that
-    // actually used DGLZ. Readers may ignore it, `dgm i` displays it.
-    bool used_dglz = false;
+    // Self-describing codec table: one entry per codec that was actually used
+    // (STORE is implicit), with its default parameters from the registry.
+    // Readers may ignore it; `dgm i` displays it.
+    std::vector<std::uint16_t> used_codecs;
     for (const format::BlockIndexEntry& block : solid.block_entries()) {
-        used_dglz = used_dglz || block.codec_id == format::kCodecDglz;
+        if (block.codec_id == format::kCodecStore ||
+            std::find(used_codecs.begin(), used_codecs.end(), block.codec_id) != used_codecs.end()) {
+            continue;
+        }
+        used_codecs.push_back(block.codec_id);
     }
-    if (used_dglz) {
-        format::CodecInfo codec;
-        codec.codec_id = format::kCodecDglz;
-        codec.name = text_bytes("dglz");
-        codec.params = codec::dglz::encode_params(codec::dglz::CodecParams{});
-        toc.codecs.push_back(std::move(codec));
+    for (const std::uint16_t used : used_codecs) {
+        const CodecEntry* codec = find_codec(used);
+        if (codec == nullptr || codec->encode_params == nullptr) {
+            return {CoreError::kUnsupportedEntry,
+                    "cannot describe the parameters of codec " + std::to_string(used)};
+        }
+        format::CodecInfo entry;
+        entry.codec_id = used;
+        entry.name = text_bytes(codec->name);
+        entry.params = codec->encode_params();
+        toc.codecs.push_back(std::move(entry));
     }
 
     {

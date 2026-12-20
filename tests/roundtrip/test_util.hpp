@@ -242,28 +242,31 @@ inline const digamma::format::TocEntry* find_entry(const digamma::format::Toc& t
     return nullptr;
 }
 
-// Builds a minimal one-file, one-block DGLZ archive by hand, so tests can use
-// codec parameters the writer never exposes. `table_params` is the raw params
-// blob of the TOC codec table entry; empty means "no table entry" (the reader
-// then uses the DGLZ v1 defaults).
-inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data,
-                                                const digamma::codec::dglz::Config& encode_config,
-                                                std::span<const std::byte> table_params) {
+// One codec table entry for build_manual_archive().
+struct ManualCodecEntry {
+    std::uint16_t codec_id = 0;
+    std::string name;
+    std::vector<std::byte> params;
+};
+
+// Builds a minimal one-file, one-block archive by hand: the block payload is
+// stored verbatim under `block_codec_id` and `codecs` becomes the TOC codec
+// table. Lets tests describe codecs (and parameters) the writer never emits.
+inline std::vector<std::byte> build_manual_archive(std::span<const std::byte> plain,
+                                                  std::uint16_t block_codec_id,
+                                                  std::span<const std::byte> block_payload,
+                                                  const std::vector<ManualCodecEntry>& codecs) {
     using namespace digamma::format;
 
-    const digamma::codec::dglz::Result compressed = digamma::codec::dglz::compress(data, encode_config);
-    REQUIRE(compressed.ok());
-    const std::vector<std::byte>& payload = compressed.bytes;
-    const std::uint32_t checksum = digamma::util::crc32c(data);
-
+    const std::uint32_t checksum = digamma::util::crc32c(plain);
     const std::uint64_t block_start = align_up(kFileHeaderSize, kDefaultBlockAlignment);
 
     BlockHeader block;
     block.block_index = 0;
-    block.compressed_size = static_cast<std::uint32_t>(payload.size());
-    block.uncompressed_size = static_cast<std::uint32_t>(data.size());
-    block.codec_id = kCodecDglz;
-    block.flags = kBlkfCompressed | kBlkfChecksum;
+    block.compressed_size = static_cast<std::uint32_t>(block_payload.size());
+    block.uncompressed_size = static_cast<std::uint32_t>(plain.size());
+    block.codec_id = block_codec_id;
+    block.flags = kBlkfChecksum | (block_codec_id == kCodecStore ? 0 : kBlkfCompressed);
     block.payload_checksum = checksum;
     std::array<std::byte, kBlockHeaderSize> block_header{};
     REQUIRE_EQ(encode_block_header(block, block_header), FormatError::kOk);
@@ -272,7 +275,7 @@ inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data
     index.offset = block_start;
     index.compressed_size = block.compressed_size;
     index.uncompressed_size = block.uncompressed_size;
-    index.codec_id = kCodecDglz;
+    index.codec_id = block_codec_id;
     index.flags = block.flags;
     index.checksum_alg = 1;
     index.checksum = checksum;
@@ -281,18 +284,18 @@ inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data
 
     Toc toc;
     toc.toc_flags = kTocfNamesUtf8;
-    if (!table_params.empty()) {
-        CodecInfo codec;
-        codec.codec_id = kCodecDglz;
-        codec.name = bytes_of("dglz");
-        codec.params.assign(table_params.begin(), table_params.end());
-        toc.codecs.push_back(std::move(codec));
+    for (const ManualCodecEntry& codec : codecs) {
+        CodecInfo info;
+        info.codec_id = codec.codec_id;
+        info.name = bytes_of(codec.name);
+        info.params = codec.params;
+        toc.codecs.push_back(std::move(info));
     }
     TocEntry entry;
     entry.type = EntryType::kFile;
     entry.name = bytes_of("data.bin");
-    entry.size = data.size();
-    entry.extents = std::vector<Extent>{Extent{0, 0, data.size()}};
+    entry.size = plain.size();
+    entry.extents = std::vector<Extent>{Extent{0, 0, plain.size()}};
     toc.entries.push_back(std::move(entry));
 
     const digamma::format::Result<std::vector<std::byte>> toc_payload = encode_toc(toc);
@@ -300,7 +303,7 @@ inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data
     const std::vector<std::byte> toc_chunk = build_store_chunk(kChunkToc, 1, toc_payload.value());
     const std::vector<std::byte> blkx_chunk = build_store_chunk(kChunkBlkx, 1, blkx_payload);
 
-    const std::uint64_t after_block = block_start + kBlockHeaderSize + payload.size();
+    const std::uint64_t after_block = block_start + kBlockHeaderSize + block_payload.size();
     const std::uint64_t toc_offset = align_up(after_block, 8);
     const std::uint64_t blkx_offset = toc_offset + toc_chunk.size();
     const std::uint64_t footer_offset = blkx_offset + blkx_chunk.size();
@@ -311,8 +314,8 @@ inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data
     header.toc_offset = toc_offset;
     header.blkx_offset = blkx_offset;
     header.pathx_offset = kNoOffset;
-    header.total_size_original = data.size();
-    header.total_size_payload = payload.size();
+    header.total_size_original = plain.size();
+    header.total_size_payload = block_payload.size();
     header.block_count = 1;
     header.entry_count = 1;
     header.block_alignment = kDefaultBlockAlignment;
@@ -338,13 +341,29 @@ inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data
     };
     put(0, header_bytes);
     put(block_start, block_header);
-    put(block_start + kBlockHeaderSize, payload);
+    put(block_start + kBlockHeaderSize, block_payload);
     put(toc_offset, toc_chunk);
     put(blkx_offset, blkx_chunk);
     put(footer_offset, footer_bytes);
     return archive;
 }
 
+// Builds a one-block DGLZ archive, so tests can pick codec parameters the
+// writer never exposes. `table_params` is the raw params blob of the TOC codec
+// table entry; empty means "no table entry" (the reader then uses defaults).
+inline std::vector<std::byte> build_dglz_archive(std::span<const std::byte> data,
+                                                const digamma::codec::dglz::Config& encode_config,
+                                                std::span<const std::byte> table_params) {
+    const digamma::codec::dglz::Result compressed = digamma::codec::dglz::compress(data, encode_config);
+    REQUIRE(compressed.ok());
+    std::vector<ManualCodecEntry> codecs;
+    if (!table_params.empty()) {
+        codecs.push_back(ManualCodecEntry{digamma::format::kCodecDglz, "dglz",
+                                          std::vector<std::byte>(table_params.begin(),
+                                                                 table_params.end())});
+    }
+    return build_manual_archive(data, digamma::format::kCodecDglz, compressed.bytes, codecs);
+}
 // Rewrites one BLKX record's checksum_alg and refreshes the BLKX chunk CRC,
 // simulating an archive written with a reserved checksum algorithm.
 inline void patch_block_checksum_alg(const std::filesystem::path& archive,

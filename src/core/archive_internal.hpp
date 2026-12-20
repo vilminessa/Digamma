@@ -13,8 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "digamma/codec/dglz/dglz.hpp"
-#include "digamma/codec/dglz/params.hpp"
 #include "digamma/core/errors.hpp"
 #include "digamma/core/progress.hpp"
 #include "digamma/format/block.hpp"
@@ -22,6 +20,7 @@
 #include "digamma/format/footer.hpp"
 #include "digamma/format/metadata.hpp"
 #include "digamma/format/toc.hpp"
+#include "codec_registry.hpp"
 
 namespace digamma::core::detail {
 
@@ -36,24 +35,23 @@ struct OpenedArchive {
     std::vector<format::BlockIndexEntry> blocks;
     format::MetaInfo meta;
     bool has_meta = false;
-    // DGLZ decoder settings taken from the TOC codec table (FORMAT.md §8.3).
-    // Without a table entry these are the DGLZ v1 defaults.
-    codec::dglz::CodecParams dglz_params;
-    codec::dglz::Config dglz_config;
-    bool has_dglz_params = false;
+    // Codec parameters from the TOC codec table (FORMAT.md §8.3); decoding
+    // dispatches through the codec registry.
+    CodecTable codec_table;
     // Per block: false when BLKF_CHECKSUM is set but checksum_alg is not
     // implemented in this build (algorithms 2..4 are reserved in v1).
     std::vector<bool> checksum_supported;
 };
 
-// Validates the header, locates the footer, decodes META (if present), TOC,
-// BLKX and verifies that every BLKX record matches its BLK header. Block
-// payloads are only checksummed when they are loaded (load_block).
+// Validates the header, locates the footer, decodes the TOC (which carries the
+// codec table), META (when present), BLKX and verifies that every BLKX record
+// matches its BLK header. Block payloads are only decoded and checksummed when
+// they are loaded (load_block).
 [[nodiscard]] Result<OpenedArchive> open_archive(const std::filesystem::path& path);
 
-// Reads, decompresses (STORE / DGLZ) and checksums one block. The checksum is
-// verified against the BLKX record when BLKF_CHECKSUM is set and the
-// algorithm is CRC32C.
+// Reads, decompresses (through the codec registry: STORE / DGLZ / ...) and
+// checksums one block. The checksum is verified against the BLKX record when
+// BLKF_CHECKSUM is set and the algorithm is CRC32C.
 [[nodiscard]] Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t index);
 
 // Full path of every TOC entry, built from PARENT chains (pre-order).

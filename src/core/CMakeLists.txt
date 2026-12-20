@@ -3,6 +3,7 @@ set(DIGAMMA_CORE_SOURCES
     archive_extract.cpp
     archive_reader.cpp
     archive_writer.cpp
+    codec_registry.cpp
     errors.cpp
     path_stat.cpp
     resources.cpp)

@@ -30,8 +30,12 @@ namespace digamma::core {
 namespace {
 
 using detail::codec_status;
+using detail::CodecTable;
+using detail::CodecTableEntry;
+using detail::decompress_codec;
 using detail::format_status;
 using detail::OpenedArchive;
+using detail::validate_codec_table_entry;
 
 bool read_at(std::ifstream& stream, std::uint64_t offset, std::span<std::byte> out) {
     stream.clear();
@@ -111,12 +115,11 @@ struct ChunkData {
 };
 
 // Reads one chunk at `offset`, validating the header, the stored payload CRC,
-// the padding and (when compressed) the codec frame. `config` carries the
-// codec parameters from the TOC codec table (DGLZ v1 defaults when unknown,
-// e.g. for the TOC chunk itself, whose table is inside it).
+// the padding and (when compressed) the codec frame. `table` carries the codec
+// parameters from the TOC codec table; it is empty for the TOC chunk itself,
+// whose table is inside it (the codec defaults apply).
 Result<ChunkData> read_chunk_at(std::ifstream& stream, std::uint64_t file_size, std::uint64_t offset,
-                                bool allow_compression,
-                                const codec::dglz::Config& config = codec::dglz::Config{}) {
+                                bool allow_compression, const CodecTable& table = {}) {
     if (offset > file_size || file_size - offset < format::kChunkHeaderSize) {
         return {CoreError::kFormatError, "chunk header out of range"};
     }
@@ -188,16 +191,13 @@ Result<ChunkData> read_chunk_at(std::ifstream& stream, std::uint64_t file_size, 
     if (codec_id == format::kCodecStore) {
         return {CoreError::kFormatError, "STORE is never flagged compressed"};
     }
-    if (codec_id > 0xFF) {
-        return {CoreError::kCodecError, "unknown chunk codec"};
+    std::vector<std::byte> decompressed;
+    const Status status = decompress_codec(codec_id, std::span<const std::byte>(stored).subspan(6),
+                                           uncompressed_size, table, decompressed);
+    if (!status.ok()) {
+        return status;
     }
-    const codec::dglz::Result decompressed = codec::dglz::decompress_with(
-        static_cast<std::uint8_t>(codec_id), std::span<const std::byte>(stored).subspan(6), uncompressed_size,
-        config);
-    if (!decompressed.ok()) {
-        return codec_status(decompressed.status, "decompress chunk");
-    }
-    result.payload = std::move(decompressed.bytes);
+    result.payload = std::move(decompressed);
     return result;
 }
 
@@ -232,9 +232,8 @@ Result<void> validate_blocks(OpenedArchive& archive, std::uint64_t content_start
             header.flags != entry.flags) {
             return {CoreError::kFormatError, "BLK/BLKX mismatch in block " + std::to_string(index)};
         }
-        if (header.codec_id != format::kCodecStore && header.codec_id != format::kCodecDglz) {
-            return {CoreError::kCodecError, "unsupported codec in block " + std::to_string(index)};
-        }
+        // The codec id is not checked here: listing only reads structures, and
+        // an unsupported codec is reported when a payload is decoded.
         if ((entry.flags & format::kBlkfChecksum) != 0) {
             if (header.payload_checksum != entry.checksum) {
                 return {CoreError::kFormatError, "BLK/BLKX checksum mismatch in block " + std::to_string(index)};
@@ -262,31 +261,22 @@ Result<void> validate_blocks(OpenedArchive& archive, std::uint64_t content_start
     return {};
 }
 
-// Reads the DGLZ parameters from the TOC codec table (FORMAT.md §8.3). The
-// table is authoritative for decoding; when it has no DGLZ entry the codec v1
-// defaults are used. Only codecs that are actually used fail later; an unknown
-// id in the table is allowed here.
+// Reads the DGLZ parameters from the TOC codec table (FORMAT.md §8.3) into the
+// registry-backed table. The table is authoritative for decoding; codecs whose
+// params_required is set fail later when they are used without an entry, and
+// DGLZ v1 falls back to its defaults. Unknown codec ids are kept untouched.
 Result<void> configure_codecs(OpenedArchive& archive) {
-    archive.dglz_params = codec::dglz::CodecParams{};
-    archive.dglz_config = codec::dglz::Config{};
-    archive.has_dglz_params = false;
-
+    archive.codec_table = CodecTable{};
     for (const format::CodecInfo& codec : archive.toc.codecs) {
-        if (codec.codec_id != format::kCodecDglz) {
-            continue;
+        CodecTableEntry entry;
+        entry.codec_id = codec.codec_id;
+        entry.name.assign(reinterpret_cast<const char*>(codec.name.data()), codec.name.size());
+        entry.params = codec.params;
+        if (const Status status = validate_codec_table_entry(codec.codec_id, codec.params);
+            !status.ok()) {
+            return status;
         }
-        codec::dglz::CodecParams params;
-        const codec::dglz::Status status = codec::dglz::decode_params(codec.params, params);
-        if (status != codec::dglz::Status::kOk) {
-            return codec_status(status, "DGLZ codec table entry");
-        }
-        archive.dglz_params = params;
-        archive.has_dglz_params = true;
-        archive.dglz_config.lanes = params.lanes;
-        archive.dglz_config.segment_shift = params.segment_shift;
-        // window 0 means "no extra limit": use the codec's physical maximum.
-        archive.dglz_config.max_window =
-            params.window == 0 ? codec::dglz::Config{}.max_window : params.window;
+        archive.codec_table.entries.push_back(std::move(entry));
     }
     return {};
 }
@@ -387,7 +377,7 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
     // from the TOC table, so it is decoded once the table is known.
     if (archive.header.has_meta()) {
         const Result<ChunkData> meta = read_chunk_at(archive.stream, archive.file_size,
-                                                    format::kFileHeaderSize, true, archive.dglz_config);
+                                                    format::kFileHeaderSize, true, archive.codec_table);
         if (!meta.ok()) {
             return meta.status();
         }
@@ -451,7 +441,7 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
         }
         const Result<ChunkData> pathx = read_chunk_at(archive.stream, archive.file_size,
                                                      archive.footer.pathx_offset, true,
-                                                     archive.dglz_config);
+                                                     archive.codec_table);
         if (!pathx.ok()) {
             return pathx.status();
         }
@@ -490,23 +480,13 @@ Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t 
     }
 
     std::vector<std::byte> data;
-    if (entry.codec_id == format::kCodecStore) {
-        if (entry.compressed_size != entry.uncompressed_size) {
-            return {CoreError::kFormatError, "STORE block size mismatch in block " + std::to_string(index)};
-        }
-        data = std::move(payload);
-    } else if (entry.codec_id == format::kCodecDglz) {
-        const codec::dglz::Result decompressed =
-            codec::dglz::decompress(payload, entry.uncompressed_size, archive.dglz_config);
-        if (!decompressed.ok()) {
-            return codec_status(decompressed.status, "decompress block " + std::to_string(index));
-        }
-        data = std::move(decompressed.bytes);
-        if (data.size() != entry.uncompressed_size) {
-            return {CoreError::kFormatError, "decompressed size mismatch in block " + std::to_string(index)};
-        }
-    } else {
-        return {CoreError::kCodecError, "unsupported codec in block " + std::to_string(index)};
+    const Status status = decompress_codec(entry.codec_id, payload, entry.uncompressed_size,
+                                           archive.codec_table, data);
+    if (!status.ok()) {
+        return status;
+    }
+    if (data.size() != entry.uncompressed_size) {
+        return {CoreError::kFormatError, "decompressed size mismatch in block " + std::to_string(index)};
     }
 
     if ((entry.flags & format::kBlkfChecksum) != 0 && entry.checksum_alg == 1) {

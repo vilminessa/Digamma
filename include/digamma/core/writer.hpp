@@ -44,10 +44,11 @@ struct AddOptions {
 // that produce the same archive path are rejected with kDuplicateEntry.
 //
 // Blocks are solid: file contents are appended to the current block buffer,
-// and a full block is compressed with DGLZ (or stored when compression does
-// not help). The TOC is written uncompressed, BLKX when there is at least one
-// block, and no PATHX / FILE_HASH in v1. When DGLZ blocks were produced the
-// TOC codec table describes them (id 0x10, name "dglz", 24-byte parameters).
+// and a full block is compressed with the codec chosen by the compression
+// policy (or stored when compression does not help). The TOC is written
+// uncompressed, BLKX when there is at least one block, and no PATHX / FILE_HASH
+// in v1. Every codec used by a block gets a TOC codec table entry with its
+// default parameters (from the codec registry).
 //
 // The archive is written to a temporary file next to the destination and
 // atomically renamed into place on success; the temporary file is removed on

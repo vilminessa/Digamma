@@ -30,7 +30,8 @@ struct EntryInfo {
 
 // Reads the header, footer, TOC and block index and returns one record per
 // TOC entry in archive order. Block payloads are not read (verification level
-// `l`, FORMAT.md §12.1): only structures are checked.
+// `l`, FORMAT.md §12.1): only structures are checked, so archives using a
+// codec this build does not know can still be listed.
 [[nodiscard]] Result<std::vector<EntryInfo>> list_archive(const std::filesystem::path& archive);
 
 // What to do when the destination already exists during extraction.
@@ -84,7 +85,8 @@ struct ExtractOptions {
 //
 // Blocks are decompressed on demand with a one-block cache and verified as
 // they are extracted (FORMAT.md §12.1); the whole archive is never held in
-// memory. DGLZ parameters come from the TOC codec table.
+// memory. Codec parameters come from the TOC codec table; a block whose codec
+// this build does not support fails with kUnsupportedEntry.
 [[nodiscard]] Result<void> extract_archive(const std::filesystem::path& archive, const ExtractOptions& options);
 
 struct TestOptions {

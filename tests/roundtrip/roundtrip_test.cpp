@@ -654,3 +654,48 @@ TEST(unsupported_checksum_policy) {
     REQUIRE(!failed.ok());
     REQUIRE_EQ(failed.error(), CoreError::kUnsupportedEntry);
 }
+
+TEST(unknown_block_codec_is_rejected) {
+    TempTree tree;
+    const std::vector<std::byte> data = pattern_bytes(64 * 1024);
+    constexpr std::uint16_t kDglz2 = 0x11;
+
+    // A block using an unregistered codec id, with a table entry for it.
+    {
+        const std::vector<ManualCodecEntry> codecs{
+            ManualCodecEntry{kDglz2, "dglz2", {std::byte{2}, std::byte{8}, std::byte{12}}}};
+        const std::filesystem::path archive = tree.root() / "with-table.v6";
+        write_file(archive, build_manual_archive(data, kDglz2, data, codecs));
+
+        // Listing only reads structures, so it still works...
+        REQUIRE(list_archive(archive).ok());
+        const Result<ArchiveInfo> info = inspect_archive(archive);
+        REQUIRE(info.ok());
+        REQUIRE_EQ(info.value().codecs.size(), std::size_t{1});
+        REQUIRE_EQ(info.value().codecs[0].codec_id, kDglz2);
+        REQUIRE_EQ(info.value().codecs[0].name, std::string("dglz2"));
+        REQUIRE_EQ(info.value().codecs[0].version, std::uint8_t{2});
+
+        // ...but decoding reports the unsupported codec, not a corruption.
+        ExtractOptions extract;
+        extract.out_dir = tree.root() / "out1";
+        const Result<void> extracted = extract_archive(archive, extract);
+        REQUIRE(!extracted.ok());
+        REQUIRE_EQ(extracted.error(), CoreError::kUnsupportedEntry);
+
+        const Result<TestReport> report = test_archive_report(archive);
+        REQUIRE(!report.ok());
+        REQUIRE_EQ(report.error(), CoreError::kUnsupportedEntry);
+    }
+
+    // The same block without any codec table entry.
+    {
+        const std::filesystem::path archive = tree.root() / "without-table.v6";
+        write_file(archive, build_manual_archive(data, kDglz2, data, {}));
+        ExtractOptions extract;
+        extract.out_dir = tree.root() / "out2";
+        const Result<void> extracted = extract_archive(archive, extract);
+        REQUIRE(!extracted.ok());
+        REQUIRE_EQ(extracted.error(), CoreError::kUnsupportedEntry);
+    }
+}
