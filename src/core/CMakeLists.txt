@@ -4,7 +4,8 @@ set(DIGAMMA_CORE_SOURCES
     archive_reader.cpp
     archive_writer.cpp
     errors.cpp
-    path_stat.cpp)
+    path_stat.cpp
+    resources.cpp)
 
 if(NOT DIGAMMA_CORE_SOURCES)
     # Keeps the OBJECT target valid while the directory is still empty.

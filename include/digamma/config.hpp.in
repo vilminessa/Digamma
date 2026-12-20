@@ -1,0 +1,7 @@
+#pragma once
+
+// Generated from include/digamma/config.hpp.in by CMake. Capability macros
+// for build-time features; 0 means "not available in this build".
+
+#define DIGAMMA_HAS_CUDA @DIGAMMA_HAS_CUDA@
+#define DIGAMMA_HAS_NVML @DIGAMMA_HAS_NVML@

@@ -28,38 +28,44 @@ enum class CoreError : std::uint8_t {
 
 [[nodiscard]] const char* to_string(CoreError error) noexcept;
 
-// A CoreError plus an optional human-readable detail (file name, block index,
-// duplicated archive path, ...).
-class Status {
+// A code plus an optional human-readable detail (file name, block index,
+// duplicated archive path, ...). `Error` must be an enum whose zero value
+// means success.
+template <typename Error>
+class BasicStatus {
 public:
-    Status() = default;
-    Status(CoreError code) : code_(code) {}
-    Status(CoreError code, std::string message) : code_(code), message_(std::move(message)) {}
+    BasicStatus() = default;
+    BasicStatus(Error code) : code_(code) {}
+    BasicStatus(Error code, std::string message) : code_(code), message_(std::move(message)) {}
 
-    [[nodiscard]] CoreError code() const noexcept { return code_; }
+    [[nodiscard]] Error code() const noexcept { return code_; }
     [[nodiscard]] const std::string& message() const noexcept { return message_; }
-    [[nodiscard]] bool ok() const noexcept { return code_ == CoreError::kOk; }
+    [[nodiscard]] bool ok() const noexcept { return code_ == static_cast<Error>(0); }
     explicit operator bool() const noexcept { return ok(); }
 
 private:
-    CoreError code_ = CoreError::kOk;
+    Error code_{};
     std::string message_;
 };
 
-// Result<T> is a tiny expected-like wrapper (C++20 has no std::expected),
-// matching the shape used by the format layer.
-template <typename T>
+using Status = BasicStatus<CoreError>;
+
+// Result<T, Error> is a tiny expected-like wrapper (C++20 has no
+// std::expected), matching the shape used by the format layer. The error type
+// defaults to CoreError, so plain `Result<T>` keeps its usual meaning; layers
+// with their own error enum (e.g. the resource layer) pass it explicitly.
+template <typename T, typename Error = CoreError>
 class Result {
 public:
     Result(T value) : value_(std::move(value)) {}
-    Result(CoreError error) : status_(error) {}
-    Result(CoreError error, std::string message) : status_(error, std::move(message)) {}
-    Result(Status status) : status_(std::move(status)) {}
+    Result(Error error) : status_(error) {}
+    Result(Error error, std::string message) : status_(error, std::move(message)) {}
+    Result(BasicStatus<Error> status) : status_(std::move(status)) {}
 
     [[nodiscard]] bool ok() const noexcept { return value_.has_value(); }
     [[nodiscard]] explicit operator bool() const noexcept { return ok(); }
-    [[nodiscard]] CoreError error() const noexcept { return status_.code(); }
-    [[nodiscard]] const Status& status() const noexcept { return status_; }
+    [[nodiscard]] Error error() const noexcept { return status_.code(); }
+    [[nodiscard]] const BasicStatus<Error>& status() const noexcept { return status_; }
     [[nodiscard]] const std::string& message() const noexcept { return status_.message(); }
 
     [[nodiscard]] T& value() & { return *value_; }
@@ -71,26 +77,26 @@ public:
 
 private:
     std::optional<T> value_;
-    Status status_;
+    BasicStatus<Error> status_;
 };
 
 // Operations without a value (create, extract, test).
-template <>
-class Result<void> {
+template <typename Error>
+class Result<void, Error> {
 public:
     Result() = default;  // success
-    Result(CoreError error) : status_(error) {}
-    Result(CoreError error, std::string message) : status_(error, std::move(message)) {}
-    Result(Status status) : status_(std::move(status)) {}
+    Result(Error error) : status_(error) {}
+    Result(Error error, std::string message) : status_(error, std::move(message)) {}
+    Result(BasicStatus<Error> status) : status_(std::move(status)) {}
 
     [[nodiscard]] bool ok() const noexcept { return status_.ok(); }
     [[nodiscard]] explicit operator bool() const noexcept { return ok(); }
-    [[nodiscard]] CoreError error() const noexcept { return status_.code(); }
-    [[nodiscard]] const Status& status() const noexcept { return status_; }
+    [[nodiscard]] Error error() const noexcept { return status_.code(); }
+    [[nodiscard]] const BasicStatus<Error>& status() const noexcept { return status_; }
     [[nodiscard]] const std::string& message() const noexcept { return status_.message(); }
 
 private:
-    Status status_;
+    BasicStatus<Error> status_;
 };
 
 }  // namespace digamma::core

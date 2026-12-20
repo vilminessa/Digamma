@@ -20,6 +20,21 @@ configure_file(
     "${DIGAMMA_GENERATED_DIR}/digamma/version.hpp"
     @ONLY)
 
+# Capability macros (DIGAMMA_HAS_CUDA / DIGAMMA_HAS_NVML) for
+# digamma/config.hpp. NVML belongs to the NVIDIA stack, so both follow the
+# CUDA option; the NVML backend itself is not implemented yet.
+if(DIGAMMA_WITH_CUDA)
+    set(DIGAMMA_HAS_CUDA 1)
+    set(DIGAMMA_HAS_NVML 1)
+else()
+    set(DIGAMMA_HAS_CUDA 0)
+    set(DIGAMMA_HAS_NVML 0)
+endif()
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/digamma/config.hpp.in"
+    "${DIGAMMA_GENERATED_DIR}/digamma/config.hpp"
+    @ONLY)
+
 # Every src/* subdirectory owns its CMakeLists.txt and declares an OBJECT
 # library, so separate contributors can work in parallel without touching
 # the same file.

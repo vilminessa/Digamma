@@ -1,0 +1,5 @@
+add_executable(digamma_resources_test resources_test.cpp)
+target_link_libraries(digamma_resources_test PRIVATE digamma_core digamma_test_support)
+digamma_set_warnings(digamma_resources_test)
+
+add_test(NAME unit.core_resources COMMAND digamma_resources_test)
