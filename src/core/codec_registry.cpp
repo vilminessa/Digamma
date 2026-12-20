@@ -7,6 +7,8 @@
 
 #include "digamma/codec/dglz/dglz.hpp"
 #include "digamma/codec/dglz/params.hpp"
+#include "digamma/codec/dglz2/dglz2.hpp"
+#include "digamma/codec/dglz2/params.hpp"
 #include "digamma/format/constants.hpp"
 #include "error_map.hpp"
 
@@ -86,14 +88,80 @@ std::vector<std::byte> dglz_encode_params() {
     return codec::dglz::encode_params(codec::dglz::CodecParams{});
 }
 
+// --- DGLZ2 (0x11) ----------------------------------------------------------
+
+// codec_status speaks the DGLZ v1 status domain; DGLZ2 mirrors it one to one.
+codec::dglz::Status dglz2_status(codec::dglz2::Status status) {
+    switch (status) {
+        case codec::dglz2::Status::kOk:
+            return codec::dglz::Status::kOk;
+        case codec::dglz2::Status::kInvalid:
+            return codec::dglz::Status::kInvalid;
+        case codec::dglz2::Status::kTruncated:
+            return codec::dglz::Status::kTruncated;
+        case codec::dglz2::Status::kCorrupt:
+            return codec::dglz::Status::kCorrupt;
+        case codec::dglz2::Status::kUnsupported:
+            return codec::dglz::Status::kUnsupported;
+        case codec::dglz2::Status::kOutOfMemory:
+            return codec::dglz::Status::kOutOfMemory;
+    }
+    return codec::dglz::Status::kInvalid;
+}
+
+Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
+                        std::span<const std::byte> params, std::vector<std::byte>& out) {
+    if (params.empty()) {
+        return codec_status(codec::dglz::Status::kInvalid, "DGLZ2 parameters are required");
+    }
+    codec::dglz2::CodecParams parsed;
+    const codec::dglz2::Status parsed_status = codec::dglz2::decode_params(params, parsed);
+    if (parsed_status != codec::dglz2::Status::kOk) {
+        return codec_status(dglz2_status(parsed_status), "DGLZ2 parameters");
+    }
+    codec::dglz2::Result result = codec::dglz2::decompress(payload, uncompressed_size, parsed);
+    if (!result.ok()) {
+        return codec_status(dglz2_status(result.status), "DGLZ2 decompression");
+    }
+    out = std::move(result.bytes);
+    return {};
+}
+
+Status dglz2_validate_params(std::span<const std::byte> params) {
+    codec::dglz2::CodecParams parsed;
+    const codec::dglz2::Status status = codec::dglz2::decode_params(params, parsed);
+    if (status != codec::dglz2::Status::kOk) {
+        return codec_status(dglz2_status(status), "DGLZ2 parameters");
+    }
+    return {};
+}
+
+Status dglz2_compress(std::span<const std::byte> data, bool max_preset,
+                      std::vector<std::byte>& out) {
+    codec::dglz2::Config config;
+    config.max = max_preset;
+    codec::dglz2::Result result = codec::dglz2::compress(data, config);
+    if (!result.ok()) {
+        return codec_status(dglz2_status(result.status), "DGLZ2 compression");
+    }
+    out = std::move(result.bytes);
+    return {};
+}
+
+std::vector<std::byte> dglz2_encode_params() {
+    return codec::dglz2::encode_params(codec::dglz2::CodecParams{});
+}
+
 // --- Registry -------------------------------------------------------------
 
-constexpr std::array<CodecEntry, 2> kCodecs{{
+constexpr std::array<CodecEntry, 3> kCodecs{{
     // id, name, decompress, validate, params_required, compress, encode_params
     CodecEntry{format::kCodecStore, "store", &store_decompress, &store_validate_params, false,
                nullptr, nullptr},
     CodecEntry{format::kCodecDglz, "dglz", &dglz_decompress, &dglz_validate_params, false,
                &dglz_compress, &dglz_encode_params},
+    CodecEntry{codec::dglz2::kCodecDglz2, "dglz2", &dglz2_decompress, &dglz2_validate_params,
+               true, &dglz2_compress, &dglz2_encode_params},
 }};
 
 }  // namespace

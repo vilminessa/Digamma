@@ -1,0 +1,257 @@
+#pragma once
+
+// Helpers shared by the DGLZ2 unit tests: deterministic corpora, round-trip
+// wrappers and a mirror of the payload layout for corruption tests.
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "digamma/codec/dglz2/dglz2.hpp"
+#include "digamma/codec/dglz2/params.hpp"
+#include "test.hpp"
+
+namespace dglz2_test {
+
+using digamma::codec::dglz2::CodecParams;
+using digamma::codec::dglz2::compress;
+using digamma::codec::dglz2::Config;
+using digamma::codec::dglz2::decompress;
+using digamma::codec::dglz2::params_of;
+using digamma::codec::dglz2::Result;
+using digamma::codec::dglz2::Status;
+
+inline std::vector<std::byte> bytes_from(std::string_view text) {
+    std::vector<std::byte> out;
+    out.reserve(text.size());
+    for (const char character : text) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(character)));
+    }
+    return out;
+}
+
+inline std::vector<std::byte> random_bytes(std::size_t count, std::uint32_t seed) {
+    std::vector<std::byte> out;
+    out.reserve(count);
+    std::uint32_t state = seed;
+    for (std::size_t index = 0; index < count; ++index) {
+        state = state * 1664525u + 1013904223u;
+        out.push_back(static_cast<std::byte>(state >> 24));
+    }
+    return out;
+}
+
+inline std::vector<std::byte> text_bytes(std::size_t count) {
+    const std::string unit = "the quick brown fox jumps over the lazy dog. ";
+    std::string text;
+    text.reserve(count + unit.size());
+    while (text.size() < count) {
+        text.append(unit);
+    }
+    text.resize(count);
+    return bytes_from(text);
+}
+
+inline std::vector<std::byte> json_bytes() {
+    std::string json;
+    for (int index = 0; index < 40; ++index) {
+        json += R"({"id":)" + std::to_string(index) + R"(,"name":"entry-)" + std::to_string(index) +
+                R"(","path":"C:\\projs\\Digamma\\docs\\DGLZ2.md","size":123456,"tags":["alpha","beta","gamma"],)" +
+                R"("nested":{"ok":true,"ratio":0.5234375,"values":[1,2,3,4,5,6,7,8]}})";
+        json += '\n';
+    }
+    return bytes_from(json);
+}
+
+inline std::vector<std::byte> pattern_bytes(std::size_t count) {
+    const std::string unit = "0123456789abcdef";
+    std::vector<std::byte> out;
+    out.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        out.push_back(static_cast<std::byte>(static_cast<std::uint8_t>(unit[index % unit.size()])));
+    }
+    return out;
+}
+
+// Text followed by incompressible noise; always larger than one 64 KiB segment.
+inline std::vector<std::byte> mixed_bytes() {
+    std::vector<std::byte> data = text_bytes(100000);
+    const std::vector<std::byte> noise = random_bytes(100000, 42);
+    data.insert(data.end(), noise.begin(), noise.end());
+    return data;
+}
+
+// Fixed-width records: the same distance repeats over and over, which is what
+// the REP stream is for.
+inline std::vector<std::byte> rep_bytes(std::size_t count) {
+    std::string text;
+    for (std::uint32_t index = 0; text.size() < count; ++index) {
+        const std::string digits = std::to_string(index % 10000);
+        text += "record " + std::string(4 - std::min<std::size_t>(4, digits.size()), '0') + digits +
+                ": alpha beta gamma delta\n";
+    }
+    text.resize(count);
+    return bytes_from(text);
+}
+
+// Varied prose: natural-language text where literals matter.
+inline std::vector<std::byte> prose_bytes(std::size_t count) {
+    std::string text;
+    std::uint32_t line = 0;
+    while (text.size() < count) {
+        text += "Line " + std::to_string(line++) +
+                ": the archive reader validates every extent against the block index before it "
+                "touches the file, and the writer packs entries into solid blocks. ";
+    }
+    text.resize(count);
+    return bytes_from(text);
+}
+
+// Repeats data until it has count bytes (truncated at the end).
+inline std::vector<std::byte> repeat_to(std::vector<std::byte> data, std::size_t count) {
+    std::vector<std::byte> out;
+    out.reserve(count);
+    while (out.size() < count) {
+        const std::size_t chunk = std::min(count - out.size(), data.size());
+        out.insert(out.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(chunk));
+    }
+    return out;
+}
+
+struct Corpus {
+    std::string name;
+    std::vector<std::byte> data;
+};
+
+// One entry per corner the codec has to survive. Built on demand because the
+// 4 MiB entry is not cheap to copy around.
+inline std::vector<Corpus> corpora() {
+    std::vector<Corpus> out;
+    out.push_back({"single_byte", {std::byte{0x5A}}});
+    out.push_back({"text_5000", text_bytes(5000)});
+    out.push_back({"json", json_bytes()});
+    out.push_back({"random_64k", random_bytes(64 * 1024, 0xC0FFEEu)});
+    out.push_back({"random_4m", random_bytes(4u << 20, 0xD00Du)});
+    out.push_back({"a_1m", std::vector<std::byte>(1u << 20, std::byte{0x61})});
+    out.push_back({"pattern_64k", pattern_bytes(64 * 1024)});
+    out.push_back({"mixed_200k", mixed_bytes()});
+    out.push_back({"rep_records", rep_bytes(64 * 1024)});
+    return out;
+}
+
+inline std::vector<std::byte> compress_ok(std::span<const std::byte> data, const Config& config) {
+    Result result = compress(data, config);
+    REQUIRE_EQ(result.status, Status::kOk);
+    return std::move(result.bytes);
+}
+
+inline std::vector<std::byte> decompress_ok(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                           const CodecParams& params) {
+    Result result = decompress(payload, expected_size, params);
+    REQUIRE_EQ(result.status, Status::kOk);
+    return std::move(result.bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Payload layout mirror (docs/DGLZ2.md) for corruption tests.
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] inline std::uint16_t load_u16(std::span<const std::byte> data, std::size_t offset) {
+    return static_cast<std::uint16_t>(std::to_integer<std::uint16_t>(data[offset]) |
+                                      (std::to_integer<std::uint16_t>(data[offset + 1]) << 8));
+}
+
+[[nodiscard]] inline std::uint32_t load_u32(std::span<const std::byte> data, std::size_t offset) {
+    std::uint32_t value = 0;
+    for (int index = 0; index < 4; ++index) {
+        value |= static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(data[offset + index])) << (8 * index);
+    }
+    return value;
+}
+
+inline void store_u32(std::vector<std::byte>& data, std::size_t offset, std::uint32_t value) {
+    for (int index = 0; index < 4; ++index) {
+        data[offset + index] = static_cast<std::byte>((value >> (8 * index)) & 0xFFu);
+    }
+}
+
+inline std::size_t popcount(std::uint8_t mask) {
+    return static_cast<std::size_t>(std::popcount(mask));
+}
+
+struct Layout {
+    std::uint8_t header_flags = 0;
+    std::uint8_t stream_mask = 0;
+    std::uint32_t num_segments = 1;
+    std::size_t bitmap_offset = 0;
+    std::size_t bitmap_bytes = 0;
+    std::uint8_t presence = 0;
+    std::size_t tables_offset = 0;
+    std::size_t directory_offset = 0;
+    std::size_t entry_count = 0;
+    std::size_t frames_offset = 0;
+};
+
+inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx_bits = 3) {
+    REQUIRE(payload.size() >= 16);
+    Layout out;
+    out.header_flags = std::to_integer<std::uint8_t>(payload[1]);
+    out.stream_mask = std::to_integer<std::uint8_t>(payload[9]);
+    out.num_segments = load_u32(payload, 12);
+
+    std::size_t cursor = 16;
+    if ((out.header_flags & 0x04u) != 0) {
+        const std::size_t context_count = std::size_t{1} << lit_ctx_bits;
+        out.bitmap_offset = cursor;
+        out.bitmap_bytes = (context_count + 7) / 8;
+        for (std::size_t context = 0; context < context_count; ++context) {
+            const std::uint8_t byte = std::to_integer<std::uint8_t>(payload[cursor + context / 8]);
+            if ((byte & (1u << (context % 8))) != 0) {
+                out.presence = static_cast<std::uint8_t>(out.presence | (1u << context));
+            }
+        }
+        cursor += out.bitmap_bytes;
+    }
+    out.tables_offset = cursor;
+    for (std::size_t stream = 0; stream < 8; ++stream) {
+        if ((out.stream_mask & (1u << stream)) == 0) {
+            continue;
+        }
+        if (stream == 0 && (out.header_flags & 0x04u) != 0) {
+            cursor += popcount(out.presence) * 512;
+        } else {
+            cursor += 512;
+        }
+    }
+    out.directory_offset = cursor;
+    out.entry_count = popcount(out.stream_mask) * static_cast<std::size_t>(out.num_segments);
+    out.frames_offset = cursor + out.entry_count * 8;
+    REQUIRE(out.frames_offset <= payload.size());
+    return out;
+}
+
+// Per-stream sums of the directory raw sizes.
+inline std::array<std::uint64_t, 8> stream_raw_totals(std::span<const std::byte> payload,
+                                                     const Layout& layout) {
+    std::array<std::uint64_t, 8> totals{};
+    std::size_t entry = 0;
+    for (std::size_t stream = 0; stream < 8; ++stream) {
+        if ((layout.stream_mask & (1u << stream)) == 0) {
+            continue;
+        }
+        for (std::uint32_t segment = 0; segment < layout.num_segments; ++segment) {
+            totals[stream] += load_u32(payload, layout.directory_offset + entry * 8);
+            ++entry;
+        }
+    }
+    return totals;
+}
+
+}  // namespace dglz2_test

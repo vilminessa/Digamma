@@ -1,0 +1,144 @@
+// DGLZ2 codec parameters: 24-byte serialisation, defaults and validation.
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "digamma/codec/dglz2/params.hpp"
+#include "digamma/codec/lz/common.hpp"
+#include "digamma/codec/rans/common.hpp"
+#include "test.hpp"
+
+using digamma::codec::dglz2::CodecParams;
+using digamma::codec::dglz2::decode_params;
+using digamma::codec::dglz2::encode_params;
+using digamma::codec::dglz2::kCodecParamsSize;
+using digamma::codec::dglz2::Status;
+
+namespace {
+
+CodecParams decode_ok(std::span<const std::byte> data) {
+    CodecParams params;
+    REQUIRE_EQ(decode_params(data, params), Status::kOk);
+    return params;
+}
+
+Status decode_status(const std::vector<std::byte>& data) {
+    CodecParams params;
+    return decode_params(data, params);
+}
+
+}  // namespace
+
+TEST(params_defaults_match_the_codec_modules) {
+    const CodecParams params;
+    REQUIRE(params.valid());
+    REQUIRE_EQ(params.version, std::uint8_t{2});
+    REQUIRE_EQ(params.lanes, digamma::codec::rans::kDefaultLanes);
+    REQUIRE_EQ(params.rans_scale_bits, digamma::codec::rans::kScaleBits);
+    REQUIRE_EQ(params.min_match, digamma::codec::lz::kMinMatch);
+    REQUIRE_EQ(params.substream_size, digamma::codec::lz::kSegmentSize);
+    REQUIRE_EQ(params.max_match, digamma::codec::lz::kMaxMatchEnc);
+    REQUIRE_EQ(params.rep_count, std::uint8_t{4});
+    REQUIRE_EQ(params.lit_ctx_bits, std::uint8_t{3});
+    REQUIRE(params.window <= digamma::codec::lz::kMaxWindow);
+}
+
+TEST(params_roundtrip) {
+    const CodecParams params;
+    const std::vector<std::byte> encoded = encode_params(params);
+    REQUIRE_EQ(encoded.size(), kCodecParamsSize);
+    const CodecParams parsed = decode_ok(encoded);
+    REQUIRE_EQ(parsed.version, params.version);
+    REQUIRE_EQ(parsed.lanes, params.lanes);
+    REQUIRE_EQ(parsed.rans_scale_bits, params.rans_scale_bits);
+    REQUIRE_EQ(parsed.flags, params.flags);
+    REQUIRE_EQ(parsed.segment_shift, params.segment_shift);
+    REQUIRE_EQ(parsed.min_match, params.min_match);
+    REQUIRE_EQ(parsed.lit_ctx_bits, params.lit_ctx_bits);
+    REQUIRE_EQ(parsed.rep_count, params.rep_count);
+    REQUIRE_EQ(parsed.substream_size, params.substream_size);
+    REQUIRE_EQ(parsed.max_match, params.max_match);
+    REQUIRE_EQ(parsed.window, params.window);
+    REQUIRE_EQ(parsed.parse_mode, params.parse_mode);
+    REQUIRE(encode_params(parsed) == encoded);
+
+    CodecParams no_rep = params;
+    no_rep.flags = static_cast<std::uint8_t>(no_rep.flags & ~0x02u);
+    no_rep.rep_count = 0;
+    no_rep.segment_shift = 0;
+    no_rep.lanes = 1;
+    const CodecParams reparsed = decode_ok(encode_params(no_rep));
+    REQUIRE_EQ(reparsed.lanes, std::uint8_t{1});
+    REQUIRE_EQ(reparsed.segment_shift, std::uint8_t{0});
+    REQUIRE_EQ(reparsed.rep_count, std::uint8_t{0});
+}
+
+TEST(params_short_buffer) {
+    REQUIRE_EQ(decode_status(std::vector<std::byte>(kCodecParamsSize - 1)), Status::kTruncated);
+    REQUIRE_EQ(decode_status({}), Status::kTruncated);
+}
+
+TEST(params_unknown_version_is_checked_first) {
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[0] = std::byte{3};
+    encoded[22] = std::byte{0x55};  // reserved garbage that an unknown version may reuse
+    REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
+}
+
+TEST(params_reserved_field) {
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[22] = std::byte{1};
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+}
+
+TEST(params_flags) {
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[3] = std::byte{0};  // LZ flag missing
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+
+    encoded = encode_params(CodecParams{});
+    encoded[3] = std::byte{0x08};  // unknown bit 3
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+}
+
+TEST(params_lanes_scale_shift) {
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[1] = std::byte{0};
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+    encoded[1] = std::byte{33};
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+
+    encoded = encode_params(CodecParams{});
+    encoded[2] = std::byte{13};
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+
+    encoded = encode_params(CodecParams{});
+    encoded[4] = std::byte{8};
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+}
+
+TEST(params_lit_ctx_and_rep_fields) {
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[6] = std::byte{4};  // lit_ctx_bits > 3
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+
+    encoded = encode_params(CodecParams{});
+    encoded[7] = std::byte{3};  // rep_count != 4 while REP is on
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+
+    encoded = encode_params(CodecParams{});
+    encoded[3] = std::byte{0x05};  // REP off but rep_count still 4
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+}
+
+TEST(params_reserved_features) {
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[21] = std::byte{1};  // dist_mode = SLOT
+    REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
+
+    encoded = encode_params(CodecParams{});
+    encoded[20] = std::byte{2};  // parse_mode
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+}

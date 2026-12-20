@@ -1,0 +1,108 @@
+#include "digamma/codec/dglz2/params.hpp"
+
+#include "byte_io.hpp"
+
+namespace digamma::codec::dglz2 {
+
+bool CodecParams::valid() const noexcept {
+    if (version != kCodecParamsVersion) {
+        return false;
+    }
+    if (lanes == 0 || lanes > rans::kMaxLanes) {
+        return false;
+    }
+    if (rans_scale_bits != kDefaultRansScaleBits) {
+        return false;
+    }
+    if ((flags & kKnownFlags) != flags || (flags & kFlagLz) == 0) {
+        return false;
+    }
+    if (segment_shift != 0 && segment_shift != kDefaultSegmentShift) {
+        return false;
+    }
+    if (min_match != kMinMatch) {
+        return false;
+    }
+    if (lit_ctx_bits > kMaxLitCtxBits) {
+        return false;
+    }
+    if ((flags & kFlagRep) != 0) {
+        if (rep_count != kRepCount) {
+            return false;
+        }
+    } else if (rep_count != 0) {
+        return false;
+    }
+    if (substream_size != kDefaultSubstreamSize) {
+        return false;
+    }
+    if (max_match < lz::kMinMatchEnc || max_match > lz::kMaxMatchEnc) {
+        return false;
+    }
+    if (window > lz::kMaxWindow) {
+        return false;
+    }
+    if (parse_mode > 1) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::byte> encode_params(const CodecParams& params) {
+    std::vector<std::byte> out(kCodecParamsSize, std::byte{0});
+    out[0] = static_cast<std::byte>(params.version);
+    out[1] = static_cast<std::byte>(params.lanes);
+    out[2] = static_cast<std::byte>(params.rans_scale_bits);
+    out[3] = static_cast<std::byte>(params.flags);
+    out[4] = static_cast<std::byte>(params.segment_shift);
+    out[5] = static_cast<std::byte>(params.min_match);
+    out[6] = static_cast<std::byte>(params.lit_ctx_bits);
+    out[7] = static_cast<std::byte>(params.rep_count);
+    detail::store_u32_le(out.data() + 8, params.substream_size);
+    detail::store_u32_le(out.data() + 12, params.max_match);
+    detail::store_u32_le(out.data() + 16, params.window);
+    out[20] = static_cast<std::byte>(params.parse_mode);
+    out[21] = static_cast<std::byte>(params.dist_mode);
+    // out[22..23] reserved
+    return out;
+}
+
+Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept {
+    if (data.size() < kCodecParamsSize) {
+        return Status::kTruncated;
+    }
+
+    CodecParams parsed;
+    parsed.version = std::to_integer<std::uint8_t>(data[0]);
+    if (parsed.version != kCodecParamsVersion) {
+        // Version first: an unknown version may reuse the other fields.
+        return Status::kUnsupported;
+    }
+    parsed.lanes = std::to_integer<std::uint8_t>(data[1]);
+    parsed.rans_scale_bits = std::to_integer<std::uint8_t>(data[2]);
+    parsed.flags = std::to_integer<std::uint8_t>(data[3]);
+    parsed.segment_shift = std::to_integer<std::uint8_t>(data[4]);
+    parsed.min_match = std::to_integer<std::uint8_t>(data[5]);
+    parsed.lit_ctx_bits = std::to_integer<std::uint8_t>(data[6]);
+    parsed.rep_count = std::to_integer<std::uint8_t>(data[7]);
+    parsed.substream_size = detail::load_u32_le(data.data() + 8);
+    parsed.max_match = detail::load_u32_le(data.data() + 12);
+    parsed.window = detail::load_u32_le(data.data() + 16);
+    parsed.parse_mode = std::to_integer<std::uint8_t>(data[20]);
+    parsed.dist_mode = std::to_integer<std::uint8_t>(data[21]);
+    if (detail::load_u16_le(data.data() + 22) != 0) {
+        return Status::kInvalid;
+    }
+
+    if (!parsed.valid()) {
+        return Status::kInvalid;
+    }
+    if (parsed.dist_mode != 0) {
+        // SLOT distances are reserved for a later version.
+        return Status::kUnsupported;
+    }
+    out = parsed;
+    return Status::kOk;
+}
+
+}  // namespace digamma::codec::dglz2

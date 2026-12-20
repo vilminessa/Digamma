@@ -1,0 +1,821 @@
+#include "digamma/codec/dglz2/dglz2.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "byte_io.hpp"
+#include "digamma/codec/dglz2/match_finder.hpp"
+#include "digamma/codec/dglz2/parser.hpp"
+#include "digamma/codec/dglz2/streams.hpp"
+#include "digamma/codec/rans/codec.hpp"
+#include "digamma/codec/rans/model.hpp"
+#include "digamma/codec/rans/serialize.hpp"
+#include "rans_ctx.hpp"
+
+namespace digamma::codec::dglz2 {
+namespace {
+
+using rans::DecodeTable;
+using rans::EncoderOutput;
+using rans::FrameView;
+using rans::FrequencyTable;
+
+constexpr std::size_t kStreamCount = dglz2::kStreamCount;
+
+// 256 frequencies of two bytes each.
+constexpr std::size_t kTableBytes = rans::kSymbols * 2;
+
+// One directory record per (stream, segment).
+struct SegmentEntry {
+    std::uint32_t raw_size = 0;
+    std::uint32_t comp_size = 0;
+};
+
+[[nodiscard]] std::uint8_t stream_bit(std::size_t index) noexcept {
+    return static_cast<std::uint8_t>(1u << index);
+}
+
+[[nodiscard]] std::size_t popcount(std::uint8_t mask) noexcept {
+    return static_cast<std::size_t>(std::popcount(mask));
+}
+
+// Global bound on the raw symbols of all eight streams for a block of `size`
+// bytes: LIT <= size, LL <= matches + 1, ML = D0 = D1 = D2 = matches and
+// REP <= matches, with matches <= size/3 (a match covers at least 3 bytes),
+// so the total is at most size + 6*(size/3) + 1 = 3*size + 1 <= 4*size.
+[[nodiscard]] constexpr std::uint64_t max_raw_symbols(std::uint32_t size) noexcept {
+    return 4ull * size;
+}
+
+[[nodiscard]] std::uint8_t byte_value(std::byte value) noexcept {
+    return std::to_integer<std::uint8_t>(value);
+}
+
+[[nodiscard]] Status from_rans_status(rans::Status status) noexcept {
+    switch (status) {
+        case rans::Status::kOk:
+            return Status::kOk;
+        case rans::Status::kTruncated:
+            return Status::kTruncated;
+        case rans::Status::kCorrupt:
+            return Status::kCorrupt;
+        case rans::Status::kInvalid:
+        default:
+            return Status::kInvalid;
+    }
+}
+
+void append_distance(TokenStreams& streams, StreamIndex index, std::uint32_t segment,
+                     std::uint8_t value) {
+    streams.stream(index).push_back(static_cast<std::byte>(value));
+    streams.segments(index)[segment] += 1;
+}
+
+[[nodiscard]] std::uint8_t stream_mask_of(const TokenStreams& streams) noexcept {
+    std::uint8_t mask = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if (!streams.data[index].empty()) {
+            mask = static_cast<std::uint8_t>(mask | stream_bit(index));
+        }
+    }
+    return mask;
+}
+
+[[nodiscard]] Status build_table(std::span<const std::byte> stream, FrequencyTable& table) noexcept {
+    std::array<std::uint64_t, rans::kSymbols> histogram{};
+    for (const std::byte value : stream) {
+        ++histogram[std::to_integer<std::size_t>(value)];
+    }
+    if (rans::normalize(histogram, static_cast<std::uint64_t>(stream.size()), rans::kScale,
+                        table.freq) != rans::Status::kOk) {
+        return Status::kInvalid;
+    }
+    rans::build_cum(table.freq, table.cum);
+    return Status::kOk;
+}
+
+// Builds the per-context LIT models. Each segment restarts the context chain
+// (prev_literal = 0), exactly like the decoder.
+[[nodiscard]] Status build_lit_model(const TokenStreams& streams, std::uint32_t segments,
+                                     std::uint8_t ctx_bits, LitModel& out) noexcept {
+    out = LitModel{};
+    out.ctx_bits = ctx_bits;
+    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> histogram{};
+    std::array<std::uint64_t, kMaxContexts> totals{};
+
+    const std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
+    std::size_t offset = 0;
+    for (std::uint32_t segment = 0; segment < segments; ++segment) {
+        const std::uint32_t raw = streams.segments(StreamIndex::kLit)[segment];
+        std::uint8_t previous = 0;
+        for (std::uint32_t index = 0; index < raw; ++index) {
+            const std::uint8_t value = byte_value(literals[offset + index]);
+            const std::uint8_t context =
+                ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
+            ++histogram[context][value];
+            ++totals[context];
+            previous = value;
+        }
+        offset += raw;
+    }
+
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+    for (std::size_t context = 0; context < context_count; ++context) {
+        if (totals[context] == 0) {
+            continue;
+        }
+        out.presence = static_cast<std::uint8_t>(out.presence | (1u << context));
+        if (rans::normalize(histogram[context], totals[context], rans::kScale,
+                            out.tables[context].freq) != rans::Status::kOk) {
+            return Status::kInvalid;
+        }
+        rans::build_cum(out.tables[context].freq, out.tables[context].cum);
+    }
+    return Status::kOk;
+}
+
+[[nodiscard]] Status read_table(std::span<const std::byte> payload, std::size_t& cursor,
+                                FrequencyTable& table, DecodeTable& lut) {
+    if (payload.size() - cursor < kTableBytes) {
+        return Status::kTruncated;
+    }
+    for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
+        table.freq[symbol] = detail::load_u16_le(payload.data() + cursor + 2 * symbol);
+    }
+    cursor += kTableBytes;
+    if (rans::total(table.freq) != rans::kScale) {
+        return Status::kInvalid;
+    }
+    rans::build_cum(table.freq, table.cum);
+    if (rans::build_lut(table, rans::kScale, lut) != rans::Status::kOk) {
+        return Status::kInvalid;
+    }
+    return Status::kOk;
+}
+
+void append_table(const FrequencyTable& table, std::vector<std::byte>& out) {
+    for (const std::uint16_t frequency : table.freq) {
+        std::byte encoded[2];
+        detail::store_u16_le(encoded, frequency);
+        out.push_back(encoded[0]);
+        out.push_back(encoded[1]);
+    }
+}
+
+Result compress_impl(std::span<const std::byte> data, const Config& config) {
+    if (data.empty()) {
+        return {Status::kInvalid, {}};
+    }
+    if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.max_block_size == 0 || data.size() > config.max_block_size) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.lanes == 0 || config.lanes > rans::kMaxLanes) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.segment_shift != 0 && config.segment_shift != kDefaultSegmentShift) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.lit_ctx_bits > kMaxLitCtxBits) {
+        return {Status::kInvalid, {}};
+    }
+
+    ParseOptions parse_options;
+    parse_options.match_finder = config.max ? kMaxParams : kFastParams;
+    parse_options.max_window = config.max_window;
+    parse_options.max_match = lz::kMaxMatchEnc;
+    parse_options.rep = config.rep;
+    parse_options.search_all_reps = config.max;
+
+    const std::vector<Token> tokens = parse(data, parse_options);
+
+    const std::uint32_t segments =
+        num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
+    TokenStreams streams;
+    streams.resize_segments(segments);
+
+    for (const Token& token : tokens) {
+        const std::uint32_t segment = segment_of(token.position, config.segment_shift);
+        if (token.kind == Token::Kind::kLiteralRun) {
+            std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
+            for (std::uint32_t offset = 0; offset < token.length; ++offset) {
+                literals.push_back(data[token.position + offset]);
+            }
+            streams.segments(StreamIndex::kLit)[segment] += token.length;
+            lz::append_lz_value(streams.stream(StreamIndex::kLl), token.length);
+            streams.segments(StreamIndex::kLl)[segment] +=
+                static_cast<std::uint32_t>(lz::lz_value_size(token.length));
+        } else {
+            const std::uint32_t matchlen_code = token.length - lz::kMinMatch;
+            lz::append_lz_value(streams.stream(StreamIndex::kMl), matchlen_code);
+            streams.segments(StreamIndex::kMl)[segment] +=
+                static_cast<std::uint32_t>(lz::lz_value_size(matchlen_code));
+            if (config.rep) {
+                streams.stream(StreamIndex::kRep).push_back(
+                    static_cast<std::byte>(token.rep_index >= 0 ? token.rep_index : 4));
+                streams.segments(StreamIndex::kRep)[segment] += 1;
+            }
+            if (token.rep_index < 0) {
+                const std::uint32_t dcode = token.distance - 1;
+                append_distance(streams, StreamIndex::kD0, segment, static_cast<std::uint8_t>(dcode & 0xFFu));
+                append_distance(streams, StreamIndex::kD1, segment,
+                                static_cast<std::uint8_t>((dcode >> 8) & 0xFFu));
+                append_distance(streams, StreamIndex::kD2, segment,
+                                static_cast<std::uint8_t>((dcode >> 16) & 0xFFu));
+            }
+        }
+    }
+
+    const bool rep_used = config.rep && !streams.stream(StreamIndex::kRep).empty();
+    const bool lit_ctx = config.lit_ctx_bits > 0 && !streams.stream(StreamIndex::kLit).empty();
+
+    BlockHeader header;
+    header.version = kFormatVersion;
+    header.flags = kHdrFlagWindowBlock;
+    if (lit_ctx) {
+        header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagLitCtx);
+    }
+    if (rep_used) {
+        header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagRep);
+    }
+    header.uncompressed_size = static_cast<std::uint32_t>(data.size());
+    header.segment_shift = config.segment_shift;
+    header.stream_mask = stream_mask_of(streams);
+    header.num_segments = segments;
+
+    const rans::Params params;
+    std::array<FrequencyTable, kStreamCount> tables{};
+    LitModel lit_model;
+    for (std::size_t index = 1; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        const Status status = build_table(streams.data[index], tables[index]);
+        if (!ok(status)) {
+            return {status, {}};
+        }
+    }
+    if ((header.stream_mask & stream_bit(0)) != 0) {
+        if (lit_ctx) {
+            const Status status = build_lit_model(streams, segments, config.lit_ctx_bits, lit_model);
+            if (!ok(status)) {
+                return {status, {}};
+            }
+        } else {
+            const Status status = build_table(streams.data[0], tables[0]);
+            if (!ok(status)) {
+                return {status, {}};
+            }
+        }
+    }
+
+    // Fixed prefix: header, optional LIT presence bitmap, frequency tables and
+    // a zeroed directory that is patched once each frame is encoded.
+    const std::vector<std::byte> header_bytes = encode_block_header(header);
+    const std::size_t stream_count = popcount(header.stream_mask);
+    const std::size_t entry_count = stream_count * static_cast<std::size_t>(segments);
+    std::vector<std::byte> out;
+    out.reserve(header_bytes.size() + stream_count * kTableBytes + entry_count * 8);
+    out.insert(out.end(), header_bytes.begin(), header_bytes.end());
+
+    const std::size_t context_count = std::size_t{1} << config.lit_ctx_bits;
+    if (lit_ctx) {
+        const std::size_t bitmap_bytes = (context_count + 7) / 8;
+        std::vector<std::byte> bitmap(bitmap_bytes, std::byte{0});
+        for (std::size_t context = 0; context < context_count; ++context) {
+            if ((lit_model.presence & (1u << context)) != 0) {
+                bitmap[context / 8] = static_cast<std::byte>(byte_value(bitmap[context / 8]) |
+                                                            (1u << (context % 8)));
+            }
+        }
+        out.insert(out.end(), bitmap.begin(), bitmap.end());
+    }
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        if (index == 0 && lit_ctx) {
+            for (std::size_t context = 0; context < context_count; ++context) {
+                if ((lit_model.presence & (1u << context)) != 0) {
+                    append_table(lit_model.tables[context], out);
+                }
+            }
+        } else {
+            append_table(tables[index], out);
+        }
+    }
+    const std::size_t directory_offset = out.size();
+    out.resize(directory_offset + entry_count * 8, std::byte{0});
+
+    // Reused across segments: the per-lane regions and the frame buffer keep
+    // their capacity instead of being reallocated for every segment.
+    EncoderOutput encoded;
+    std::vector<std::byte> frame;
+    std::size_t entry_index = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        const std::vector<std::byte>& stream = streams.data[index];
+        const std::vector<std::uint32_t>& segment_sizes = streams.segment_sizes[index];
+        std::size_t offset = 0;
+        for (std::uint32_t segment = 0; segment < segments; ++segment) {
+            const std::uint32_t raw_size = segment_sizes[segment];
+            std::byte* record = out.data() + directory_offset + entry_index * 8;
+            detail::store_u32_le(record, raw_size);
+            if (raw_size != 0) {
+                const std::span<const std::byte> slice(stream.data() + offset, raw_size);
+                Status status = Status::kInvalid;
+                if (index == 0 && lit_ctx) {
+                    status = encode_lit(slice, lit_model, params, config.lanes, encoded);
+                } else {
+                    status = from_rans_status(
+                        rans::encode(slice, tables[index], params, config.lanes, encoded));
+                }
+                if (!ok(status)) {
+                    return {status, {}};
+                }
+                if (rans::write_frame(encoded, raw_size, frame) != rans::Status::kOk) {
+                    return {Status::kInvalid, {}};
+                }
+                if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
+                    return {Status::kInvalid, {}};
+                }
+                detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
+                // `record` is dead after this insert may reallocate `out`.
+                out.insert(out.end(), frame.begin(), frame.end());
+            }
+            ++entry_index;
+            offset += raw_size;
+        }
+        if (offset != stream.size()) {
+            return {Status::kInvalid, {}};
+        }
+    }
+    if (entry_index != entry_count) {
+        return {Status::kInvalid, {}};
+    }
+    return {Status::kOk, std::move(out)};
+}
+
+// --- decoder ---------------------------------------------------------------
+
+// Sequential reader over one entropy-decoded stream.
+class StreamReader {
+public:
+    enum class Error {
+        kNone,
+        kTruncated,
+        kInvalid,
+    };
+
+    explicit StreamReader(std::span<const std::byte> data) noexcept : data_(data) {}
+
+    [[nodiscard]] bool exhausted() const noexcept {
+        return cursor_ == data_.size();
+    }
+
+    Error read_byte(std::uint8_t& out) noexcept {
+        if (cursor_ >= data_.size()) {
+            return Error::kTruncated;
+        }
+        out = byte_value(data_[cursor_++]);
+        return Error::kNone;
+    }
+
+    Error read_bytes(std::size_t count, std::span<const std::byte>& out) noexcept {
+        if (count > data_.size() - cursor_) {
+            return Error::kTruncated;
+        }
+        out = data_.subspan(cursor_, count);
+        cursor_ += count;
+        return Error::kNone;
+    }
+
+    // One LL/ML value: a byte below 255, or 0xFF followed by the canonical
+    // LEB128 of (value - 255).
+    Error read_value(std::uint32_t& out) noexcept {
+        std::uint8_t first = 0;
+        const Error first_error = read_byte(first);
+        if (first_error != Error::kNone) {
+            return first_error;
+        }
+        if (first < 255) {
+            out = first;
+            return Error::kNone;
+        }
+        const lz::VarintDecode decoded = lz::decode_uleb128(data_, cursor_);
+        if (decoded.error == lz::VarintError::kTruncated) {
+            return Error::kTruncated;
+        }
+        if (!decoded.ok()) {
+            return Error::kInvalid;
+        }
+        const std::uint64_t total = 255ull + decoded.value;
+        if (total > 0xFFFFFFFFull) {
+            return Error::kInvalid;
+        }
+        out = static_cast<std::uint32_t>(total);
+        return Error::kNone;
+    }
+
+private:
+    std::span<const std::byte> data_;
+    std::size_t cursor_ = 0;
+};
+
+[[nodiscard]] Status reader_status(StreamReader::Error error) noexcept {
+    return error == StreamReader::Error::kTruncated ? Status::kTruncated : Status::kInvalid;
+}
+
+Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
+                   const CodecParams& params, std::uint32_t max_block_size, std::vector<std::byte>& out) {
+    if (!params.valid()) {
+        return Status::kInvalid;
+    }
+    if (params.dist_mode != 0) {
+        return Status::kUnsupported;
+    }
+    if (expected_size == 0 || max_block_size == 0 || expected_size > max_block_size) {
+        return Status::kInvalid;
+    }
+    const std::uint32_t lanes = params.lanes;
+
+    const std::optional<BlockHeader> parsed = decode_block_header(payload);
+    if (!parsed.has_value()) {
+        return Status::kInvalid;
+    }
+    const BlockHeader header = *parsed;
+    if (header.uncompressed_size != expected_size) {
+        return Status::kInvalid;
+    }
+    if ((header.flags & kHdrFlagTablePerSegment) != 0) {
+        return Status::kUnsupported;
+    }
+    const bool rep = (header.flags & kHdrFlagRep) != 0;
+    const bool lit_ctx = (header.flags & kHdrFlagLitCtx) != 0;
+    if (rep && (params.flags & kFlagRep) == 0) {
+        return Status::kInvalid;
+    }
+    if (lit_ctx && (params.flags & kFlagLitCtx) == 0) {
+        return Status::kInvalid;
+    }
+    if ((header.stream_mask & stream_bit(to_index(StreamIndex::kSlot))) != 0) {
+        return Status::kUnsupported;  // SLOT is reserved for dist_mode != 0
+    }
+    if ((header.stream_mask & stream_bit(to_index(StreamIndex::kRep))) != 0 && !rep) {
+        return Status::kInvalid;
+    }
+
+    const rans::Params rans_params;
+    std::size_t cursor = kHeaderSize;
+
+    // LIT context presence bitmap, then the context tables.
+    LitModel lit_model;
+    lit_model.ctx_bits = params.lit_ctx_bits;
+    const std::size_t context_count = std::size_t{1} << params.lit_ctx_bits;
+    if (lit_ctx) {
+        const std::size_t bitmap_bytes = (context_count + 7) / 8;
+        if (payload.size() - cursor < bitmap_bytes) {
+            return Status::kTruncated;
+        }
+        std::uint8_t presence = 0;
+        for (std::size_t context = 0; context < context_count; ++context) {
+            const std::uint8_t value = byte_value(payload[cursor + context / 8]);
+            if ((value & (1u << (context % 8))) != 0) {
+                presence = static_cast<std::uint8_t>(presence | (1u << context));
+            }
+        }
+        const std::uint8_t last = byte_value(payload[cursor + bitmap_bytes - 1]);
+        if (context_count % 8 != 0 && (last >> (context_count % 8)) != 0) {
+            return Status::kInvalid;  // reserved bits of the bitmap
+        }
+        cursor += bitmap_bytes;
+        lit_model.presence = presence;
+    }
+
+    std::array<FrequencyTable, kStreamCount> tables{};
+    std::array<DecodeTable, kStreamCount> luts{};
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        if (index == to_index(StreamIndex::kLit) && lit_ctx) {
+            for (std::size_t context = 0; context < context_count; ++context) {
+                if ((lit_model.presence & (1u << context)) == 0) {
+                    continue;
+                }
+                const Status status =
+                    read_table(payload, cursor, lit_model.tables[context], lit_model.luts[context]);
+                if (!ok(status)) {
+                    return status;
+                }
+            }
+        } else {
+            const Status status = read_table(payload, cursor, tables[index], luts[index]);
+            if (!ok(status)) {
+                return status;
+            }
+        }
+    }
+
+    const std::size_t entry_count = popcount(header.stream_mask) * static_cast<std::size_t>(header.num_segments);
+    if (entry_count > (payload.size() - cursor) / 8) {
+        return Status::kTruncated;
+    }
+    std::vector<SegmentEntry> directory(entry_count);
+    for (SegmentEntry& entry : directory) {
+        entry.raw_size = detail::load_u32_le(payload.data() + cursor);
+        entry.comp_size = detail::load_u32_le(payload.data() + cursor + 4);
+        cursor += 8;
+    }
+
+    TokenStreams streams;
+    streams.resize_segments(header.num_segments);
+
+    // First pass over the directory: validate the raw sizes and reserve every
+    // stream. The budget is global, so all eight streams together stay bounded.
+    std::uint64_t raw_budget = 0;
+    std::size_t entry_index = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        std::uint64_t stream_total = 0;
+        for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
+            const SegmentEntry entry = directory[entry_index++];
+            if (entry.raw_size == 0 && entry.comp_size != 0) {
+                return Status::kInvalid;
+            }
+            if (entry.raw_size > expected_size) {
+                return Status::kInvalid;
+            }
+            stream_total += entry.raw_size;
+            if (stream_total > expected_size) {
+                return Status::kInvalid;
+            }
+            raw_budget += entry.raw_size;
+            if (raw_budget > max_raw_symbols(expected_size)) {
+                return Status::kInvalid;
+            }
+        }
+        if (stream_total == 0) {
+            // A flagged stream must carry at least one symbol.
+            return Status::kInvalid;
+        }
+        streams.data[index].reserve(static_cast<std::size_t>(stream_total));
+    }
+
+    // Second pass: parse and decode the frames in directory order.
+    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
+    FrameView frame;
+    std::vector<std::byte> segment_data;
+    entry_index = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
+            const SegmentEntry entry = directory[entry_index++];
+            if (entry.raw_size == 0) {
+                continue;  // comp_size is 0, checked in the first pass
+            }
+            if (entry.comp_size < frame_header) {
+                return Status::kInvalid;
+            }
+            if (entry.comp_size > payload.size() - cursor) {
+                return Status::kTruncated;
+            }
+
+            // read_frame reports the whole buffer as consumed on success;
+            // that is exactly entry.comp_size, so it needs no extra check.
+            std::size_t consumed = 0;
+            const Status frame_status =
+                from_rans_status(rans::read_frame(payload.subspan(cursor, entry.comp_size), lanes, frame, consumed));
+            if (!ok(frame_status)) {
+                return frame_status;
+            }
+            if (frame.raw_size != entry.raw_size) {
+                return Status::kCorrupt;
+            }
+
+            Status decode_status = Status::kInvalid;
+            if (index == to_index(StreamIndex::kLit) && lit_ctx) {
+                decode_status = decode_lit(frame.state, frame.lane_len, frame.payload, frame.raw_size,
+                                           expected_size, lit_model, rans_params, lanes, segment_data);
+            } else {
+                decode_status = from_rans_status(
+                    rans::decode(frame.state, frame.lane_len, frame.payload, frame.raw_size, expected_size,
+                                 luts[index], rans_params, lanes, segment_data));
+            }
+            if (!ok(decode_status)) {
+                return decode_status;
+            }
+            streams.data[index].insert(streams.data[index].end(), segment_data.begin(), segment_data.end());
+            streams.segment_sizes[index][segment] = entry.raw_size;
+            cursor += entry.comp_size;
+        }
+    }
+
+    if (cursor != payload.size()) {
+        return Status::kCorrupt;  // bytes after the last frame
+    }
+
+    // LZ reconstruction with repeat distances; mirrors the parser's MTF rule.
+    StreamReader lit(streams.view(StreamIndex::kLit));
+    StreamReader ll(streams.view(StreamIndex::kLl));
+    StreamReader ml(streams.view(StreamIndex::kMl));
+    StreamReader d0(streams.view(StreamIndex::kD0));
+    StreamReader d1(streams.view(StreamIndex::kD1));
+    StreamReader d2(streams.view(StreamIndex::kD2));
+    StreamReader rep_stream(streams.view(StreamIndex::kRep));
+    StreamReader slot_stream(streams.view(StreamIndex::kSlot));
+
+    const std::uint32_t window = params.window == 0 ? lz::kMaxWindow : params.window;
+    std::array<std::uint32_t, 4> reps{1, 1, 1, 1};
+
+    const auto read_distance = [](StreamReader& d0, StreamReader& d1, StreamReader& d2,
+                                  std::uint32_t& distance) -> Status {
+        std::uint8_t b0 = 0;
+        std::uint8_t b1 = 0;
+        std::uint8_t b2 = 0;
+        StreamReader::Error error = d0.read_byte(b0);
+        if (error != StreamReader::Error::kNone) {
+            return reader_status(error);
+        }
+        error = d1.read_byte(b1);
+        if (error != StreamReader::Error::kNone) {
+            return reader_status(error);
+        }
+        error = d2.read_byte(b2);
+        if (error != StreamReader::Error::kNone) {
+            return reader_status(error);
+        }
+        const std::uint32_t dcode =
+            static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 8) |
+            (static_cast<std::uint32_t>(b2) << 16);
+        distance = dcode + 1;  // never 0: 0xFFFFFF is 16 MiB
+        return Status::kOk;
+    };
+
+    out.reserve(expected_size);
+    std::uint32_t position = 0;
+    while (position < expected_size) {
+        std::uint32_t literal_count = 0;
+        StreamReader::Error error = ll.read_value(literal_count);
+        if (error != StreamReader::Error::kNone) {
+            return reader_status(error);
+        }
+        if (static_cast<std::uint64_t>(position) + literal_count > expected_size) {
+            return Status::kCorrupt;
+        }
+        std::span<const std::byte> literals;
+        error = lit.read_bytes(literal_count, literals);
+        if (error != StreamReader::Error::kNone) {
+            return reader_status(error);
+        }
+        out.insert(out.end(), literals.begin(), literals.end());
+        position += literal_count;
+        if (position == expected_size) {
+            break;  // the trailing literal run (possibly empty) ended the block
+        }
+
+        std::uint32_t matchlen_code = 0;
+        error = ml.read_value(matchlen_code);
+        if (error != StreamReader::Error::kNone) {
+            return reader_status(error);
+        }
+        const std::uint64_t length64 = static_cast<std::uint64_t>(matchlen_code) + lz::kMinMatch;
+        if (length64 > static_cast<std::uint64_t>(expected_size) - position) {
+            return Status::kCorrupt;
+        }
+        const std::uint32_t length = static_cast<std::uint32_t>(length64);
+
+        std::uint32_t distance = 0;
+        if (rep) {
+            std::uint8_t code = 0;
+            error = rep_stream.read_byte(code);
+            if (error != StreamReader::Error::kNone) {
+                return reader_status(error);
+            }
+            if (code < kRepCount) {
+                distance = reps[code];
+                const std::uint32_t chosen = reps[code];
+                for (std::size_t slot = code; slot > 0; --slot) {
+                    reps[slot] = reps[slot - 1];
+                }
+                reps[0] = chosen;
+            } else if (code == 4) {
+                const Status status = read_distance(d0, d1, d2, distance);
+                if (!ok(status)) {
+                    return status;
+                }
+                for (std::size_t slot = reps.size() - 1; slot > 0; --slot) {
+                    reps[slot] = reps[slot - 1];
+                }
+                reps[0] = distance;
+            } else {
+                return Status::kCorrupt;
+            }
+        } else {
+            const Status status = read_distance(d0, d1, d2, distance);
+            if (!ok(status)) {
+                return status;
+            }
+        }
+
+        if (distance == 0 || distance > position) {
+            return Status::kCorrupt;
+        }
+        if (distance > window) {
+            return Status::kCorrupt;
+        }
+
+        const std::size_t old_size = out.size();
+        out.resize(old_size + length);
+        if (distance >= length) {
+            std::memcpy(out.data() + old_size, out.data() + old_size - distance, length);
+        } else {
+            // Overlapping copy. Seed one period from the preceding bytes, then
+            // double the written region: the region is periodic with period
+            // `distance`, so copying from its start is always correct and
+            // costs O(log(length / distance)) memcpy calls instead of one per
+            // byte.
+            std::byte* const destination = out.data() + old_size;
+            std::uint32_t written = std::min(distance, length);
+            std::memcpy(destination, destination - distance, written);
+            while (written < length) {
+                const std::uint32_t chunk = std::min(written, length - written);
+                std::memcpy(destination + written, destination, chunk);
+                written += chunk;
+            }
+        }
+        position += length;
+    }
+
+    if (!lit.exhausted() || !ll.exhausted() || !ml.exhausted() || !d0.exhausted() || !d1.exhausted() ||
+        !d2.exhausted() || !rep_stream.exhausted() || !slot_stream.exhausted()) {
+        return Status::kCorrupt;
+    }
+    return Status::kOk;
+}
+
+}  // namespace
+
+Result compress(std::span<const std::byte> data, const Config& config) {
+    try {
+        return compress_impl(data, config);
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
+    }
+}
+
+CodecParams params_of(const Config& config) {
+    CodecParams params;
+    params.version = kCodecParamsVersion;
+    params.lanes = static_cast<std::uint8_t>(config.lanes);
+    params.flags = kFlagLz;
+    if (config.rep) {
+        params.flags = static_cast<std::uint8_t>(params.flags | kFlagRep);
+    }
+    if (config.lit_ctx_bits > 0) {
+        params.flags = static_cast<std::uint8_t>(params.flags | kFlagLitCtx);
+    }
+    params.segment_shift = config.segment_shift;
+    params.lit_ctx_bits = config.lit_ctx_bits;
+    params.rep_count = config.rep ? kRepCount : std::uint8_t{0};
+    params.parse_mode = config.max ? std::uint8_t{1} : std::uint8_t{0};
+    params.window = config.max_window == lz::kMaxWindow ? 0u : config.max_window;
+    return params;
+}
+
+Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                  const CodecParams& params, std::uint32_t max_block_size) {
+    try {
+        std::vector<std::byte> out;
+        const Status status = decode_impl(payload, expected_size, params, max_block_size, out);
+        if (!ok(status)) {
+            return {status, {}};
+        }
+        return {Status::kOk, std::move(out)};
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
+    }
+}
+
+}  // namespace digamma::codec::dglz2
