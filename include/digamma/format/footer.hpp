@@ -8,6 +8,8 @@
 
 namespace digamma::format {
 
+class ByteSource;
+
 // Fixed 64-byte trailer: the authoritative source of offsets and sizes.
 struct Footer {
     uint64_t archive_size = 0;
@@ -31,8 +33,11 @@ struct FooterLocation {
 [[nodiscard]] Result<Footer> decode_footer(std::span<const std::byte, kFooterSize> in) noexcept;
 
 // Scans backwards for a candidate footer. A candidate is only accepted when
-// its CRC is valid, archive_size equals the real buffer size and every offset
+// its CRC is valid, archive_size equals the real source size and every offset
 // and size fits inside the archive. The first valid candidate from the end wins.
+[[nodiscard]] Result<FooterLocation> find_footer(ByteSource& source) noexcept;
+
+// Convenience overload over an in-memory archive.
 [[nodiscard]] Result<FooterLocation> find_footer(std::span<const std::byte> archive) noexcept;
 
 // Checks that footer offsets/sizes lie inside archive_size (used by both

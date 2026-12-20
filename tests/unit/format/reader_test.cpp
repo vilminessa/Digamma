@@ -119,7 +119,7 @@ TEST(format_reader_block_archive) {
     REQUIRE_EQ(reader.value().block_count(), uint64_t{1});
     REQUIRE_EQ(reader.value().blocks()[0].index.offset, uint64_t{4096});
     REQUIRE_EQ(reader.value().blocks()[0].header.uncompressed_size, uint32_t{100});
-    REQUIRE(reader.value().blocks()[0].checksum_supported);  // CRC32C was verified
+    REQUIRE(reader.value().blocks()[0].checksum_supported);  // CRC32C is a supported algorithm
     REQUIRE_EQ(reader.value().toc().entries.size(), std::size_t{1});
     REQUIRE_EQ(reader.value().toc().entries[0].extents->size(), std::size_t{1});
 }
@@ -134,12 +134,18 @@ TEST(format_reader_block_archive_unknown_checksum_is_skipped) {
     REQUIRE(!reader.value().blocks()[0].checksum_supported);
 }
 
-TEST(format_reader_block_archive_bad_checksum) {
+TEST(format_reader_block_archive_checksum_checked_at_load) {
     std::vector<std::byte> archive = make_block_archive(1);
     flip_byte(archive, 4096 + kBlockHeaderSize + 10);  // corrupt the stored payload
     const Result<ArchiveReader> reader = ArchiveReader::open(archive);
-    REQUIRE(!reader.ok());
-    REQUIRE(reader.error() == FormatError::kBadBlockCrc);
+    // Structures are still valid: open only validates the container (level `l`).
+    REQUIRE(reader.ok());
+    REQUIRE(reader.value().blocks()[0].checksum_supported);
+    // The payload checksum is checked when the block is loaded (level `t`/`x`).
+    const Result<std::vector<std::byte>> payload = reader.value().read_block_payload(0);
+    REQUIRE(payload.ok());
+    REQUIRE(digamma::util::crc32c(payload.value()) !=
+            static_cast<uint32_t>(reader.value().blocks()[0].index.checksum));
 }
 
 TEST(format_reader_meta_and_pathx) {

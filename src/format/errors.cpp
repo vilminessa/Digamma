@@ -40,6 +40,8 @@ const char* to_string(FormatError error) noexcept {
             return "compressed size mismatch";
         case FormatError::kUnsupportedCodec:
             return "codec not supported yet";
+        case FormatError::kCodecError:
+            return "codec failure";
         case FormatError::kBadArchiveSize:
             return "archive size mismatch";
         case FormatError::kFooterNotFound:

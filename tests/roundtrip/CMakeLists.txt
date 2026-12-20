@@ -9,3 +9,9 @@ target_link_libraries(digamma_extract_test PRIVATE digamma_core digamma_test_sup
 digamma_set_warnings(digamma_extract_test)
 
 add_test(NAME roundtrip.extract COMMAND digamma_extract_test)
+
+add_executable(digamma_reader_differential_test reader_differential_test.cpp)
+target_link_libraries(digamma_reader_differential_test PRIVATE digamma_core digamma_test_support)
+digamma_set_warnings(digamma_reader_differential_test)
+
+add_test(NAME roundtrip.reader_differential COMMAND digamma_reader_differential_test)

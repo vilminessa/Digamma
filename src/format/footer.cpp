@@ -1,7 +1,10 @@
 #include "digamma/format/footer.hpp"
 
 #include <algorithm>
+#include <array>
+#include <vector>
 
+#include "digamma/format/byte_source.hpp"
 #include "digamma/util/byte_io.hpp"
 #include "digamma/util/crc32c.hpp"
 
@@ -79,32 +82,61 @@ bool footer_bounds_valid(const Footer& footer) noexcept {
     return true;
 }
 
-Result<FooterLocation> find_footer(std::span<const std::byte> archive) noexcept {
-    if (archive.size() < kFooterSize) {
+Result<FooterLocation> find_footer(ByteSource& source) noexcept {
+    const uint64_t file_size = source.size();
+    if (file_size < kFooterSize) {
         return FormatError::kFooterNotFound;
     }
 
-    // Walk candidate positions from the end towards the start.
-    for (std::size_t position = archive.size() - kFooterSize + 1; position-- > 0;) {
-        if (!std::equal(kMagic2.begin(), kMagic2.end(), archive.begin() + static_cast<std::ptrdiff_t>(position))) {
-            continue;
+    // Fast path: in v1 the footer is the last 64 bytes.
+    {
+        std::array<std::byte, kFooterSize> bytes{};
+        if (const FormatError error = source.read(file_size - kFooterSize, bytes); error != FormatError::kOk) {
+            return error;
         }
-        const std::span<const std::byte, kFooterSize> candidate(archive.data() + position, kFooterSize);
-        const Result<Footer> decoded = decode_footer(candidate);
-        if (!decoded.ok()) {
-            continue;  // bad CRC / bad magic / bad reserved: reject and keep scanning
+        const Result<Footer> decoded = decode_footer(bytes);
+        if (decoded.ok() && decoded.value().archive_size == file_size && footer_bounds_valid(decoded.value())) {
+            return FooterLocation{file_size - kFooterSize, decoded.value()};
         }
-        const Footer& footer = decoded.value();
-        if (footer.archive_size != archive.size()) {
-            continue;
+    }
+
+    // Slow path: 64 KiB windows with kFooterSize-1 bytes of overlap.
+    constexpr uint64_t kWindow = 64 * 1024;
+    constexpr uint64_t kOverlap = kFooterSize - 1;
+    uint64_t end = file_size;
+    while (end > 0) {
+        const uint64_t start = end > kWindow ? end - kWindow : 0;
+        const uint64_t length = end - start;
+        std::vector<std::byte> window(static_cast<std::size_t>(length));
+        if (const FormatError error = source.read(start, window); error != FormatError::kOk) {
+            return error;
         }
-        if (!footer_bounds_valid(footer)) {
-            continue;
+        if (length >= kFooterSize) {
+            for (uint64_t position = length - kFooterSize + 1; position-- > 0;) {
+                if (!std::equal(kMagic2.begin(), kMagic2.end(),
+                                window.begin() + static_cast<std::ptrdiff_t>(position))) {
+                    continue;
+                }
+                const std::span<const std::byte, kFooterSize> candidate(window.data() + position, kFooterSize);
+                const Result<Footer> decoded = decode_footer(candidate);
+                if (decoded.ok() && decoded.value().archive_size == file_size &&
+                    footer_bounds_valid(decoded.value())) {
+                    return FooterLocation{start + position, decoded.value()};
+                }
+            }
         }
-        return FooterLocation{static_cast<uint64_t>(position), footer};
+        if (start == 0) {
+            break;
+        }
+        end = start + kOverlap;
     }
 
     return FormatError::kFooterNotFound;
+}
+
+Result<FooterLocation> find_footer(std::span<const std::byte> archive) noexcept {
+    SpanByteSource source(archive);
+    return find_footer(source);
 }
 
 }  // namespace digamma::format

@@ -1,6 +1,7 @@
 # Sources for the archive format layer (.v6 container).
 set(DIGAMMA_FORMAT_SOURCES
     block.cpp
+    byte_source.cpp
     chunk.cpp
     errors.cpp
     file_header.cpp

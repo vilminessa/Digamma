@@ -1,8 +1,8 @@
 #include "digamma/format/chunk.hpp"
 
-#include <algorithm>
 #include <array>
 
+#include "digamma/format/byte_source.hpp"
 #include "digamma/format/serialize.hpp"
 #include "digamma/util/byte_io.hpp"
 #include "digamma/util/crc32c.hpp"
@@ -38,15 +38,18 @@ Result<ChunkHeader> decode_chunk_header(std::span<const std::byte, kChunkHeaderS
     return header;
 }
 
-Result<ChunkView> read_chunk(std::span<const std::byte> archive, uint64_t offset,
-                             bool allow_compression) noexcept {
-    if (offset > archive.size() || archive.size() - offset < kChunkHeaderSize) {
+Result<ChunkData> read_chunk(ByteSource& source, uint64_t offset, bool allow_compression) noexcept {
+    const uint64_t source_size = source.size();
+    if (offset > source_size || source_size - offset < kChunkHeaderSize) {
         return FormatError::kTruncated;
     }
 
-    const auto header_span = std::span<const std::byte, kChunkHeaderSize>(
-        archive.data() + offset, kChunkHeaderSize);
-    const Result<ChunkHeader> decoded = decode_chunk_header(header_span);
+    std::array<std::byte, kChunkHeaderSize> header_bytes{};
+    if (const FormatError error = source.read(offset, header_bytes); error != FormatError::kOk) {
+        return error;
+    }
+    const Result<ChunkHeader> decoded =
+        decode_chunk_header(std::span<const std::byte, kChunkHeaderSize>(header_bytes));
     if (!decoded.ok()) {
         return decoded.error();
     }
@@ -61,56 +64,70 @@ Result<ChunkView> read_chunk(std::span<const std::byte> archive, uint64_t offset
     }
 
     const uint64_t payload_start = offset + kChunkHeaderSize;
-    if (header.stored_size > archive.size() - payload_start) {
+    if (header.stored_size > source_size - payload_start) {
         return FormatError::kTruncated;
     }
-    const std::span<const std::byte> stored =
-        archive.subspan(static_cast<std::size_t>(payload_start), static_cast<std::size_t>(header.stored_size));
 
-    if (util::crc32c(stored) != header.crc32c) {
+    ChunkData result;
+    result.header = header;
+    result.payload.resize(static_cast<std::size_t>(header.stored_size));
+    if (const FormatError error = source.read(payload_start, result.payload);
+        error != FormatError::kOk) {
+        return error;
+    }
+    if (util::crc32c(result.payload) != header.crc32c) {
         return FormatError::kBadChunkCrc;
     }
-
-    ChunkView view;
-    view.header = header;
-    view.stored_payload = stored;
 
     if ((header.flags & kChfCompressed) == 0) {
         if (header.stored_size != header.payload_size) {
             return FormatError::kCompressedMismatch;
         }
-        view.payload = stored;
     } else {
         if (!allow_compression) {
             return FormatError::kBadChunkType;
         }
-        if (stored.size() < 6) {
+        if (result.payload.size() < 6) {
             return FormatError::kCompressedMismatch;
         }
-        const uint16_t codec_id = util::load_u16_le(stored.data());
-        const uint32_t uncompressed_size = util::load_u32_le(stored.data() + 2);
-        if (uncompressed_size != header.payload_size) {
+        CodecFrame frame;
+        frame.codec_id = util::load_u16_le(result.payload.data());
+        frame.uncompressed_size = util::load_u32_le(result.payload.data() + 2);
+        if (frame.uncompressed_size != header.payload_size) {
             return FormatError::kCompressedMismatch;
         }
-        if (codec_id == kCodecStore) {
+        if (frame.codec_id == kCodecStore) {
             return FormatError::kCompressedMismatch;  // STORE is never flagged compressed
         }
-        // DGLZ and every other codec are implemented by another module.
-        return FormatError::kUnsupportedCodec;
+        result.codec = frame;
     }
 
     const uint64_t padding = pad_to_8(header.stored_size);
-    if (padding > archive.size() - payload_start - header.stored_size) {
+    if (padding > source_size - payload_start - header.stored_size) {
         return FormatError::kTruncated;
     }
-    const std::span<const std::byte> pad_bytes = archive.subspan(
-        static_cast<std::size_t>(payload_start + header.stored_size), static_cast<std::size_t>(padding));
-    if (std::any_of(pad_bytes.begin(), pad_bytes.end(), [](std::byte b) { return b != std::byte{0}; })) {
-        return FormatError::kNonZeroPadding;
+    if (padding > 0) {
+        std::array<std::byte, 8> pad{};
+        const std::span<std::byte> pad_span(pad.data(), static_cast<std::size_t>(padding));
+        if (const FormatError error = source.read(payload_start + header.stored_size, pad_span);
+            error != FormatError::kOk) {
+            return error;
+        }
+        for (std::size_t index = 0; index < padding; ++index) {
+            if (pad[index] != std::byte{0}) {
+                return FormatError::kNonZeroPadding;
+            }
+        }
     }
 
-    view.next_offset = payload_start + header.stored_size + padding;
-    return view;
+    result.next_offset = payload_start + header.stored_size + padding;
+    return result;
+}
+
+Result<ChunkData> read_chunk(std::span<const std::byte> archive, uint64_t offset,
+                             bool allow_compression) noexcept {
+    SpanByteSource source(archive);
+    return read_chunk(source, offset, allow_compression);
 }
 
 std::vector<std::byte> build_store_chunk(uint32_t type, uint16_t version, std::span<const std::byte> payload) {

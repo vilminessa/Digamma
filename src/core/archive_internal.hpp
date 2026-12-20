@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -19,16 +18,16 @@
 #include "digamma/format/file_header.hpp"
 #include "digamma/format/footer.hpp"
 #include "digamma/format/metadata.hpp"
+#include "digamma/format/reader.hpp"
 #include "digamma/format/toc.hpp"
 #include "codec_registry.hpp"
 
 namespace digamma::core::detail {
 
-// An archive opened for random access. The file stays on disk; chunks and
-// blocks are read on demand through `stream`.
+// An archive opened for random access. The shared format reader owns the byte
+// source (the file stays on disk); chunks and blocks are read on demand.
 struct OpenedArchive {
-    std::ifstream stream;
-    std::uint64_t file_size = 0;
+    format::ArchiveReader reader;
     format::FileHeader header;
     format::Footer footer;
     format::Toc toc;

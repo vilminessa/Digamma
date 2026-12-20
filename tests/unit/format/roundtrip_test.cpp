@@ -13,7 +13,10 @@
 #include "digamma/format/file_header.hpp"
 #include "digamma/format/footer.hpp"
 #include "digamma/format/metadata.hpp"
+#include "digamma/format/reader.hpp"
+#include "digamma/format/serialize.hpp"
 #include "digamma/format/toc.hpp"
+#include "digamma/util/crc32c.hpp"
 #include "format_test_util.hpp"
 #include "test.hpp"
 
@@ -100,7 +103,7 @@ TEST(format_roundtrip_chunk) {
     const std::vector<std::byte> payload = text_bytes("hello chunk!");
     const std::vector<std::byte> chunk = build_store_chunk(kChunkToc, 1, payload);
 
-    const Result<ChunkView> view = read_chunk(chunk, 0, true);
+    const Result<ChunkData> view = read_chunk(chunk, 0, true);
     REQUIRE(view.ok());
     REQUIRE_EQ(view.value().header.type, kChunkToc);
     REQUIRE_EQ(view.value().header.version, uint16_t{1});
@@ -339,4 +342,117 @@ TEST(format_roundtrip_archive_with_entries) {
     const Result<std::vector<std::byte>> encoded = encode_toc(toc);
     REQUIRE(encoded.ok());
     REQUIRE(decode_toc(encoded.value()).ok());
+}
+
+namespace {
+
+// Pretends to be a codec: "decompression" is the identity.
+class IdentityChunkDecoder final : public ChunkDecoder {
+public:
+    Result<std::vector<std::byte>> decode(uint16_t codec_id, std::span<const std::byte> bitstream,
+                                          uint64_t uncompressed_size,
+                                          std::span<const CodecInfo> codec_table) const override {
+        (void)codec_id;
+        (void)codec_table;
+        if (bitstream.size() != uncompressed_size) {
+            return FormatError::kCodecError;
+        }
+        return std::vector<std::byte>(bitstream.begin(), bitstream.end());
+    }
+};
+
+// An archive whose TOC chunk is flagged compressed with a codec frame around
+// the plain TOC payload. The format layer must hand the bitstream to the
+// decoder instead of rejecting the codec itself.
+std::vector<std::byte> make_compressed_toc_archive() {
+    Toc toc;
+    TocEntry dir;
+    dir.type = EntryType::kDir;
+    dir.name = text_bytes("d");
+    toc.entries.push_back(dir);
+    const Result<std::vector<std::byte>> toc_payload = encode_toc(toc);
+    REQUIRE(toc_payload.ok());
+    const std::vector<std::byte>& plain = toc_payload.value();
+
+    BufferWriter stored;
+    stored.u16(kCodecDglz);
+    stored.u32(static_cast<uint32_t>(plain.size()));
+    stored.bytes(plain);
+    const std::vector<std::byte> stored_bytes = stored.take();
+
+    ChunkHeader chunk_header;
+    chunk_header.type = kChunkToc;
+    chunk_header.version = 1;
+    chunk_header.flags = kChfCompressed;
+    chunk_header.payload_size = plain.size();
+    chunk_header.stored_size = stored_bytes.size();
+    chunk_header.crc32c = digamma::util::crc32c(stored_bytes);
+
+    BufferWriter chunk;
+    std::array<std::byte, kChunkHeaderSize> chunk_header_bytes{};
+    REQUIRE_EQ(encode_chunk_header(chunk_header, chunk_header_bytes), FormatError::kOk);
+    chunk.bytes(chunk_header_bytes);
+    chunk.bytes(stored_bytes);
+    chunk.zeros(static_cast<std::size_t>(pad_to_8(stored_bytes.size())));
+
+    const uint64_t toc_offset = align_up(kFileHeaderSize, kDefaultBlockAlignment);
+    const uint64_t footer_offset = toc_offset + chunk.size();
+    const uint64_t archive_size = footer_offset + kFooterSize;
+
+    FileHeader file_header;
+    file_header.toc_offset = toc_offset;
+    file_header.blkx_offset = kNoOffset;
+    file_header.pathx_offset = kNoOffset;
+    file_header.block_count = 0;
+    file_header.entry_count = 1;
+
+    std::vector<std::byte> archive(static_cast<std::size_t>(archive_size), std::byte{0});
+    std::array<std::byte, kFileHeaderSize> file_header_bytes{};
+    REQUIRE_EQ(encode_file_header(file_header, file_header_bytes), FormatError::kOk);
+    for (std::size_t index = 0; index < file_header_bytes.size(); ++index) {
+        archive[index] = file_header_bytes[index];
+    }
+    for (std::size_t index = 0; index < chunk.size(); ++index) {
+        archive[static_cast<std::size_t>(toc_offset) + index] = chunk.data()[index];
+    }
+
+    Footer footer;
+    footer.archive_size = archive_size;
+    footer.toc_offset = toc_offset;
+    footer.blkx_offset = kNoOffset;
+    footer.pathx_offset = kNoOffset;
+    footer.toc_size = static_cast<uint32_t>(stored_bytes.size());
+    std::array<std::byte, kFooterSize> footer_bytes{};
+    REQUIRE_EQ(encode_footer(footer, footer_bytes), FormatError::kOk);
+    for (std::size_t index = 0; index < footer_bytes.size(); ++index) {
+        archive[static_cast<std::size_t>(footer_offset) + index] = footer_bytes[index];
+    }
+    return archive;
+}
+
+}  // namespace
+
+TEST(format_compressed_toc_is_codec_agnostic) {
+    const std::vector<std::byte> archive = make_compressed_toc_archive();
+
+    // The format layer reports the codec frame and never decodes it itself.
+    const Result<ChunkData> chunk = read_chunk(archive, 0x1000, true);
+    REQUIRE(chunk.ok());
+    REQUIRE(chunk.value().codec.has_value());
+    REQUIRE_EQ(chunk.value().codec->codec_id, kCodecDglz);
+    REQUIRE_EQ(chunk.value().codec->uncompressed_size, chunk.value().header.payload_size);
+    REQUIRE(!chunk.value().codec_bitstream().empty());
+
+    // Without a decoder the compressed TOC is unsupported...
+    const Result<ArchiveReader> store_only = ArchiveReader::open(archive);
+    REQUIRE(!store_only.ok());
+    REQUIRE(store_only.error() == FormatError::kUnsupportedCodec);
+
+    // ...but a caller-provided decoder makes it readable. The format layer
+    // never links a codec.
+    const IdentityChunkDecoder decoder;
+    const Result<ArchiveReader> decoded = ArchiveReader::open(archive, decoder);
+    REQUIRE(decoded.ok());
+    REQUIRE_EQ(decoded.value().toc().entries.size(), std::size_t{1});
+    REQUIRE_EQ(text_of(decoded.value().toc().entries[0].name), std::string("d"));
 }

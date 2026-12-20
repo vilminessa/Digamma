@@ -27,6 +27,7 @@ enum class FormatError : uint8_t {
     kBadChunkOrder,       // chunks out of order or a stray chunk
     kCompressedMismatch,  // stored_size / payload_size / codec frame disagree
     kUnsupportedCodec,    // codec id is reserved or not implemented yet
+    kCodecError,          // the codec failed to decode a payload
     kBadArchiveSize,      // footer archive_size != actual size
     kFooterNotFound,      // no valid footer in the file
     kOffsetOutOfRange,    // an offset or size points past the archive

@@ -134,7 +134,7 @@ TEST(format_negative_chunk_nonzero_padding) {
     const std::vector<std::byte> chunk = build_store_chunk(kChunkToc, 1, text_bytes("eleven-byte"));
     std::vector<std::byte> padded = chunk;
     padded.back() = std::byte{1};  // last padding byte
-    const Result<ChunkView> view = read_chunk(padded, 0, true);
+    const Result<ChunkData> view = read_chunk(padded, 0, true);
     REQUIRE(!view.ok());
     REQUIRE(view.error() == FormatError::kNonZeroPadding);
 }
@@ -353,7 +353,7 @@ TEST(format_negative_chunk_bad_class) {
     // Class byte 0x40 is neither ancillary (0x00) nor critical (0x80).
     const std::vector<std::byte> chunk =
         build_store_chunk(make_fourcc('X', 'X', 'X', 0x40), 1, text_bytes("payload"));
-    const Result<ChunkView> view = read_chunk(chunk, 0, true);
+    const Result<ChunkData> view = read_chunk(chunk, 0, true);
     REQUIRE(!view.ok());
     REQUIRE(view.error() == FormatError::kBadChunkClass);
 }
