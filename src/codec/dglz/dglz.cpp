@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "byte_io.hpp"
+#include "digamma/codec/byte_io.hpp"
 #include "digamma/codec/lz/decoder.hpp"
 #include "digamma/codec/lz/encoder.hpp"
 #include "digamma/codec/rans/codec.hpp"
@@ -169,7 +169,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         }
         for (const std::uint16_t frequency : tables[index].freq) {
             std::byte encoded[2];
-            detail::store_u16_le(encoded, frequency);
+            store_u16_le(encoded, frequency);
             out.push_back(encoded[0]);
             out.push_back(encoded[1]);
         }
@@ -192,7 +192,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
             const std::uint32_t raw_size = segment_sizes[segment];
             std::byte* record = out.data() + directory_offset + entry_index * 8;
-            detail::store_u32_le(record, raw_size);
+            store_u32_le(record, raw_size);
             if (raw_size != 0) {
                 if (rans::encode(std::span<const std::byte>(stream.data() + offset, raw_size), tables[index],
                                  params, config.lanes, encoded) != rans::Status::kOk) {
@@ -204,7 +204,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
                 if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
                     return {Status::kInvalid, {}};
                 }
-                detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
+                store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
                 // `record` is dead after this insert may reallocate `out`.
                 out.insert(out.end(), frame.begin(), frame.end());
             }
@@ -256,7 +256,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             return Status::kTruncated;
         }
         for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
-            tables[index].freq[symbol] = detail::load_u16_le(payload.data() + cursor + 2 * symbol);
+            tables[index].freq[symbol] = load_u16_le(payload.data() + cursor + 2 * symbol);
         }
         cursor += kTableBytes;
         if (rans::total(tables[index].freq) != params.scale) {
@@ -274,8 +274,8 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
     std::vector<SegmentEntry> directory(entry_count);
     for (SegmentEntry& entry : directory) {
-        entry.raw_size = detail::load_u32_le(payload.data() + cursor);
-        entry.comp_size = detail::load_u32_le(payload.data() + cursor + 4);
+        entry.raw_size = load_u32_le(payload.data() + cursor);
+        entry.comp_size = load_u32_le(payload.data() + cursor + 4);
         cursor += 8;
     }
 

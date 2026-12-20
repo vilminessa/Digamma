@@ -103,18 +103,13 @@ std::optional<uint64_t> BufferReader::varint() noexcept {
         return std::nullopt;
     }
     std::size_t offset = 0;
-    const std::optional<uint64_t> value = util::decode_varint(rest(), offset);
-    if (!value) {
-        failed_ = true;
-        return std::nullopt;
-    }
-    // The format requires canonical LEB128: no overlong encodings.
-    if (util::varint_size(*value) != offset) {
+    const util::VarintDecode decoded = util::decode_varint_canonical(rest(), offset);
+    if (!decoded.ok()) {
         failed_ = true;
         return std::nullopt;
     }
     cursor_ += offset;
-    return value;
+    return decoded.value;
 }
 
 std::optional<int64_t> BufferReader::zigzag() noexcept {

@@ -11,9 +11,12 @@
 #include "test.hpp"
 
 using digamma::util::decode_varint;
+using digamma::util::decode_varint_canonical;
 using digamma::util::encode_varint;
 using digamma::util::kMaxVarintBytes;
 using digamma::util::varint_size;
+using digamma::util::VarintDecode;
+using digamma::util::VarintError;
 using digamma::util::zigzag_decode;
 using digamma::util::zigzag_encode;
 
@@ -105,6 +108,57 @@ TEST(varint_encode_too_small) {
     std::array<std::byte, 1> buffer{};
     REQUIRE_EQ(encode_varint(300, buffer), std::size_t{0});
     REQUIRE_EQ(encode_varint(127, buffer), std::size_t{1});
+}
+
+TEST(varint_canonical_rejects_non_canonical) {
+    // Redundant trailing zero groups: the same value has a shorter encoding.
+    for (const std::vector<std::byte>& data :
+         {to_bytes({0x80, 0x00}), to_bytes({0x81, 0x00}), to_bytes({0xFF, 0x00})}) {
+        std::size_t offset = 0;
+        const VarintDecode decoded = decode_varint_canonical(data, offset);
+        REQUIRE_EQ(decoded.error, VarintError::kNonCanonical);
+        REQUIRE_EQ(offset, std::size_t{0});  // offset is left untouched
+    }
+    // The legacy wrapper inherits the canonical rule.
+    REQUIRE(!decode_varint(to_bytes({0x80, 0x00})).has_value());
+}
+
+TEST(varint_canonical_rejects_truncated) {
+    std::size_t offset = 0;
+    REQUIRE_EQ(decode_varint_canonical(to_bytes({}), offset).error, VarintError::kTruncated);
+    REQUIRE_EQ(decode_varint_canonical(to_bytes({0x80}), offset).error, VarintError::kTruncated);
+
+    offset = 5;  // offset past the end
+    REQUIRE_EQ(decode_varint_canonical(to_bytes({0x01}), offset).error, VarintError::kTruncated);
+    REQUIRE_EQ(offset, std::size_t{5});
+}
+
+TEST(varint_canonical_rejects_too_long) {
+    // Ten continuation bytes would need an eleventh byte.
+    const std::vector<std::byte> data =
+        to_bytes({0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80});
+    std::size_t offset = 0;
+    REQUIRE_EQ(decode_varint_canonical(data, offset).error, VarintError::kTooLong);
+    REQUIRE_EQ(offset, std::size_t{0});
+}
+
+TEST(varint_canonical_rejects_overflow) {
+    // The tenth byte carries a bit above bit 63.
+    const std::vector<std::byte> data =
+        to_bytes({0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02});
+    std::size_t offset = 0;
+    REQUIRE_EQ(decode_varint_canonical(data, offset).error, VarintError::kOverflow);
+}
+
+TEST(varint_canonical_accepts_max) {
+    const std::vector<std::byte> data =
+        to_bytes({0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01});
+    std::size_t offset = 0;
+    const VarintDecode decoded = decode_varint_canonical(data, offset);
+    REQUIRE(decoded.ok());
+    REQUIRE_EQ(decoded.value, std::numeric_limits<uint64_t>::max());
+    REQUIRE_EQ(decoded.size, std::size_t{10});
+    REQUIRE_EQ(offset, data.size());
 }
 
 TEST(zigzag_known_values) {

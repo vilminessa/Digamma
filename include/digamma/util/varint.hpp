@@ -29,9 +29,28 @@ struct DecodedVarint {
     std::size_t size = 0;
 };
 
-// Decodes one LEB128 u64 starting at offset. On success advances offset.
-// Returns nullopt for truncated input, more than 10 bytes, or a value that
-// does not fit into u64.
+// Why a LEB128 decode failed.
+enum class VarintError {
+    kNone,
+    kTruncated,     // input ended in the middle of the value
+    kTooLong,       // would need more than kMaxVarintBytes bytes
+    kNonCanonical,  // overlong encoding (redundant trailing zero byte)
+    kOverflow,      // does not fit into u64
+};
+
+struct VarintDecode {
+    VarintError error = VarintError::kNone;
+    uint64_t value = 0;
+    std::size_t size = 0;  // bytes consumed on success
+
+    [[nodiscard]] bool ok() const noexcept { return error == VarintError::kNone; }
+};
+
+// Decodes one canonical LEB128 u64 starting at offset. On success advances
+// offset and fills value/size; on failure offset is left unchanged.
+[[nodiscard]] VarintDecode decode_varint_canonical(std::span<const std::byte> data, std::size_t& offset) noexcept;
+
+// Convenience wrappers over decode_varint_canonical(): nullopt on any error.
 [[nodiscard]] std::optional<uint64_t> decode_varint(std::span<const std::byte> data, std::size_t& offset) noexcept;
 
 // Decodes one LEB128 u64 from the start of data.
