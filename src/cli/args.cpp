@@ -536,11 +536,11 @@ void print_help(std::ostream& out) {
     }
     out << "\nSwitches:\n";
     out << "  -o DIR, -oDIR     set output directory\n";
-    out << "  -mx=N, -mxN       set compression level, 0..9\n";
-    out << "  -si               read the archive from stdin\n";
+    out << "  -mx=N, -mxN       set compression level: 0=store, 1..5=fast, 6..9=max\n";
+    out << "  -si               read the archive from stdin (not supported yet)\n";
     out << "  -so               write extracted data to stdout (not supported yet)\n";
-    out << "  -mmt[=N]          use N threads (no N: automatic)\n";
-    out << "  --threads=N       use N threads\n";
+    out << "  -mmt[=N]          use N threads for add (no N: automatic)\n";
+    out << "  --threads=N       use N threads for add\n";
     out << "  -x PAT, -x!PAT    exclude files matching pattern (repeatable)\n";
     out << "  --exclude PAT     exclude files matching pattern (repeatable)\n";
     out << "  -i PAT, -i!PAT    include files matching pattern (repeatable)\n";
@@ -554,12 +554,13 @@ void print_help(std::ostream& out) {
     out << "  -bd               disable progress (same as --progress=none)\n";
     out << "  --dry-run         show what would be done (not supported yet)\n";
     out << "  --codec=NAME      select a compression codec (not supported yet)\n";
-    out << "  -p[PASS]          set a password (prompted when PASS is omitted)\n";
-    out << "  --password[=PASS] set a password\n";
+    out << "  -p[PASS]          set a password (not supported yet)\n";
+    out << "  --password[=PASS] set a password (not supported yet)\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";
     out << "  --                end of switches\n";
     out << "  -h, --help        show this help\n";
     out << "  --version         show version\n\n";
+    out << "Extra operands after the archive are include patterns for x, e and l.\n";
     out << "Long names also work with a single dash (-overwrite=skip).\n";
     out << "Archives use the .v6 extension.\n";
 }

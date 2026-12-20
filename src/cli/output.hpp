@@ -102,6 +102,9 @@ struct TableColumn {
 // S(ystem) A(rchive); unused positions are '.'.
 [[nodiscard]] std::string format_attr(std::uint32_t mode, std::uint32_t dos_attr);
 
+// Human-readable byte count: "512 B", "1.5 KiB", "2.0 MiB".
+[[nodiscard]] std::string format_bytes(std::uint64_t bytes);
+
 // Formats archive listing rows with the columns from listing_columns().
 // An optional totals row is printed after a dashed separator. Fields beyond
 // the sixth are joined into Name.

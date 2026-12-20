@@ -1,9 +1,14 @@
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "../fs/temp_dir.hpp"
 #include "args.hpp"
 #include "run.hpp"
 #include "test.hpp"
@@ -11,11 +16,13 @@
 using digamma::ExitCode;
 using digamma::cli::CliError;
 using digamma::cli::CommandKind;
+using digamma::cli::OverwriteMode;
 using digamma::cli::ParseError;
 using digamma::cli::ParseResult;
 using digamma::cli::ProgressMode;
 using digamma::cli::ValidationResult;
 using digamma::core::CoreError;
+using digamma::test::TempDir;
 
 namespace {
 
@@ -34,20 +41,30 @@ struct RunResult {
     std::string err;
 };
 
-RunResult run(std::initializer_list<const char*> args) {
+RunResult run_with_input(std::string_view input, std::initializer_list<const char*> args) {
     std::vector<std::string> argv;
     argv.reserve(args.size());
     for (const char* arg : args) {
         argv.emplace_back(arg);
     }
+    std::istringstream in{std::string(input)};
     std::ostringstream out;
     std::ostringstream err;
-    const ExitCode code = digamma::cli::run_cli(argv, out, err);
+    const ExitCode code = digamma::cli::run_cli(argv, in, out, err);
     return {code, out.str(), err.str()};
+}
+
+RunResult run(std::initializer_list<const char*> args) {
+    return run_with_input("", args);
 }
 
 bool contains(const std::string& text, std::string_view needle) {
     return text.find(needle) != std::string::npos;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
 }
 
 }  // namespace
@@ -72,6 +89,7 @@ TEST(exit_code_for_core) {
         {CoreError::kInvalidArgument, ExitCode::kFatal},
         {CoreError::kNotFound, ExitCode::kFatal},
         {CoreError::kTooLarge, ExitCode::kFatal},
+        {CoreError::kInterrupted, ExitCode::kInterrupted},
     };
     for (const Case& item : cases) {
         REQUIRE_EQ(digamma::cli::exit_code_for(item.error), item.expected);
@@ -133,6 +151,7 @@ TEST(machine_names_core) {
         {CoreError::kInvalidArgument, "invalid_argument"},
         {CoreError::kNotFound, "not_found"},
         {CoreError::kTooLarge, "too_large"},
+        {CoreError::kInterrupted, "interrupted"},
     };
     for (const Case& item : cases) {
         REQUIRE_EQ(digamma::cli::machine_name(item.error), std::string_view(item.expected));
@@ -189,24 +208,32 @@ TEST(validate_requires_archive) {
     REQUIRE_EQ(validation.error, ParseError::kMissingValue);
 }
 
+TEST(validate_add_requires_an_item) {
+    const ParseResult result = parse_args({"dgm", "a", "archive.v6"});
+    REQUIRE(result.ok());
+    const ValidationResult validation = digamma::cli::validate(result.args);
+    REQUIRE(!validation.ok());
+    REQUIRE_EQ(validation.error, ParseError::kMissingValue);
+}
+
 TEST(validate_info_needs_no_archive) {
     const ParseResult result = parse_args({"dgm", "i"});
     REQUIRE(result.ok());
     REQUIRE(digamma::cli::validate(result.args).ok());
 }
 
-TEST(validate_stdin_replaces_the_archive) {
-    const ParseResult result = parse_args({"dgm", "l", "-si"});
-    REQUIRE(result.ok());
-    REQUIRE(digamma::cli::validate(result.args).ok());
-}
+TEST(validate_stdin_is_rejected) {
+    const ParseResult without_archive = parse_args({"dgm", "l", "-si"});
+    REQUIRE(without_archive.ok());
+    const ValidationResult first = digamma::cli::validate(without_archive.args);
+    REQUIRE(!first.ok());
+    REQUIRE_EQ(first.error, ParseError::kInvalidValue);
 
-TEST(validate_stdin_conflicts_with_archive_operand) {
-    const ParseResult result = parse_args({"dgm", "l", "-si", "archive.v6"});
-    REQUIRE(result.ok());
-    const ValidationResult validation = digamma::cli::validate(result.args);
-    REQUIRE(!validation.ok());
-    REQUIRE_EQ(validation.error, ParseError::kInvalidValue);
+    const ParseResult with_archive = parse_args({"dgm", "l", "archive.v6", "-si"});
+    REQUIRE(with_archive.ok());
+    const ValidationResult second = digamma::cli::validate(with_archive.args);
+    REQUIRE(!second.ok());
+    REQUIRE_EQ(second.error, ParseError::kInvalidValue);
 }
 
 TEST(validate_filters) {
@@ -216,21 +243,21 @@ TEST(validate_filters) {
 
     const ParseResult list = parse_args({"dgm", "l", "archive.v6", "-x", "*.tmp"});
     REQUIRE(list.ok());
-    const ValidationResult validation = digamma::cli::validate(list.args);
+    REQUIRE(digamma::cli::validate(list.args).ok());
+
+    const ParseResult add = parse_args({"dgm", "a", "archive.v6", "file.txt", "-x", "*.tmp"});
+    REQUIRE(add.ok());
+    const ValidationResult validation = digamma::cli::validate(add.args);
     REQUIRE(!validation.ok());
     REQUIRE_EQ(validation.error, ParseError::kInvalidValue);
 }
 
 TEST(validate_unsupported_switches) {
-    struct Case {
-        const char* token;
+    const char* const cases[] = {
+        "-p", "-psecret", "--password=x", "--codec=lzma", "-so", "--dry-run", "-si",
     };
-    constexpr Case cases[] = {
-        {"-p"},        {"-psecret"}, {"--password=x"}, {"--codec=lzma"},
-        {"-mmt=4"},    {"-so"},       {"--dry-run"},
-    };
-    for (const Case& item : cases) {
-        const ParseResult result = parse_args({"dgm", "x", "archive.v6", item.token});
+    for (const char* token : cases) {
+        const ParseResult result = parse_args({"dgm", "x", "archive.v6", token});
         REQUIRE(result.ok());
         const ValidationResult validation = digamma::cli::validate(result.args);
         REQUIRE(!validation.ok());
@@ -238,8 +265,32 @@ TEST(validate_unsupported_switches) {
     }
 }
 
+TEST(validate_threads) {
+    const ParseResult add = parse_args({"dgm", "a", "archive.v6", "file.txt", "-mmt=4"});
+    REQUIRE(add.ok());
+    REQUIRE(digamma::cli::validate(add.args).ok());
+
+    const ParseResult list = parse_args({"dgm", "l", "archive.v6", "-mmt=4"});
+    REQUIRE(list.ok());
+    const ValidationResult validation = digamma::cli::validate(list.args);
+    REQUIRE(!validation.ok());
+    REQUIRE_EQ(validation.error, ParseError::kInvalidValue);
+}
+
+TEST(validate_overwrite_only_for_extract) {
+    const ParseResult extract = parse_args({"dgm", "x", "archive.v6", "-y"});
+    REQUIRE(extract.ok());
+    REQUIRE(digamma::cli::validate(extract.args).ok());
+
+    const ParseResult add = parse_args({"dgm", "a", "archive.v6", "file.txt", "-y"});
+    REQUIRE(add.ok());
+    const ValidationResult validation = digamma::cli::validate(add.args);
+    REQUIRE(!validation.ok());
+    REQUIRE_EQ(validation.error, ParseError::kInvalidValue);
+}
+
 TEST(validate_quiet_and_verbose_together) {
-    const ParseResult result = parse_args({"dgm", "a", "archive.v6", "-q", "-v"});
+    const ParseResult result = parse_args({"dgm", "a", "archive.v6", "file.txt", "-q", "-v"});
     REQUIRE(result.ok());
     REQUIRE(digamma::cli::validate(result.args).ok());
 }
@@ -254,6 +305,37 @@ TEST(resolve_progress_mode) {
     REQUIRE_EQ(digamma::cli::resolve_progress_mode(ProgressMode::kPlain, false), ProgressMode::kPlain);
     REQUIRE_EQ(digamma::cli::resolve_progress_mode(ProgressMode::kJson, false), ProgressMode::kJson);
     REQUIRE_EQ(digamma::cli::resolve_progress_mode(ProgressMode::kNone, true), ProgressMode::kNone);
+}
+
+// --- overwrite prompt -------------------------------------------------------
+
+TEST(parse_overwrite_answers) {
+    REQUIRE_EQ(digamma::cli::parse_overwrite_answer("y"), OverwriteMode::kAll);
+    REQUIRE_EQ(digamma::cli::parse_overwrite_answer(" YES "), OverwriteMode::kAll);
+    REQUIRE_EQ(digamma::cli::parse_overwrite_answer("n"), OverwriteMode::kSkip);
+    REQUIRE_EQ(digamma::cli::parse_overwrite_answer("s"), OverwriteMode::kSkip);
+    REQUIRE_EQ(digamma::cli::parse_overwrite_answer("R"), OverwriteMode::kRename);
+    REQUIRE(!digamma::cli::parse_overwrite_answer("maybe").has_value());
+}
+
+TEST(resolve_ask_overwrite_without_terminal) {
+    OverwriteMode mode = OverwriteMode::kAsk;
+    std::istringstream in;
+    std::ostringstream err;
+    const ValidationResult result = digamma::cli::resolve_ask_overwrite(mode, false, in, err);
+    REQUIRE(!result.ok());
+    REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    REQUIRE(mode == OverwriteMode::kAsk);
+}
+
+TEST(resolve_ask_overwrite_prompts) {
+    OverwriteMode mode = OverwriteMode::kAsk;
+    std::istringstream in("r\n");
+    std::ostringstream err;
+    const ValidationResult result = digamma::cli::resolve_ask_overwrite(mode, true, in, err);
+    REQUIRE(result.ok());
+    REQUIRE_EQ(mode, OverwriteMode::kRename);
+    REQUIRE(err.str().find("[y]es") != std::string::npos);
 }
 
 // --- run_cli ----------------------------------------------------------------
@@ -305,11 +387,58 @@ TEST(run_cli_utf8_argument) {
     REQUIRE(contains(result.err, "кириллица"));
 }
 
-TEST(run_cli_stub) {
-    const RunResult result = run({"dgm", "a", "archive.v6"});
+TEST(run_cli_add_list_test) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const RunResult added = run({"dgm", "a", archive.c_str(), file.c_str()});
+    REQUIRE_EQ(added.code, ExitCode::kOk);
+
+    const RunResult listed = run({"dgm", "l", archive.c_str()});
+    REQUIRE_EQ(listed.code, ExitCode::kOk);
+    REQUIRE(contains(listed.out, "a.txt"));
+
+    const RunResult tested = run({"dgm", "t", archive.c_str()});
+    REQUIRE_EQ(tested.code, ExitCode::kOk);
+}
+
+TEST(run_cli_extract) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+    const std::string out_dir = temp.utf8() + "/out";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+
+    const RunResult extracted =
+        run({"dgm", "x", archive.c_str(), "-o", out_dir.c_str(), "-y"});
+    REQUIRE_EQ(extracted.code, ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "out" / "a.txt"), std::string("alpha"));
+}
+
+TEST(run_cli_ask_without_terminal_is_a_usage_error) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+    const std::string out_dir = temp.utf8() + "/out";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+
+    // Empty stdin: whether or not fd 0 is a terminal in the test process,
+    // `ask` must end in a usage error instead of waiting.
+    const RunResult extracted =
+        run({"dgm", "x", archive.c_str(), "-o", out_dir.c_str()});
+    REQUIRE_EQ(extracted.code, ExitCode::kUsage);
+}
+
+TEST(run_cli_missing_archive) {
+    const RunResult result = run({"dgm", "l", "digamma_missing_archive_9f3a.v6"});
     REQUIRE_EQ(result.code, ExitCode::kFatal);
-    REQUIRE(contains(result.err, "dgm: error: add: not implemented yet"));
-    REQUIRE(result.out.empty());
+    REQUIRE(contains(result.err, "dgm: error:"));
 }
 
 TEST(run_cli_json_error) {
@@ -320,11 +449,36 @@ TEST(run_cli_json_error) {
     REQUIRE(contains(result.err, "\"exit_code\":3"));
 }
 
-TEST(run_cli_json_stub) {
-    const RunResult result = run({"dgm", "--json", "a", "archive.v6"});
-    REQUIRE_EQ(result.code, ExitCode::kFatal);
-    REQUIRE(contains(result.err, "\"code\":\"not_implemented\""));
-    REQUIRE(contains(result.err, "\"exit_code\":2"));
+TEST(run_cli_json_list) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+
+    const RunResult listed = run({"dgm", "l", "--json", archive.c_str()});
+    REQUIRE_EQ(listed.code, ExitCode::kOk);
+    REQUIRE(contains(listed.out, "\"schema\":\"dgm.list/1\""));
+    REQUIRE(contains(listed.out, "\"path\":"));
+    REQUIRE(contains(listed.out, "\"type\":\"file\""));
+}
+
+TEST(run_cli_progress_json) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+
+    const RunResult tested = run({"dgm", "t", archive.c_str(), "--progress=json"});
+    REQUIRE_EQ(tested.code, ExitCode::kOk);
+    REQUIRE(contains(tested.err, "\"schema\":\"dgm.progress/1\""));
+    REQUIRE(contains(tested.err, "\"event\":\"start\""));
+    REQUIRE(contains(tested.err, "\"event\":\"progress\""));
+    REQUIRE(contains(tested.err, "\"phase\":\"verify\""));
+    REQUIRE(contains(tested.err, "\"event\":\"finish\""));
 }
 
 TEST(run_cli_password_rejected) {
@@ -339,11 +493,8 @@ TEST(run_cli_stdout_rejected) {
     REQUIRE(contains(result.err, "'-so' is not supported yet"));
 }
 
-TEST(run_cli_progress_json) {
-    const RunResult result = run({"dgm", "a", "archive.v6", "--progress=json"});
+TEST(run_cli_update_not_implemented) {
+    const RunResult result = run({"dgm", "u", "archive.v6"});
     REQUIRE_EQ(result.code, ExitCode::kFatal);
-    REQUIRE(contains(result.err, "\"schema\":\"dgm.progress/1\""));
-    REQUIRE(contains(result.err, "\"event\":\"start\""));
-    REQUIRE(contains(result.err, "\"event\":\"finish\""));
-    REQUIRE(contains(result.err, "\"exit_code\":2"));
+    REQUIRE(contains(result.err, "not implemented yet"));
 }

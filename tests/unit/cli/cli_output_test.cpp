@@ -126,6 +126,14 @@ TEST(format_attr) {
     REQUIRE_EQ(digamma::cli::format_attr(0, 0x07), std::string(".RHS."));
 }
 
+TEST(format_bytes) {
+    REQUIRE_EQ(digamma::cli::format_bytes(0), std::string("0 B"));
+    REQUIRE_EQ(digamma::cli::format_bytes(512), std::string("512 B"));
+    REQUIRE_EQ(digamma::cli::format_bytes(1024), std::string("1.0 KiB"));
+    REQUIRE_EQ(digamma::cli::format_bytes(1536), std::string("1.5 KiB"));
+    REQUIRE_EQ(digamma::cli::format_bytes(1024 * 1024), std::string("1.0 MiB"));
+}
+
 TEST(listing_table_aligns_by_code_point) {
     const std::string table = digamma::cli::format_listing_table(
         {{"датадата", "12:00:00", "A", "1", "1", "файл.txt"}},

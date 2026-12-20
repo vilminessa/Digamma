@@ -6,6 +6,11 @@ target_include_directories(digamma_cli PUBLIC
 target_include_directories(digamma_cli PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${DIGAMMA_GENERATED_DIR}")
+if(DIGAMMA_WITH_CUDA)
+    target_compile_definitions(digamma_cli PRIVATE DIGAMMA_CUDA_ENABLED=1)
+else()
+    target_compile_definitions(digamma_cli PRIVATE DIGAMMA_CUDA_ENABLED=0)
+endif()
 digamma_set_warnings(digamma_cli)
 
 add_executable(dgm main.cpp)

@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <iomanip>
+#include <sstream>
 #include <system_error>
 
 namespace digamma::cli {
@@ -304,6 +306,26 @@ std::string format_attr(std::uint32_t mode, std::uint32_t dos_attr) {
         text[4] = 'A';
     }
     return text;
+}
+
+std::string format_bytes(std::uint64_t bytes) {
+    constexpr const char* kUnits[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    constexpr std::size_t kUnitCount = sizeof(kUnits) / sizeof(kUnits[0]);
+
+    double value = static_cast<double>(bytes);
+    std::size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < kUnitCount) {
+        value /= 1024.0;
+        ++unit;
+    }
+
+    std::ostringstream stream;
+    if (unit == 0) {
+        stream << bytes << ' ' << kUnits[unit];
+    } else {
+        stream << std::fixed << std::setprecision(1) << value << ' ' << kUnits[unit];
+    }
+    return stream.str();
 }
 
 std::string format_listing_table(const std::vector<std::vector<std::string>>& rows,

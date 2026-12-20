@@ -12,9 +12,9 @@ the machine-readable JSON documents. The archive format itself is specified in
 * All strings inside the program are **UTF-8**. On Windows the command line is
   read as UTF-16 and converted to UTF-8 before parsing, so non-ASCII paths and
   patterns survive unchanged. Paths use `/` as the separator.
-* **stdout carries data, stderr carries diagnostics.** Archive listings,
-  extracted data and JSON responses go to stdout; errors, warnings, progress
-  and help printed after a usage error go to stderr.
+* **stdout carries data, stderr carries diagnostics.** Listings, info output,
+  extracted JSON responses and tables go to stdout; errors, warnings, progress,
+  prompts and status lines go to stderr.
 * The exit code (§8) is the primary machine-readable result; text messages are
   for humans and may change.
 
@@ -28,13 +28,16 @@ dgm <command> [<archive>] [<items>...] [<switches>...]
 
 * Switches may appear **anywhere**, including before the command. The first
   non-switch token is the command.
-* After the command the first operand is the archive path, the rest are item
-  names. `i` (info) does not need an archive; `h` is the help command.
+* After the command the first operand is the archive path. The meaning of the
+  remaining operands depends on the command: input paths for `add`, include
+  patterns for `extract`/`extract-flat`/`list`.
+* `i` (info) does not need an archive; `h` is the help command.
 * `--` ends switch parsing. The first positional token after it can still
   select the command when none was chosen yet; once a command is known every
   token is an operand, even one that starts with `-`.
 * When the archive operand has no extension and the file does not exist,
-  `.v6` is appended (`dgm a out` → `out.v6`). `--no-auto-ext` disables this.
+  `.v6` is appended (`dgm a out file.txt` → `out.v6`). `--no-auto-ext`
+  disables this.
 * `@listfile` is expanded **only in operand positions** (never as an option
   value) and only before `--`: every non-empty line becomes an operand, never
   an option or a command. `@@name` is the literal operand `@name`. A list file
@@ -47,17 +50,17 @@ dgm <command> [<archive>] [<items>...] [<switches>...]
 
 Canonical long names are used in JSON documents and progress events.
 
-| Short | Long           | Needs archive | Purpose |
-|-------|----------------|---------------|---------|
-| `a`   | `add`          | yes           | add files to the archive |
-| `x`   | `extract`      | yes           | extract files with full paths |
-| `e`   | `extract-flat` | yes           | extract files without paths |
-| `l`   | `list`         | yes           | list archive contents |
-| `t`   | `test`         | yes           | test archive integrity |
-| `u`   | `update`       | yes           | update files in the archive |
-| `d`   | `delete`       | yes           | delete files from the archive |
-| `i`   | `info`         | no            | show archive information |
-| `h`   | `help`         | no            | show help |
+| Short | Long           | Needs archive | v1 status | Purpose |
+|-------|----------------|---------------|-----------|---------|
+| `a`   | `add`          | yes           | implemented | add files to the archive |
+| `x`   | `extract`      | yes           | implemented | extract files with full paths |
+| `e`   | `extract-flat` | yes           | implemented | extract files without paths |
+| `l`   | `list`         | yes           | implemented | list archive contents |
+| `t`   | `test`         | yes           | implemented | test archive integrity |
+| `u`   | `update`       | yes           | not implemented (exit 2) | update files in the archive |
+| `d`   | `delete`       | yes           | not implemented (exit 2) | delete files from the archive |
+| `i`   | `info`         | no            | implemented | show tool or archive information |
+| `h`   | `help`         | no            | implemented | show help |
 
 `h`/`help` is a command only in command position: `dgm a archive.v6 help`
 treats `help` as an item name.
@@ -74,13 +77,11 @@ separators listed below. Long names may be written with **one or two dashes**
 |--------|----------------|-------|
 | `-h`, `--help` | `-h`, `--help`, `-help` | show help |
 | `--version` | `--version`, `-version` | show version |
-| `-o DIR` | `-o DIR`, `-oDIR`, `-o=DIR` | output directory |
-| `-mx=N` | `-mx=N`, `-mxN` | compression level 0..9 |
+| `-o DIR` | `-o DIR`, `-oDIR`, `-o=DIR` | output directory for `x`/`e` (default `.`) |
+| `-mx=N` | `-mx=N`, `-mxN` | compression level 0..9 (§4.2) |
 | `-x PAT` | `-x PAT`, `-x!PAT`, `-x=PAT`, `--exclude PAT`, `--exclude=PAT` | exclude pattern, repeatable |
 | `-i PAT` | `-i PAT`, `-i!PAT`, `-i=PAT`, `--include PAT`, `--include=PAT` | include pattern, repeatable |
-| `-si` | `-si` | read the archive from stdin |
-| `-so` | `-so` | write extracted data to stdout (not supported in v1) |
-| `-mmt` | `-mmt`, `-mmt=N`, `--threads=N` | `-mmt` alone = automatic thread count; `-mmt 4` is **not** accepted |
+| `-mmt` | `-mmt`, `-mmt=N`, `--threads=N` | thread count for `add`; `-mmt 4` is **not** accepted |
 | `-y`, `--yes` | `-y`, `--yes`, `-yes` | same as `--overwrite=all` |
 | `--overwrite=MODE` | `--overwrite=MODE`, `-overwrite=MODE` | `all`, `skip`, `rename`, `rename-new`, `none`, `ask` |
 | `-q`, `--quiet` | `-q`, `--quiet`, `-quiet` | repeatable counter |
@@ -88,46 +89,74 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--json` | `--json`, `-json` | machine-readable output |
 | `--progress=MODE` | `--progress=MODE`, `-progress=MODE` | `auto`, `bar`, `plain`, `none`, `json` |
 | `-bd` | `-bd` | same as `--progress=none` |
-| `--dry-run` | `--dry-run`, `-dry-run` | not supported in v1 |
-| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | not supported in v1 |
-| `-p[PASS]` | `-p`, `-pPASS`, `-p=PASS` | empty value = prompt later |
-| `--password[=PASS]` | `--password`, `--password=PASS`, `-password[=PASS]` | same as `-p` |
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
 | `--` | `--` | end of switches |
 
 Repetition rules:
 
-* Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--codec`,
-  `--threads`, `-p`) keep the **last** value.
+* Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`, `-p`)
+  keep the **last** value.
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
-  `verbose - quiet` and is decided by the command implementation.
+  `verbose - quiet`. Informational messages are suppressed when
+  `quiet > verbose`.
 * `-x` and `-i` accumulate in order. Excludes win over includes.
 
-### 4.1 Switches not supported in v1
+### 4.1 Switches rejected in v1
 
-`-p`/`--password`, `--codec`, `-mmt=N`/`--threads=N`, `-so` and `--dry-run`
-parse successfully but `validate()` rejects them with an explicit
-`not supported yet` error and exit code 3 instead of silently ignoring them.
-`-mmt` without a value is accepted (the thread count is automatic).
-`-si` is accepted as the archive source for read commands (`x`, `e`, `l`, `t`,
-`i`) but cannot be combined with an archive operand.
+These parse successfully but `validate()` rejects them with an explicit error
+and exit code 3 instead of silently ignoring them:
+
+| Switch | Message |
+|--------|---------|
+| `-p`, `--password` | `password support not implemented yet` |
+| `--codec=NAME` | `option '--codec' is not supported yet` |
+| `-so` | `option '-so' is not supported yet` |
+| `-si` | `option '-si' is not supported yet` |
+| `--dry-run` | `option '--dry-run' is not supported yet` |
+
+`--dry-run` is deliberately not implemented in v1: a plan would still need the
+full input walk and TOC read, and the commands do the real work atomically
+anyway. It will be added together with confirmation prompts.
+
+`-mmt[=N]` is accepted by `add` only (other commands reject an explicit
+`-mmt=N`). The v1 core packs single-threaded but validates the value (>= 1);
+`-mmt` without a number uses the hardware thread count.
+
+### 4.2 Compression levels
+
+`-mx=N` selects the core compression preset for `add`:
+
+| `-mx` | Core preset | Meaning |
+|-------|-------------|---------|
+| absent | `kAuto` | try the fast preset, keep it only when it shrinks the block |
+| `0` | `kStore` | store blocks uncompressed |
+| `1`..`5` | `kFast` | try the fast preset, fall back to store |
+| `6`..`9` | `kMax` | try the max preset, fall back to store |
 
 ---
 
 ## 5. Overwrite modes
 
+`x`/`e` decide what happens when the destination already exists:
+
 | Mode | Meaning |
 |------|---------|
-| `ask` | ask before replacing (default; interactive) |
+| `ask` | ask once before extracting (default; interactive) |
 | `all` | replace everything (`-y`/`--yes`) |
-| `skip` | keep existing files |
-| `rename` | save the new file under a generated name |
-| `rename-new` | save the existing file under a generated name, then write |
-| `none` | never replace; an existing destination is an error |
+| `skip` | keep existing files, print a warning listing them |
+| `rename` | write the new file under a free name `name (1).ext` |
+| `rename-new` | rename the existing file, then write the new one |
+| `none` | never replace; an existing destination is an error (exit 2) |
 
-The v1 core only exposes a boolean overwrite during extraction: `all` maps to
-`true`, `skip`/`none` to `false`; `ask`, `rename` and `rename-new` are resolved
-by the CLI once extraction is wired up.
+The `ask` prompt is shown on stderr when stdin is a terminal:
+
+```
+overwrite existing files? [y]es/[n]o/[a]ll/[s]kip/[r]ename:
+```
+
+`y`/`a` map to `all`, `n`/`s` to `skip`, `r` to `rename`. Without a terminal
+`ask` is a usage error (exit 3) telling the user to pass `-y` or
+`--overwrite=<mode>`; it never waits for input that cannot arrive.
 
 ---
 
@@ -139,12 +168,16 @@ by the CLI once extraction is wired up.
 |------|-----------|
 | `auto` | `bar` when stderr is a terminal, `none` otherwise (default) |
 | `bar` | a progress bar on stderr; downgraded to `none` when stderr is not a terminal |
-| `plain` | one plain line per update on stderr |
+| `plain` | one line per progress event on stderr |
 | `none` | no progress (`-bd`) |
-| `json` | NDJSON `dgm.progress/1` events on stderr (§9.4) |
+| `json` | NDJSON `dgm.progress/1` events on stderr (§9.7) |
 
 TTY detection is `is_tty(fd)` around `_isatty`/`isatty`; the CLI checks stderr
 (fd 2). Progress never goes to stdout.
+
+Cancellation: the first Ctrl+C requests cancellation (`cancel` flag polled by
+the core, which removes temporary files and returns `kInterrupted` → exit
+130); a second Ctrl+C terminates the process immediately.
 
 ---
 
@@ -171,7 +204,7 @@ Parse errors are reported before help/version, except that an explicit
 | Code | Name | Meaning |
 |------|------|---------|
 | 0 | ok | success (also `--help`/`--version`) |
-| 1 | warning | completed with warnings |
+| 1 | warning | completed with warnings (reserved; v1 returns 0 after a skip warning) |
 | 2 | fatal | operation failed (I/O, format, codec, unsafe path, ...) |
 | 3 | usage | bad command line or unsupported switch |
 | 4 | password | password required or wrong |
@@ -184,6 +217,7 @@ Core error mapping:
 |-------------|--------------|------|
 | `kOk` | `ok` | 0 |
 | `kChecksumMismatch` | `checksum_mismatch` | 5 |
+| `kInterrupted` | `interrupted` | 130 |
 | `kIoError` | `io_error` | 2 |
 | `kFormatError` | `format_error` | 2 |
 | `kCodecError` | `codec_error` | 2 |
@@ -208,13 +242,14 @@ not significant for consumers.
 
 ### 9.1 `dgm.list/1`
 
-Response of `dgm l --json`.
+Response of `dgm l --json` (stdout).
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `schema` | string | `"dgm.list/1"` |
+| `command` | string | `"list"` |
 | `archive` | string | archive path as given |
-| `entries` | array of object | TOC entries in archive order |
+| `entries` | array of object | TOC entries in archive order, after filtering |
 | `totals` | object | `entries` (int), `size` (int), `compressed` (int) |
 
 Entry object:
@@ -226,24 +261,77 @@ Entry object:
 | `size` | integer | uncompressed size in bytes |
 | `compressed` | integer | estimated compressed size in bytes |
 | `mtime` | string or null | RFC 3339 UTC, e.g. `2026-01-02T03:04:05Z`; null when absent |
-| `attr` | string | `format_attr` text, e.g. `....A` |
+| `attr` | string | attribute column, e.g. `....A` |
 
-### 9.2 `dgm.info/1`
+### 9.2 `dgm.test/1`
 
-Response of `dgm i --json`.
+Response of `dgm t --json` (stdout). A failure is reported as `dgm.error/1`
+instead.
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `schema` | string | `"dgm.test/1"` |
+| `command` | string | `"test"` |
+| `archive` | string | archive path |
+| `ok` | boolean | always `true` in this document |
+
+### 9.3 `dgm.info/1`
+
+Response of `dgm i --json`. With an archive (stdout):
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `schema` | string | `"dgm.info/1"` |
+| `command` | string | `"info"` |
 | `archive` | string | archive path |
 | `format_version` | integer | container version (6) |
-| `archive_size` | integer | file size in bytes |
-| `entries` | integer | number of TOC entries |
+| `min_reader_version` | integer | minimum reader version |
+| `creator_name` | string or null | META creator |
+| `creator_version` | string or null | META creator version |
+| `compression_mode` | string or null | META compression mode |
+| `os` | string | `windows`, `posix` or `unknown` |
+| `created` | string or null | RFC 3339 UTC |
 | `blocks` | integer | number of solid blocks |
-| `uncompressed_size` | integer | sum of block payload sizes |
+| `entries`, `files`, `dirs`, `others` | integer | entry counts |
+| `size` | integer | sum of file sizes |
 | `compressed_size` | integer | sum of stored block sizes |
+| `solid` | boolean | solid archive |
+| `streamed` | boolean | created by streaming |
+| `block_alignment` | integer | block alignment in bytes |
+| `default_block_size` | integer | default block size in bytes |
+| `codecs` | array of object | `id` (int), `name` (string), `version` (int) |
 
-### 9.3 `dgm.error/1`
+Without an archive the document describes the tool:
+
+```json
+{"schema":"dgm.info/1","command":"info","archive":null,"tool":{"name":"Digamma","version":"0.1.0","cuda":false}}
+```
+
+### 9.4 `dgm.add/1`
+
+Response of `dgm a --json` (stdout).
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `schema` | string | `"dgm.add/1"` |
+| `command` | string | `"add"` |
+| `archive` | string | archive path |
+| `items` | array of string | input paths as given |
+| `ok` | boolean | `true` |
+
+### 9.5 `dgm.extract/1`
+
+Response of `dgm x --json` / `dgm e --json` (stdout).
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `schema` | string | `"dgm.extract/1"` |
+| `command` | string | `"extract"` or `"extract-flat"` |
+| `archive` | string | archive path |
+| `out_dir` | string | destination directory |
+| `ok` | boolean | `true` |
+
+### 9.6 `dgm.error/1`
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -255,30 +343,40 @@ Response of `dgm i --json`.
 Example:
 
 ```json
-{"schema":"dgm.error/1","code":"invalid_value","message":"option '-mmt=N' is not supported yet (v1 is single-threaded)","exit_code":3}
+{"schema":"dgm.error/1","code":"invalid_value","message":"option '-so' is not supported yet","exit_code":3}
 ```
 
-### 9.4 `dgm.progress/1`
+### 9.7 `dgm.progress/1`
 
 One JSON object per line (NDJSON) on stderr while a command runs.
+
+Common fields:
 
 | Field | Type | Meaning |
 |-------|------|---------|
 | `schema` | string | `"dgm.progress/1"` |
-| `event` | string | `start`, `finish`; later also `progress` |
+| `event` | string | `start`, `progress` or `finish` |
 | `command` | string | canonical command name (§3) |
-| `exit_code` | integer | only on `finish` |
-| `items_done` | integer | reserved for `progress` |
-| `items_total` | integer | reserved for `progress` |
-| `bytes_done` | integer | reserved for `progress` |
-| `bytes_total` | integer | reserved for `progress` |
+
+`start`/`finish` events additionally carry `exit_code` (integer) on `finish`.
+`progress` events carry:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `phase` | string | `pack`, `extract` or `verify` |
+| `entries_done` | integer | entries (files for pack, blocks for verify) done |
+| `entries_total` | integer | entries total |
+| `bytes_done` | integer | bytes done |
+| `bytes_total` | integer | bytes total |
+| `block_index` | integer | block the event refers to |
 
 ```json
 {"schema":"dgm.progress/1","event":"start","command":"add"}
-{"schema":"dgm.progress/1","event":"finish","command":"add","exit_code":2}
+{"schema":"dgm.progress/1","event":"progress","command":"add","phase":"pack","entries_done":1,"entries_total":2,"bytes_done":4096,"bytes_total":8192,"block_index":0}
+{"schema":"dgm.progress/1","event":"finish","command":"add","exit_code":0}
 ```
 
-### 9.5 Schema versioning
+### 9.8 Schema versioning
 
 The version suffix (`/1`) is bumped only for incompatible changes. Within a
 major version changes are **additive**: new optional fields, new `event`
