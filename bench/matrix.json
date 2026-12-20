@@ -95,13 +95,45 @@
       "timeout_s": 600
     },
     "quick": {
-      "corpora": ["zeros-8m", "rand-8m", "text-repo", "repo-src", "small-files"],
+      "corpora": [
+        "zeros-8m",
+        "rand-8m",
+        "text-repo",
+        "repo-src",
+        "small-files",
+        "text-ru-1m",
+        "text-big-8m",
+        "numeric-8m",
+        "precompressed-2m",
+        "bin-exe"
+      ],
       "tools": ["dgm-fast", "dgm-max", "dgm-store", "gzip", "zstd", "7z"],
       "warmup": 1,
       "runs": 3,
       "max_runs": 8,
       "target_rel_ci": 0.05,
       "timeout_s": 600
+    },
+    "full": {
+      "corpora": [
+        "zeros-8m",
+        "rand-8m",
+        "text-repo",
+        "repo-src",
+        "small-files",
+        "text-ru-1m",
+        "text-big-8m",
+        "numeric-8m",
+        "precompressed-2m",
+        "bin-exe",
+        "mixed-16m"
+      ],
+      "tools": ["dgm-fast", "dgm-max", "dgm-store", "gzip", "zstd", "7z"],
+      "warmup": 1,
+      "runs": 3,
+      "max_runs": 8,
+      "target_rel_ci": 0.05,
+      "timeout_s": 900
     }
   }
 }

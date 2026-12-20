@@ -44,68 +44,63 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "size": 452,
-          "sha256": "a125efcbe48ebb509fdb46edb24c8c19364e8569d5e301e0e31aab93478da150"
+          "size": 3989,
+          "sha256": "1f3464d0892a35d7324ca5dc805339d32ba71413f6ab67dfac5a8c442be8b790"
         },
         {
-          "path": "include/digamma/codec/dglz/common.hpp",
-          "size": 1617,
-          "sha256": "b5b3fc2a984c1600bf63e6e250548f62852cf48e161693a7fc14a3cd54565025"
+          "path": "docs/DGLZ.md",
+          "size": 29131,
+          "sha256": "86ab2d59bd97d86b052f5c32c29a05031dacc08abd613c9083ed10cc2919bbb1"
         },
         {
-          "path": "include/digamma/codec/lz/encoder.hpp",
-          "size": 1130,
-          "sha256": "b077c45e1cbf408a16683a01192165cce5c9ed9160b499ef55c93548730f2e1a"
+          "path": "include/digamma/codec/byte_io.hpp",
+          "size": 1971,
+          "sha256": "e703b06b1a9d4bd4ee86ca40a08c195db3aa793d65672499341cba03f13b78ed"
         },
         {
-          "path": "include/digamma/codec/rans/codec.hpp",
-          "size": 2916,
-          "sha256": "2dd519b1fb7492eb830ba9212840bf2c233a64f6a2dcc38bb80df4128805de2f"
+          "path": "include/digamma/codec/lz/lz.hpp",
+          "size": 334,
+          "sha256": "db46e8a31d25abc7e227501e332cb1339a7d864b46a7f07e71b75a1e0a8ffa29"
         },
         {
-          "path": "include/digamma/core/archive.hpp",
-          "size": 272,
-          "sha256": "f980f54026706a170d5031bc918416b81621e01886353c1bf75724ecffc533e0"
+          "path": "include/digamma/codec/rans/reciprocal.hpp",
+          "size": 1760,
+          "sha256": "3f76d56f43d59c50aeff5769f7e18d192408d052934d4c881fd5f852426d0fa6"
         },
         {
-          "path": "include/digamma/format/block.hpp",
-          "size": 1864,
-          "sha256": "a2effebd15d1efc1dc6bdd2b6683f8fa3adb5897c8cc5c7f6a4e74394f8614de"
+          "path": "include/digamma/core/writer.hpp",
+          "size": 2697,
+          "sha256": "5ffb6d11ea06aef221ec6b6f248cb8fb65d085c84dce694760a7da4317e88f8e"
         },
         {
-          "path": "include/digamma/format/metadata.hpp",
-          "size": 1900,
-          "sha256": "1c68555555cccd6e827031c302fa79944a93a39b44e44fa9eba56f869b5ef382"
+          "path": "include/digamma/format/chunk.hpp",
+          "size": 1818,
+          "sha256": "479bc93ddafbe6cd24471c1112280195949ee009080e34cfd14535f3887c3cd5"
         },
         {
-          "path": "include/digamma/fs/file_io.hpp",
-          "size": 3114,
-          "sha256": "f9df722e9917713320192d36c26b0a4bae8570ffe4dd88b4e0683822ac930af7"
+          "path": "include/digamma/format/serialize.hpp",
+          "size": 2255,
+          "sha256": "a1277553ce959100af4faa05b45c90e8c68ea6951cf3c1666118d7ae38f3d004"
         },
         {
-          "path": "include/digamma/util/hex.hpp",
-          "size": 478,
-          "sha256": "effb0f1afa825edc2375c7eefa7a92526e18b512c2b1d325f77846d0444fc211"
+          "path": "include/digamma/util/crc32c.hpp",
+          "size": 344,
+          "sha256": "85301e3cc75a895801affbdccc5e1185ecd0b76440ade808f1b03c8c2767a103"
         },
         {
-          "path": "src/cli/output.cpp",
-          "size": 12508,
-          "sha256": "9e878eff47c1627c146562196bd41856eb7d4e4e70aa5a02e49501c447ebc480"
+          "path": "src/cli/output.hpp",
+          "size": 3773,
+          "sha256": "4a98d22bdcce20fb3825d78df7b3aac3076d3a770d57c0ebf8f12ef0bc53b32a"
         },
         {
-          "path": "src/codec/dglz/params.cpp",
-          "size": 2869,
-          "sha256": "397be488afe01b4274018dd0fd282ee7708057c2be24a1a9e73ea08cd8b0ce23"
+          "path": "src/codec/lz/encoder.cpp",
+          "size": 3860,
+          "sha256": "6fb07000d4fca89ec35dd67c32d74d0718dde2c21e3474c206a04ffd3bbf2578"
         },
         {
-          "path": "src/codec/lz/match_finder.cpp",
-          "size": 4455,
-          "sha256": "8e7fe3bdba9f450bedfdae3691241a114790b9828348566adfc2a791f8878571"
-        },
-        {
-          "path": "src/core/archive_extract.cpp",
-          "size": 23462,
-          "sha256": "4b57270f1a7b30cc8780110d72f74caf1f482801d9ac8ee6fc35a418a5098837"
+          "path": "src/codec/rans/serialize.cpp",
+          "size": 5431,
+          "sha256": "a75a3eb77edfd642711a72bbbacc84eab735bf65c9d7b052bc4f9a5d0b96836b"
         },
         {
           "path": "src/core/path_stat.cpp",
@@ -113,59 +108,64 @@
           "sha256": "3593f95155e56cc57a7db1c3deb397fc68764ec8e049fe4517888087ce9d481d"
         },
         {
-          "path": "src/format/chunk.cpp",
-          "size": 5157,
-          "sha256": "1d2b00e1a0da818877dce051b1dbd6ad062d2c8e62dc034906ce0408973044d0"
+          "path": "src/cuda/rans.cpp",
+          "size": 10382,
+          "sha256": "9d5584051422a3bab7e7209755885676e3c7bb06198cf9e4ba3868e85c4ef850"
         },
         {
-          "path": "src/format/serialize.cpp",
-          "size": 4166,
-          "sha256": "74df5e35811c87dd6c916a2ad66e9f4a29ffff578ae4f7ac31c862841883916d"
+          "path": "src/format/footer.cpp",
+          "size": 4035,
+          "sha256": "fdff122353f81fcce2a26fd8afbc36d41099a9683c8d7094e2f26f36073855d1"
         },
         {
-          "path": "src/fs/walk.cpp",
-          "size": 9027,
-          "sha256": "ab1226bd8843aed676821bc32e4424195a16a07160bfd6aa505030dfa97c4849"
+          "path": "src/fs/path.cpp",
+          "size": 10080,
+          "sha256": "df6ddab9fab6be9330a68513e48f4a5679286ba2a083aaf42b8aef22b016f359"
         },
         {
-          "path": "tests/roundtrip/extract_test.cpp",
-          "size": 10657,
-          "sha256": "877b6af014fdaff21916208ff0dc7fd717cf9dbb9e3a14e83fe960451f3df5b2"
+          "path": "tests/fuzz/README.md",
+          "size": 8321,
+          "sha256": "28fb0f4a68138157e7ca081a768f73a1b9d05c8d3935a641e1b3f04194108cde"
         },
         {
-          "path": "tests/unit/cli/args_test.cpp",
-          "size": 2919,
-          "sha256": "2f8809dfb7ab923532a09fa6e16619087732a79b26b28fe57c4fd26a3c056232"
+          "path": "tests/fuzz/fuzz_rans_frame.cpp",
+          "size": 2612,
+          "sha256": "617d6b297de567cb42bdde710967c5a722520b28c5098e31966fda6a9a3f9c34"
         },
         {
-          "path": "tests/unit/codec/dglz/params_test.cpp",
-          "size": 4748,
-          "sha256": "7f4fd5f89f8745e20f5971790b8b63a4a8460d08e24cede3d6b5fb0ca9678225"
+          "path": "tests/roundtrip/test_util.hpp",
+          "size": 14830,
+          "sha256": "e85123089b362f79ed336b3e55335de6328e97909bfcf3fa328de0d62f6690ab"
         },
         {
-          "path": "tests/unit/codec/lz/lz_validation_test.cpp",
-          "size": 11631,
-          "sha256": "0c1ae3d19af521b867e3ff44553959f5e73d7e57aa6c1f7792b5ade834cbd8ab"
+          "path": "tests/unit/codec/dglz/dglz_test_support.hpp",
+          "size": 6175,
+          "sha256": "de3e95b0c9453062069edca2cefc8f0aaf30cfdbb59ff893c72d78d737d4e68b"
         },
         {
-          "path": "tests/unit/codec/rans/reciprocal_test.cpp",
-          "size": 1609,
-          "sha256": "e257e922120344d6f6bd8f380f89be057cbe63cc4d1fb55d0ad0b23d671aaeee"
+          "path": "tests/unit/codec/lz/lz_test_support.hpp",
+          "size": 2972,
+          "sha256": "882d2592359f2fd334de625099683d8e3ea41aeaa3ad62b93de4bcc2a7ac8d6f"
         },
         {
-          "path": "tests/unit/format/golden_test.cpp",
-          "size": 7577,
-          "sha256": "c4be36c56d881d6dbfa0285af070697d1993b9ccb708d003822e932f82707481"
+          "path": "tests/unit/codec/rans/roundtrip_test.cpp",
+          "size": 5011,
+          "sha256": "a025603aec40443383dc2e728a32a2d8d7d4c8f40749973b57152ec311fedc20"
         },
         {
-          "path": "tests/unit/fs/path_test.cpp",
-          "size": 4753,
-          "sha256": "39ad658fc7819c3bc59dd445e5ac192e000bb8735d8f6292d0cd39473987ac7c"
+          "path": "tests/unit/cuda/resources_test.cpp",
+          "size": 3815,
+          "sha256": "2d51f236aa5ab547ab5b871bd851d6f6eb000cd3ae46baed87665a964a113f80"
+        },
+        {
+          "path": "tests/unit/fs/file_io_test.cpp",
+          "size": 4287,
+          "sha256": "37a394a5fe94f8b672b6b1f13637bcfca5cc70f32d8d117284ec7ef17334a155"
         },
         {
           "path": "tests/unit/util/varint_test.cpp",
-          "size": 4616,
-          "sha256": "9c49a4a3469b542c7c89f722d6255020e913cbc73c621d6280daa1db8c0daaae"
+          "size": 6949,
+          "sha256": "149b8be6a12fec18d86794348bb9e4e039a3a126f6ef65326b0b447008079d98"
         }
       ]
     },
@@ -178,8 +178,8 @@
       "files": [
         {
           "path": "all.md",
-          "size": 86058,
-          "sha256": "decf6506abbc0d94f250139eb22e59bddf2de11e09f7b8c45f34e559c632f7a7"
+          "size": 128741,
+          "sha256": "527489eeec6c5f03570075f7911bd149f006104f4e5db92b9869b33d0b82fe49"
         }
       ]
     },
@@ -1192,6 +1192,250 @@
           "path": "f199.bin",
           "size": 1401,
           "sha256": "ac4ae9bdd3720cdf1fb8a62de03259569cbfc3e956cf6374a271b771fc9b0480"
+        }
+      ]
+    },
+    {
+      "name": "text-big-8m",
+      "kind": "generated",
+      "generator": "mixed_text",
+      "params": {
+        "size": 8388608,
+        "seed": 4242,
+        "lang": "mixed"
+      },
+      "files": [
+        {
+          "path": "text.md",
+          "size": 8388689,
+          "sha256": "6c58c5f6e7ed9f6a6c859f38b92eca8494ad6fd6fc087dc7d9605024fd286838"
+        }
+      ]
+    },
+    {
+      "name": "text-ru-1m",
+      "kind": "generated",
+      "generator": "mixed_text",
+      "params": {
+        "size": 1048576,
+        "seed": 777,
+        "lang": "ru"
+      },
+      "files": [
+        {
+          "path": "text.md",
+          "size": 1048653,
+          "sha256": "6c01888e5c07cb88ac9956887cb533069642f207a342fedd0126e939cceec23f"
+        }
+      ]
+    },
+    {
+      "name": "bin-exe",
+      "kind": "local",
+      "generator": "local_binaries",
+      "params": {
+        "files": [
+          "build/agent-bench-corpora/bin/dgm.exe"
+        ],
+        "system32": [
+          "kernel32.dll",
+          "ntdll.dll",
+          "ucrtbase.dll",
+          "msvcrt.dll"
+        ]
+      },
+      "files": [
+        {
+          "path": "dgm.exe",
+          "size": 497664,
+          "sha256": "3c294b288957e878a5cc6e9f2b5700512e64f4bd6693a51804d0ea50c1be4854"
+        },
+        {
+          "path": "kernel32.dll",
+          "size": 862048,
+          "sha256": "4851a2b1b4feda8c7ed37d2fae1452bc16cfee8b302268898793f162bb39466f"
+        },
+        {
+          "path": "msvcrt.dll",
+          "size": 716144,
+          "sha256": "e045e776fe219818f50793ceb5024cb020f3e6a04c04d97a7712e4117025e9d9"
+        },
+        {
+          "path": "ntdll.dll",
+          "size": 2575072,
+          "sha256": "7506e16aad8457c41b51983d98eb7fedf58b3f9a0cf006bc4702d83637adf0e6"
+        },
+        {
+          "path": "ucrtbase.dll",
+          "size": 1399664,
+          "sha256": "451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2"
+        }
+      ]
+    },
+    {
+      "name": "numeric-8m",
+      "kind": "generated",
+      "generator": "numeric_tables",
+      "params": {
+        "sine_bytes": 4194304,
+        "counter_bytes": 2097152,
+        "csv_bytes": 2097152,
+        "seed": 2025
+      },
+      "files": [
+        {
+          "path": "counters.u32",
+          "size": 2097152,
+          "sha256": "d97600050aa4869aa37c3a5bed64e61f4ab4aa8d9c604893d2f44b1c1edb190c"
+        },
+        {
+          "path": "sine.f64",
+          "size": 4194304,
+          "sha256": "adb3265836671c66caa3cba4476d87158bfeecb3d6dfcb3de0d9f11c6296f321"
+        },
+        {
+          "path": "table.csv",
+          "size": 2097167,
+          "sha256": "f79ebdb87d4dc366f61253e5b77ed795851f31fdf1255664be7e6cdc7fba4d4a"
+        }
+      ]
+    },
+    {
+      "name": "mixed-16m",
+      "kind": "generated",
+      "generator": "mixed_binary",
+      "params": {
+        "size": 16777216,
+        "variants": 3,
+        "seed": 555,
+        "binary_source": "build/agent-bench-corpora/bin/dgm.exe"
+      },
+      "files": [
+        {
+          "path": "variant-a.bin",
+          "size": 16777216,
+          "sha256": "7c815135d20cced88862686c9a35d2caa3cab9cc649ee8133a1bc01eb0741b1b"
+        },
+        {
+          "path": "variant-b.bin",
+          "size": 16777216,
+          "sha256": "05fc3f4312099d254f9fe04dff5103a51505c1f79c724065aa523126fc5cf9ee"
+        },
+        {
+          "path": "variant-c.bin",
+          "size": 16777216,
+          "sha256": "e8b73634a9924c127611ca2ce9936fea48aabb8e757821caadc9dd452d162858"
+        }
+      ]
+    },
+    {
+      "name": "precompressed-2m",
+      "kind": "generated",
+      "generator": "precompressed",
+      "params": {
+        "size": 2097152,
+        "seed": 99
+      },
+      "files": [
+        {
+          "path": "data.z",
+          "size": 2097798,
+          "sha256": "8130695bade2a30ef45d753efb71918526b3812511f7ed3428efcd4cedd0de27"
+        }
+      ]
+    },
+    {
+      "name": "enwik8",
+      "kind": "download",
+      "generator": "download",
+      "params": {
+        "url": "http://mattmahoney.net/dc/enwik8.zip",
+        "archive": "enwik8.zip",
+        "extract": "zip",
+        "size": 36445475,
+        "sha256": "547994d9980ebed1288380d652999f38a14fe291a6247c157c3d33d4932534bc",
+        "notes": "first 100 MB of the 2006 English Wikipedia dump; the official page publishes MD5/SHA-1 only, the SHA-256 was computed from the official URL on 2026-12-20"
+      },
+      "files": [
+        {
+          "path": "enwik8",
+          "size": 100000000,
+          "sha256": "2b49720ec4d78c3c9fabaee6e4179a5e997302b3a70029f30f2d582218c024a8"
+        }
+      ]
+    },
+    {
+      "name": "silesia",
+      "kind": "download",
+      "generator": "download",
+      "params": {
+        "url": "http://mattmahoney.net/dc/silesia.zip",
+        "archive": "silesia.zip",
+        "extract": "zip",
+        "size": 67633896,
+        "sha256": "7d1dd71bfecda66a0ca30d863ed031809f67ecf12717a60fe72c1cc39e28434e",
+        "notes": "12-file Silesia corpus mirror; the official page publishes per-file MD5 only, the SHA-256 was computed from the official URL on 2026-12-20"
+      },
+      "files": [
+        {
+          "path": "dickens",
+          "size": 10192446,
+          "sha256": "b24c37886142e11d0ee687db6ab06f936207aa7f2ea1fd1d9a36763c7a507e6a"
+        },
+        {
+          "path": "mozilla",
+          "size": 51220480,
+          "sha256": "657fc3764b0c75ac9de9623125705831ebbfbe08fed248df73bc2dc66e2a963b"
+        },
+        {
+          "path": "mr",
+          "size": 9970564,
+          "sha256": "68637ed52e3e4860174ed2dc0840ac77d5f1a60abbcb13770d5754e3774d53e6"
+        },
+        {
+          "path": "nci",
+          "size": 33553445,
+          "sha256": "fc63a31770947b8c2062d3b19ca94c00485a232bb91b502021948fee983e1635"
+        },
+        {
+          "path": "ooffice",
+          "size": 6152192,
+          "sha256": "e7ee013880d34dd5208283d0d3d91b07f442e067454276095ded14f322a656eb"
+        },
+        {
+          "path": "osdb",
+          "size": 10085684,
+          "sha256": "60f027179302ca3ad87c58ac90b6be72ec23588aaa7a3b7fe8ecc0f11def3fa3"
+        },
+        {
+          "path": "reymont",
+          "size": 6627202,
+          "sha256": "0eac0114a3dfe6e2ee1f345a0f79d653cb26c3bc9f0ed79238af4933422b7578"
+        },
+        {
+          "path": "samba",
+          "size": 21606400,
+          "sha256": "93ba07bc44d8267789c1d911992f40b089ffa2140b4a160fac11ccae9a40e7b2"
+        },
+        {
+          "path": "sao",
+          "size": 7251944,
+          "sha256": "c2d0ea2cc59d4c21b7fe43a71499342a00cbe530a1d5548770e91ecd6214adcc"
+        },
+        {
+          "path": "webster",
+          "size": 41458703,
+          "sha256": "6a68f69b26daf09f9dd84f7470368553194a0b294fcfa80f1604efb11143a383"
+        },
+        {
+          "path": "x-ray",
+          "size": 8474240,
+          "sha256": "7de9fce1405dc44ae5e6813ed21cd5751e761bd4265655a005d39b9685d1c9ad"
+        },
+        {
+          "path": "xml",
+          "size": 5345280,
+          "sha256": "0e82e54e695c1938e4193448022543845b33020c8be6bf3bf3ead2224903e08c"
         }
       ]
     }

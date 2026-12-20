@@ -198,6 +198,7 @@ def build(meta: dict, summary: list[dict], validity: dict, noise_rows: list[dict
                 ["error", validity.get("error", 0)],
                 ["skipped rows", validity.get("skipped", 0)],
                 ["Tools skipped", ", ".join(validity.get("skipped_tools", [])) or "none"],
+                ["Corpora skipped", ", ".join(validity.get("skipped_corpora", [])) or "none"],
                 ["Rounds (min / max)", f"{validity.get('runs', '?')} / {validity.get('max_runs', '?')}"],
                 ["Target relative CI", _num(validity.get("target_rel_ci", 0), 3)],
             ],

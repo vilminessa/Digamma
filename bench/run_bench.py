@@ -739,7 +739,7 @@ def estimate_time(tier_name: str, tier: dict, corpora: list[dict], tools, prior_
     for corpus in corpora:
         files = corpus.get("files", [])
         if not files:
-            print(f"{corpus['name']:<14}(not generated - run python bench/gen_corpora.py)")
+            print(f"{corpus['name']:<14}(no files materialized; see bench/README.md)")
             continue
         for tool in tools:
             if not tool.available:
@@ -815,7 +815,30 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [name for name in corpus_names if name not in known_corpora]
     if unknown:
         raise SystemExit(f"unknown corpus/corpora: {', '.join(unknown)} (known: {', '.join(sorted(known_corpora))})")
-    corpora = [gen_corpora.corpus_entry(manifest, name) for name in corpus_names]
+    corpora = []
+    skipped_corpora = []
+    for name in corpus_names:
+        entry = gen_corpora.corpus_entry(manifest, name)
+        available = [
+            record
+            for record in entry.get("files", [])
+            if (CORPUS_DIR / name / record["path"]).is_file()
+        ]
+        if not available:
+            skipped_corpora.append(name)
+            if not args.estimate:
+                print(
+                    f"[bench] corpus '{name}' skipped (not materialized; see bench/README.md)",
+                    file=sys.stderr,
+                )
+        elif len(available) != len(entry.get("files", [])):
+            print(
+                f"[bench] corpus '{name}': {len(available)}/{len(entry['files'])} file(s) present",
+                file=sys.stderr,
+            )
+        narrowed = dict(entry)
+        narrowed["files"] = available
+        corpora.append(narrowed)
 
     all_tools = tools_mod.resolve_tools(matrix, args.dgm)
     selected_tools = tools_mod.select_tools(all_tools, csv_list(args.tools) or list(tier["tools"]))
@@ -870,6 +893,7 @@ def main(argv: list[str] | None = None) -> int:
     meta = build_meta(args, tier_name, tier, selected_tools, spawn, manifest, run_id, started)
     skipped = [tool.name for tool in selected_tools if not tool.available]
     meta["skipped_tools"] = skipped
+    meta["skipped_corpora"] = skipped_corpora
     results.write_json_atomic(results_dir / "meta.json", meta)
 
     with results.Lock(results_dir / ".lock"):
@@ -926,6 +950,7 @@ def main(argv: list[str] | None = None) -> int:
             "error": sum(1 for row in tier_rows if row["status"] == "error"),
             "skipped": sum(1 for row in tier_rows if row["status"] == "skipped"),
             "skipped_tools": skipped,
+            "skipped_corpora": skipped_corpora,
             "runs": min_runs,
             "max_runs": max_runs,
             "target_rel_ci": tier["target_rel_ci"],
