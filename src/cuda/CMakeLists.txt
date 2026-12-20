@@ -12,6 +12,7 @@ set(DIGAMMA_CUDA_SOURCES
     buffer.cpp
     device.cpp
     rans.cpp
+    rans_backend.cpp
     resources.cpp
     kernels/checksum.cu
     kernels/rans_decode.cu

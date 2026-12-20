@@ -20,3 +20,13 @@ target_link_libraries(digamma_cuda_rans_test PRIVATE
 digamma_set_warnings(digamma_cuda_rans_test)
 
 add_test(NAME unit.cuda.rans COMMAND digamma_cuda_rans_test)
+
+# The DGLZ adapter test uses the codec layer as its reference.
+add_executable(digamma_cuda_dglz_backend_test dglz_backend_test.cpp)
+target_link_libraries(digamma_cuda_dglz_backend_test PRIVATE
+    digamma_core
+    digamma_codec_dglz
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_dglz_backend_test)
+
+add_test(NAME unit.cuda.dglz_backend COMMAND digamma_cuda_dglz_backend_test)
