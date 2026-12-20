@@ -1,8 +1,10 @@
-# Sources for the core layer: shared primitives used by every other layer.
-set(DIGAMMA_CORE_SOURCES)
-
-# Append new sources here, for example:
-# list(APPEND DIGAMMA_CORE_SOURCES archive.cpp)
+# Sources for the core layer: archive creation, reading and extraction.
+set(DIGAMMA_CORE_SOURCES
+    archive_extract.cpp
+    archive_reader.cpp
+    archive_writer.cpp
+    errors.cpp
+    path_stat.cpp)
 
 if(NOT DIGAMMA_CORE_SOURCES)
     # Keeps the OBJECT target valid while the directory is still empty.

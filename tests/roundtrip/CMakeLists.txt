@@ -1,1 +1,11 @@
-# Archive round-trip tests are added by the archive reader/writer task.
+add_executable(digamma_roundtrip_test roundtrip_test.cpp)
+target_link_libraries(digamma_roundtrip_test PRIVATE digamma_core digamma_test_support)
+digamma_set_warnings(digamma_roundtrip_test)
+
+add_test(NAME roundtrip.archive COMMAND digamma_roundtrip_test)
+
+add_executable(digamma_extract_test extract_test.cpp)
+target_link_libraries(digamma_extract_test PRIVATE digamma_core digamma_test_support)
+digamma_set_warnings(digamma_extract_test)
+
+add_test(NAME roundtrip.extract COMMAND digamma_extract_test)

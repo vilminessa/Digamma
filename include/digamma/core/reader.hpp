@@ -1,0 +1,130 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "digamma/core/errors.hpp"
+#include "digamma/core/progress.hpp"
+
+namespace digamma::core {
+
+// One TOC entry as reported by list_archive().
+struct EntryInfo {
+    std::string path;        // full path built from PARENT chains, '/' separated
+    std::uint8_t type = 0;    // format::EntryType (0 file, 1 dir, ...)
+    std::uint64_t size = 0;   // SIZE (files), 0 otherwise
+    // Estimated share of the on-disk block payload: for every extent
+    // ceil(length * block.compressed_size / block.uncompressed_size). In a
+    // solid archive the exact per-entry compressed size does not exist; STORE
+    // blocks therefore report exactly `size`.
+    std::uint64_t compressed = 0;
+    std::int64_t mtime_ns = 0;  // absolute ns since the Unix epoch, 0 when absent
+    std::uint32_t mode = 0;
+    std::uint32_t dos_attr = 0;
+};
+
+// Reads the header, footer, TOC and block index and returns one record per
+// TOC entry in archive order. Block payloads are not read.
+[[nodiscard]] Result<std::vector<EntryInfo>> list_archive(const std::filesystem::path& archive);
+
+// What to do when the destination already exists during extraction.
+enum class OverwriteMode : std::uint8_t {
+    kNone,       // stop with kExists (default)
+    kSkip,       // keep the existing entry and continue; listed in the final status message
+    kAll,        // replace existing files
+    kRename,     // write the new entry under a free name "name (1).ext"
+    kRenameNew,  // rename the existing entry to "name (1).ext", then write the new one
+};
+
+struct ExtractOptions {
+    std::filesystem::path out_dir;
+    OverwriteMode overwrite = OverwriteMode::kNone;
+    // Extract-flat: every file lands directly in out_dir under its base name.
+    // Directories are not created and name collisions follow `overwrite`.
+    bool strip_paths = false;
+    // Wildcards over the '/'-separated relative path (fs::wildcard_match).
+    // Empty includes = everything. Excludes win over includes.
+    std::vector<std::string> includes;
+    std::vector<std::string> excludes;
+    // Optional progress sink, called on the calling thread. Must not throw.
+    std::function<void(const ProgressEvent&)> progress;
+    // Polled between entries, blocks and extents. When set, the operation
+    // stops with CoreError::kInterrupted; files are only published atomically,
+    // so the output directory never contains a partial file.
+    std::atomic_bool* cancel = nullptr;
+};
+
+// Extracts every selected TOC entry below options.out_dir.
+//
+// Safety: each path is checked with fs::classify_relative_path before anything
+// is written; a path that fails (absolute, drive, '..', reserved name, ...)
+// aborts the extraction with kUnsafePath. Nothing is ever written outside
+// out_dir. Parent components that are symbolic links are rejected as well.
+//
+// Files are written to a temporary file and renamed into place, so an error or
+// cancellation never leaves a partially written file. Directories are created
+// first (pre-order) and their mtime is restored after their children, best
+// effort. File mtimes are restored best effort too. Symlink / hardlink /
+// special entries are rejected with kUnsupportedEntry.
+//
+// On success with OverwriteMode::kSkip the returned status is ok but carries a
+// warning message listing the skipped destinations (status().message()).
+//
+// Blocks are decompressed on demand with a one-block cache; the whole archive
+// is never held in memory.
+[[nodiscard]] Result<void> extract_archive(const std::filesystem::path& archive, const ExtractOptions& options);
+
+struct TestOptions {
+    std::function<void(const ProgressEvent&)> progress;
+    std::atomic_bool* cancel = nullptr;
+};
+
+// Decompresses every block and verifies its checksum. A mismatch is reported
+// with the block index in the message.
+[[nodiscard]] Result<void> test_archive(const std::filesystem::path& archive, const TestOptions& options = {});
+
+// One entry of the TOC codec table.
+struct CodecSummary {
+    std::uint16_t codec_id = 0;
+    std::string name;              // UTF-8
+    std::vector<std::byte> params;  // opaque codec parameters
+    // First parameter byte when present: DGLZ stores its parameter version
+    // there (docs/DGLZ.md §3). 0 for codecs without versioned parameters.
+    std::uint8_t version = 0;
+};
+
+// Metadata gathered from the header, footer, META, TOC and block index.
+// Size totals are computed from the entries and blocks (the header fields are
+// only hints and may be sentinels in streamed archives).
+struct ArchiveInfo {
+    std::uint16_t format_version = 0;
+    std::uint16_t min_reader_version = 0;
+    std::optional<std::string> creator_name;
+    std::optional<std::string> creator_version;
+    std::optional<std::string> compression_mode;
+    std::optional<std::uint8_t> os;  // 0 unknown, 1 Windows, 2 POSIX
+    std::optional<std::int64_t> created_ns;
+    std::uint64_t block_count = 0;
+    std::uint64_t entry_count = 0;
+    std::uint64_t file_count = 0;
+    std::uint64_t dir_count = 0;
+    std::uint64_t other_count = 0;          // symlinks, hardlinks, special files
+    std::uint64_t total_size_original = 0;  // sum of file SIZE
+    std::uint64_t total_size_payload = 0;   // sum of block compressed sizes
+    bool solid = false;
+    bool streamed = false;
+    std::uint32_t block_alignment = 0;
+    std::uint32_t default_block_size = 0;
+    std::vector<CodecSummary> codecs;
+};
+
+// Opens the archive and collects the metadata above. Block payloads are not
+// decompressed.
+[[nodiscard]] Result<ArchiveInfo> inspect_archive(const std::filesystem::path& archive);
+
+}  // namespace digamma::core

@@ -1,0 +1,59 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <span>
+
+#include "digamma/core/errors.hpp"
+#include "digamma/core/progress.hpp"
+
+namespace digamma::core {
+
+// Default size of one solid block: 4 MiB, the .v6 default.
+inline constexpr std::uint32_t default_block_size = 4u << 20;
+
+// How block payloads are compressed. DGLZ is always compared with the
+// uncompressed size: a block that would not get strictly smaller is stored.
+enum class Compression : std::uint8_t {
+    kStore,  // STORE only: DGLZ is never invoked
+    kAuto,   // try DGLZ "fast", keep it only when strictly smaller (default)
+    kFast,   // try DGLZ "fast", fall back to STORE when not smaller
+    kMax,    // try DGLZ "max", fall back to STORE when not smaller
+};
+
+struct AddOptions {
+    // Target size of one solid block. Must be a multiple of 4096 in
+    // [256 KiB, 256 MiB] (the .v6 default_block_size limits).
+    std::uint32_t block_size = default_block_size;
+    Compression compression = Compression::kAuto;
+    // Reserved for future parallel packing. v1 packs single-threaded, but the
+    // value must still be >= 1 (0 is rejected with kInvalidArgument).
+    int threads = 1;
+    // Optional progress sink, called on the calling thread. Must not throw.
+    std::function<void(const ProgressEvent&)> progress;
+    // Polled between files, blocks and read chunks. When set, the operation
+    // stops with CoreError::kInterrupted and the temporary archive is removed.
+    std::atomic_bool* cancel = nullptr;
+};
+
+// Creates `archive` from `items`. Files and directories are walked
+// recursively; a directory keeps its own name as the first archive segment
+// (the relative path is taken from the item's parent directory). Two items
+// that produce the same archive path are rejected with kDuplicateEntry.
+//
+// Blocks are solid: file contents are appended to the current block buffer,
+// and a full block is compressed with DGLZ (or stored when compression does
+// not help). The TOC is written uncompressed, BLKX when there is at least one
+// block, and no PATHX / FILE_HASH in v1. When DGLZ blocks were produced the
+// TOC codec table describes them (id 0x10, name "dglz", 24-byte parameters).
+//
+// The archive is written to a temporary file next to the destination and
+// atomically renamed into place on success; the temporary file is removed on
+// failure, including cancellation.
+[[nodiscard]] Result<void> create_archive(const std::filesystem::path& archive,
+                                         std::span<const std::filesystem::path> items,
+                                         const AddOptions& options = {});
+
+}  // namespace digamma::core

@@ -1,0 +1,492 @@
+#include "digamma/core/reader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "digamma/format/toc.hpp"
+#include "digamma/fs/file_io.hpp"
+#include "digamma/fs/path.hpp"
+#include "digamma/fs/walk.hpp"
+#include "archive_internal.hpp"
+#include "error_map.hpp"
+#include "path_stat.hpp"
+#include "path_util.hpp"
+
+namespace digamma::core {
+namespace {
+
+using detail::io_status;
+using detail::OpenedArchive;
+
+// Keeps the most recently used block decompressed; archives are read
+// sequentially, so one slot is enough to serve multi-block files.
+class BlockCache {
+public:
+    explicit BlockCache(OpenedArchive& archive) : archive_(archive) {}
+
+    Result<std::span<const std::byte>> get(std::uint64_t index) {
+        loaded_new_ = false;
+        if (cached_ && *cached_ == index) {
+            return std::span<const std::byte>(data_);
+        }
+        Result<std::vector<std::byte>> loaded = detail::load_block(archive_, index);
+        if (!loaded.ok()) {
+            return loaded.status();
+        }
+        data_ = std::move(loaded.value());
+        cached_ = index;
+        loaded_new_ = true;
+        return std::span<const std::byte>(data_);
+    }
+
+    // True when the last get() decompressed a block instead of hitting the cache.
+    [[nodiscard]] bool loaded_new() const noexcept { return loaded_new_; }
+
+private:
+    OpenedArchive& archive_;
+    std::optional<std::uint64_t> cached_;
+    std::vector<std::byte> data_;
+    bool loaded_new_ = false;
+};
+
+bool matches_any(const std::vector<std::string>& patterns, const std::string& path) {
+    for (const std::string& pattern : patterns) {
+        if (fs::wildcard_match(pattern, path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool selected(const std::string& path, const ExtractOptions& options) {
+    if (matches_any(options.excludes, path)) {
+        return false;  // exclude wins over include
+    }
+    if (!options.includes.empty() && !matches_any(options.includes, path)) {
+        return false;
+    }
+    return true;
+}
+
+std::string base_name(const std::string& path) {
+    const std::size_t slash = path.rfind('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// "name.ext" -> "name (1).ext", "name" -> "name (1)", ".hidden" -> ".hidden (1)".
+std::optional<std::string> unique_name(const std::string& utf8_path) {
+    const std::size_t slash = utf8_path.rfind('/');
+    const std::string directory =
+        slash == std::string::npos ? std::string() : utf8_path.substr(0, slash + 1);
+    const std::string name = slash == std::string::npos ? utf8_path : utf8_path.substr(slash + 1);
+    const std::size_t dot = name.rfind('.');
+    const bool has_extension = dot != std::string::npos && dot != 0;
+    const std::string stem = has_extension ? name.substr(0, dot) : name;
+    const std::string extension = has_extension ? name.substr(dot) : std::string();
+
+    for (std::uint32_t counter = 1; counter < 100000; ++counter) {
+        const std::string candidate =
+            directory + stem + " (" + std::to_string(counter) + ")" + extension;
+        std::error_code error;
+        if (!std::filesystem::exists(detail::path_from_utf8(candidate), error)) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+std::string describe_kind(fs::RelativePathKind kind) {
+    switch (kind) {
+        case fs::RelativePathKind::kOk:
+            return "ok";
+        case fs::RelativePathKind::kEmpty:
+            return "empty segment";
+        case fs::RelativePathKind::kAbsolute:
+            return "absolute path";
+        case fs::RelativePathKind::kDrive:
+            return "drive-letter path";
+        case fs::RelativePathKind::kUnc:
+            return "UNC path";
+        case fs::RelativePathKind::kDotdot:
+            return "'..' segment";
+        case fs::RelativePathKind::kReserved:
+            return "reserved device name";
+        case fs::RelativePathKind::kTrailingDot:
+            return "segment ending with '.'";
+        case fs::RelativePathKind::kTrailingSpace:
+            return "segment ending with a space";
+        case fs::RelativePathKind::kInvalidChar:
+            return "character invalid on Windows";
+    }
+    return "unknown";
+}
+
+// Rejects paths whose existing parent components are symbolic links: writing
+// through them could leave out_dir even though the relative path itself is
+// clean.
+Result<void> check_ancestors(const std::filesystem::path& base, const std::filesystem::path& relative) {
+    std::filesystem::path current = base;
+    for (const std::filesystem::path& part : relative.parent_path()) {
+        current /= part;
+        std::error_code error;
+        const std::filesystem::file_status status = std::filesystem::symlink_status(current, error);
+        if (!error && std::filesystem::is_symlink(status)) {
+            return {CoreError::kUnsafePath,
+                    "extraction path goes through a symbolic link: '" + detail::path_to_utf8(current) + "'"};
+        }
+    }
+    return {};
+}
+
+Result<void> ensure_parent_directories(const std::filesystem::path& path) {
+    const std::filesystem::path parent = path.parent_path();
+    if (parent.empty()) {
+        return {};
+    }
+    std::error_code error;
+    std::filesystem::create_directories(parent, error);
+    if (!std::filesystem::is_directory(parent)) {
+        return {CoreError::kIoError, "cannot create directory '" + detail::path_to_utf8(parent) + "'"};
+    }
+    return {};
+}
+
+// Monotonic progress counters for one extraction.
+class ProgressReporter {
+public:
+    ProgressReporter(const ExtractOptions& options, std::uint64_t entries_total,
+                     std::uint64_t bytes_total)
+        : options_(options), entries_total_(entries_total), bytes_total_(bytes_total) {}
+
+    void block(std::uint64_t index) {
+        block_index_ = index;
+        emit();
+    }
+
+    void add_bytes(std::uint64_t count) noexcept { bytes_done_ += count; }
+
+    void entry_done() {
+        ++entries_done_;
+        emit();
+    }
+
+    void final_event() {
+        entries_done_ = entries_total_;
+        emit();
+    }
+
+private:
+    void emit() {
+        ProgressEvent event;
+        event.phase = ProgressPhase::kExtract;
+        event.entries_done = entries_done_;
+        event.entries_total = entries_total_;
+        event.bytes_done = bytes_done_;
+        event.bytes_total = bytes_total_;
+        event.block_index = block_index_;
+        detail::report_progress(options_.progress, event);
+    }
+
+    const ExtractOptions& options_;
+    std::uint64_t entries_total_ = 0;
+    std::uint64_t bytes_total_ = 0;
+    std::uint64_t entries_done_ = 0;
+    std::uint64_t bytes_done_ = 0;
+    std::uint64_t block_index_ = 0;
+};
+
+}  // namespace
+
+Result<void> extract_archive(const std::filesystem::path& archive_path, const ExtractOptions& options) {
+    Result<OpenedArchive> opened = detail::open_archive(archive_path);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    OpenedArchive& archive = opened.value();
+
+    {
+        std::error_code error;
+        std::filesystem::create_directories(options.out_dir, error);
+        if (!std::filesystem::is_directory(options.out_dir)) {
+            return {CoreError::kIoError,
+                    "cannot create output directory '" + detail::path_to_utf8(options.out_dir) + "'"};
+        }
+    }
+
+    const std::vector<std::string> paths = detail::entry_paths(archive.toc);
+    std::uint64_t bytes_total = 0;
+    for (const format::TocEntry& entry : archive.toc.entries) {
+        if (entry.type == format::EntryType::kFile && entry.size) {
+            bytes_total += *entry.size;
+        }
+    }
+
+    BlockCache cache(archive);
+    ProgressReporter progress(options, archive.toc.entries.size(), bytes_total);
+    std::vector<std::pair<std::filesystem::path, std::int64_t>> directory_times;
+    std::vector<std::string> skipped;
+
+    for (std::size_t index = 0; index < archive.toc.entries.size(); ++index) {
+        if (detail::is_cancelled(options.cancel)) {
+            return {CoreError::kInterrupted, "extraction cancelled"};
+        }
+
+        const format::TocEntry& entry = archive.toc.entries[index];
+        const std::string& entry_path = paths[index];
+        if (!selected(entry_path, options)) {
+            progress.entry_done();
+            continue;
+        }
+
+        const std::string relative = options.strip_paths ? base_name(entry_path) : entry_path;
+        const fs::RelativePathKind kind = fs::classify_relative_path(relative);
+        if (kind != fs::RelativePathKind::kOk) {
+            return {CoreError::kUnsafePath,
+                    "refusing to extract '" + relative + "': " + describe_kind(kind)};
+        }
+        const std::filesystem::path relative_path = detail::path_from_utf8(relative);
+        const std::filesystem::path target = options.out_dir / relative_path;
+
+        if (const Result<void> ancestors = check_ancestors(options.out_dir, relative_path);
+            !ancestors.ok()) {
+            return ancestors;
+        }
+
+        switch (entry.type) {
+            case format::EntryType::kDir: {
+                if (options.strip_paths) {
+                    progress.entry_done();  // flat mode has no directories
+                    break;
+                }
+                std::error_code error;
+                const std::filesystem::file_status leaf = std::filesystem::symlink_status(target, error);
+                const bool exists = !error && std::filesystem::exists(leaf);
+                const bool real_dir =
+                    !error && std::filesystem::is_directory(leaf) && !std::filesystem::is_symlink(leaf);
+                if (exists && !real_dir) {
+                    switch (options.overwrite) {
+                        case OverwriteMode::kSkip: {
+                            skipped.push_back(relative);
+                            progress.entry_done();
+                            continue;
+                        }
+                        case OverwriteMode::kAll: {
+                            std::error_code remove_error;
+                            std::filesystem::remove(target, remove_error);
+                            if (remove_error) {
+                                return {CoreError::kIoError,
+                                        "cannot remove '" + detail::path_to_utf8(target) + "': " +
+                                            remove_error.message()};
+                            }
+                            break;
+                        }
+                        default:
+                            return {CoreError::kExists, "destination exists: '" + relative + "'"};
+                    }
+                }
+                std::filesystem::create_directories(target, error);
+                if (!std::filesystem::is_directory(target)) {
+                    return {CoreError::kIoError,
+                            "cannot create directory '" + detail::path_to_utf8(target) + "'"};
+                }
+                if (entry.mtime) {
+                    directory_times.emplace_back(target, detail::absolute_mtime(archive.toc, entry));
+                }
+                progress.entry_done();
+                break;
+            }
+            case format::EntryType::kFile: {
+                if (!options.strip_paths) {
+                    if (const Result<void> parents = ensure_parent_directories(target);
+                        !parents.ok()) {
+                        return parents;
+                    }
+                }
+
+                std::error_code error;
+                const std::filesystem::file_status leaf = std::filesystem::symlink_status(target, error);
+                const bool exists = !error && std::filesystem::exists(leaf);
+                const bool is_directory = exists && std::filesystem::is_directory(leaf);
+
+                std::string final_utf8 = detail::path_to_utf8(target);
+                switch (options.overwrite) {
+                    case OverwriteMode::kNone:
+                        if (exists) {
+                            return {CoreError::kExists, "destination exists: '" + relative + "'"};
+                        }
+                        break;
+                    case OverwriteMode::kSkip:
+                        if (exists) {
+                            skipped.push_back(relative);
+                            progress.entry_done();
+                            continue;
+                        }
+                        break;
+                    case OverwriteMode::kAll:
+                        if (is_directory) {
+                            return {CoreError::kExists, "destination is a directory: '" + relative + "'"};
+                        }
+                        break;
+                    case OverwriteMode::kRename:
+                        if (exists) {
+                            const std::optional<std::string> renamed = unique_name(final_utf8);
+                            if (!renamed) {
+                                return {CoreError::kExists, "no free name for '" + relative + "'"};
+                            }
+                            final_utf8 = *renamed;
+                        }
+                        break;
+                    case OverwriteMode::kRenameNew:
+                        if (exists) {
+                            const std::optional<std::string> renamed = unique_name(final_utf8);
+                            if (!renamed) {
+                                return {CoreError::kExists, "no free name for '" + relative + "'"};
+                            }
+                            std::error_code rename_error;
+                            std::filesystem::rename(target, detail::path_from_utf8(*renamed),
+                                                    rename_error);
+                            if (rename_error) {
+                                return {CoreError::kIoError,
+                                        "cannot rename '" + relative + "': " + rename_error.message()};
+                            }
+                        }
+                        break;
+                }
+
+                // Always write to a temporary file in the destination
+                // directory, then publish it atomically: errors and
+                // cancellation never leave a partial file behind.
+                const std::string temp_utf8 = final_utf8 + ".dgm-tmp-" + detail::unique_suffix();
+                detail::TempFileGuard temp_guard(detail::path_from_utf8(temp_utf8));
+                {
+                    fs::IoStatus io;
+                    fs::FileHandle output = fs::FileHandle::open_for_write(temp_utf8, io);
+                    if (!io.ok()) {
+                        return io_status(io, "create '" + temp_utf8 + "'");
+                    }
+                    std::uint64_t written = 0;
+                    if (entry.extents) {
+                        for (const format::Extent& extent : *entry.extents) {
+                            const Result<std::span<const std::byte>> block = cache.get(extent.block);
+                            if (!block.ok()) {
+                                return block.status();
+                            }
+                            if (cache.loaded_new()) {
+                                progress.block(extent.block);
+                                if (detail::is_cancelled(options.cancel)) {
+                                    return {CoreError::kInterrupted, "extraction cancelled"};
+                                }
+                            }
+                            const std::span<const std::byte> piece =
+                                block.value().subspan(static_cast<std::size_t>(extent.offset_in_block),
+                                                      static_cast<std::size_t>(extent.length));
+                            if (piece.size() != extent.length) {
+                                return {CoreError::kFormatError,
+                                        "extent outside block " + std::to_string(extent.block)};
+                            }
+                            const std::size_t stored = output.write(piece, io);
+                            if (!io.ok()) {
+                                return io_status(io, "write '" + temp_utf8 + "'");
+                            }
+                            if (stored != piece.size()) {
+                                return {CoreError::kIoError, "short write to '" + temp_utf8 + "'"};
+                            }
+                            written += stored;
+                            progress.add_bytes(stored);
+                        }
+                    }
+                    if (entry.size && written != *entry.size) {
+                        return {CoreError::kFormatError,
+                                "extracted size mismatch for '" + relative + "'"};
+                    }
+                }
+
+                const fs::IoStatus replaced = fs::atomic_replace(temp_utf8, final_utf8);
+                if (!replaced.ok()) {
+                    return io_status(replaced, "replace '" + final_utf8 + "'");
+                }
+                temp_guard.release();
+                if (entry.mtime) {
+                    (void)detail::set_mtime_ns(final_utf8, detail::absolute_mtime(archive.toc, entry));
+                }
+                progress.entry_done();
+                break;
+            }
+            default:
+                return {CoreError::kUnsupportedEntry,
+                        "entry type " + std::to_string(static_cast<unsigned>(entry.type)) +
+                            " is not supported in v1: '" + entry_path + "'"};
+        }
+    }
+
+    // Children were written after their directories: restore the times from
+    // the deepest directory upwards, best effort.
+    for (auto item = directory_times.rbegin(); item != directory_times.rend(); ++item) {
+        (void)detail::set_mtime_ns(detail::path_to_utf8(item->first), item->second);
+    }
+
+    progress.final_event();
+
+    if (!skipped.empty()) {
+        std::string message = std::to_string(skipped.size()) +
+                              (skipped.size() == 1 ? " entry skipped" : " entries skipped") +
+                              " (destination exists): ";
+        constexpr std::size_t kMaxListed = 8;
+        for (std::size_t index = 0; index < skipped.size() && index < kMaxListed; ++index) {
+            if (index > 0) {
+                message += ", ";
+            }
+            message += skipped[index];
+        }
+        if (skipped.size() > kMaxListed) {
+            message += ", ...";
+        }
+        return Result<void>(Status(CoreError::kOk, std::move(message)));
+    }
+    return {};
+}
+
+Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) {
+    Result<OpenedArchive> opened = detail::open_archive(archive_path);
+    if (!opened.ok()) {
+        return opened.status();
+    }
+    OpenedArchive& archive = opened.value();
+
+    std::uint64_t bytes_total = 0;
+    for (const format::BlockIndexEntry& block : archive.blocks) {
+        bytes_total += block.uncompressed_size;
+    }
+
+    std::uint64_t bytes_done = 0;
+    for (std::uint64_t index = 0; index < archive.blocks.size(); ++index) {
+        if (detail::is_cancelled(options.cancel)) {
+            return {CoreError::kInterrupted, "integrity check cancelled"};
+        }
+        const Result<std::vector<std::byte>> block = detail::load_block(archive, index);
+        if (!block.ok()) {
+            return block.status();
+        }
+        bytes_done += block.value().size();
+
+        ProgressEvent event;
+        event.phase = ProgressPhase::kVerify;
+        event.entries_done = index + 1;
+        event.entries_total = archive.blocks.size();
+        event.bytes_done = bytes_done;
+        event.bytes_total = bytes_total;
+        event.block_index = index;
+        detail::report_progress(options.progress, event);
+    }
+    return {};
+}
+
+}  // namespace digamma::core
