@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Primary platform: Windows + MSVC, Debug, warnings are errors.
+  windows:
+    name: Windows / MSVC
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Puts cl.exe and the Windows SDK on PATH for the Ninja preset.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        run: cmake --preset msvc-debug -DDIGAMMA_WARNINGS_AS_ERRORS=ON -DDIGAMMA_WITH_CUDA=OFF
+
+      - name: Build
+        run: cmake --build --preset msvc-debug
+
+      - name: Test
+        run: ctest --preset msvc-debug --output-on-failure
+
+  # Best effort: Windows is the primary platform and the Linux build has not
+  # been verified yet. Sanitizers catch what the Debug tests cannot. Once a
+  # real Linux run is green, remove continue-on-error.
+  linux:
+    name: Linux / GCC / ASan+UBSan (best effort)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/linux -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=g++
+          -DDIGAMMA_WITH_CUDA=OFF
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build/linux
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build/linux --output-on-failure
