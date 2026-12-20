@@ -11,8 +11,10 @@ find_package(CUDAToolkit REQUIRED)
 set(DIGAMMA_CUDA_SOURCES
     buffer.cpp
     device.cpp
+    rans.cpp
     resources.cpp
-    kernels/checksum.cu)
+    kernels/checksum.cu
+    kernels/rans_decode.cu)
 
 add_library(digamma_cuda OBJECT ${DIGAMMA_CUDA_SOURCES})
 
