@@ -14,6 +14,7 @@
 #include <istream>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -55,20 +56,21 @@ struct CommandCapabilities {
     bool supports_stdout;
     bool supports_overwrite;
     bool supports_dry_run;
+    bool supports_strict_checksums;
 };
 
 // What each command accepts in v1. Anything false is rejected by validate()
 // with an explicit "not supported yet" error instead of being ignored.
 constexpr CommandCapabilities kCapabilities[] = {
-    // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry
-    {CommandKind::kAdd, "add", true, false, false, false, true, false, false, false, false},
-    {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false},
-    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false},
-    {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false},
-    {CommandKind::kTest, "test", true, false, false, false, false, false, false, false, false},
-    {CommandKind::kUpdate, "update", true, false, false, false, false, false, false, false, false},
-    {CommandKind::kDelete, "delete", true, false, false, false, false, false, false, false, false},
-    {CommandKind::kInfo, "info", false, false, false, false, false, false, false, false, false},
+    // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry   strict
+    {CommandKind::kAdd, "add", true, false, false, false, true, false, false, false, false, false},
+    {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false, true},
+    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false, true},
+    {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false, false},
+    {CommandKind::kTest, "test", true, false, false, false, false, false, false, false, false, true},
+    {CommandKind::kUpdate, "update", true, false, false, false, false, false, false, false, false, false},
+    {CommandKind::kDelete, "delete", true, false, false, false, false, false, false, false, false, false},
+    {CommandKind::kInfo, "info", false, false, false, false, false, false, false, false, false, false},
 };
 
 const CommandCapabilities* find_capabilities(CommandKind kind) {
@@ -355,13 +357,18 @@ void write_list_json(std::ostream& out, std::string_view archive,
     out << writer.str() << '\n';
 }
 
-void write_test_json(std::ostream& out, std::string_view archive) {
+void write_test_json(std::ostream& out, std::string_view archive, const core::TestReport& report) {
     JsonWriter writer;
     writer.begin_object();
     writer.key("schema").value(schema_id("test"));
     writer.key("command").value(machine_name(CommandKind::kTest));
     writer.key("archive").value(archive);
+    writer.key("status").value(report.checksums_complete ? "ok" : "incomplete");
     writer.key("ok").value(true);
+    writer.key("blocks_checked").value(report.blocks_checked);
+    writer.key("blocks_unverified").value(report.blocks_unverified);
+    writer.key("bytes_checked").value(report.bytes_checked);
+    writer.key("checksums_complete").value(report.checksums_complete);
     writer.end_object();
     out << writer.str() << '\n';
 }
@@ -493,13 +500,17 @@ void write_info_text(std::ostream& out, const core::ArchiveInfo& info) {
     out << "default block size: " << info.default_block_size << '\n';
     out << "codecs:";
     if (info.codecs.empty()) {
-        out << " none";
+        out << " none\n";
+    } else {
+        out << '\n';
+        for (const core::CodecSummary& codec : info.codecs) {
+            std::ostringstream id;
+            id << "0x" << std::hex << std::nouppercase << std::setfill('0') << std::setw(2)
+               << codec.codec_id;
+            out << "  codec " << codec.name << " (id " << id.str() << ", params "
+                << codec.params.size() << " B)\n";
+        }
     }
-    for (const core::CodecSummary& codec : info.codecs) {
-        out << ' ' << codec.name << " (id " << codec.codec_id << ", v"
-            << static_cast<unsigned>(codec.version) << ')';
-    }
-    out << '\n';
 }
 
 std::vector<std::string> include_patterns(const ParsedArgs& args) {
@@ -621,6 +632,7 @@ ExitCode run_extract(const ParsedArgs& args, Session& session, bool strip_paths)
     options.strip_paths = strip_paths;
     options.includes = include_patterns(args);
     options.excludes = args.options.excludes;
+    options.strict_checksums = args.options.strict_checksums;
 
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();
@@ -683,20 +695,36 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
     const std::string& archive = args.operands.front();
 
     core::TestOptions options;
+    options.strict_checksums = args.options.strict_checksums;
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();
     options.cancel = session.cancel;
 
-    const core::Result<void> result = core::test_archive(native_path(archive), options);
+    const core::Result<core::TestReport> result =
+        core::test_archive_report(native_path(archive), options);
     progress.finish();
     if (!result.ok()) {
         return report_core_error(session, result.status());
     }
 
+    const core::TestReport& report = result.value();
     if (session.json) {
-        write_test_json(session.out, archive);
-    } else if (!session.quiet) {
-        session.err << "dgm: '" << archive << "': OK\n";
+        write_test_json(session.out, archive, report);
+    } else {
+        if (!session.quiet) {
+            session.err << "Checked " << report.blocks_checked
+                        << (report.blocks_checked == 1 ? " block" : " blocks") << " ("
+                        << format_bytes(report.bytes_checked) << ')';
+            if (report.blocks_unverified > 0) {
+                session.err << ", " << report.blocks_unverified
+                            << (report.blocks_unverified == 1 ? " block" : " blocks")
+                            << " not verified (unsupported checksum algorithm)";
+            }
+            session.err << '\n';
+        }
+        if (!report.checksums_complete && !result.status().message().empty()) {
+            print_warning(session.err, result.status().message());
+        }
     }
     return ExitCode::kOk;
 }
@@ -928,6 +956,11 @@ ValidationResult validate(const ParsedArgs& args) {
     }
     if (options.dry_run && !capabilities->supports_dry_run) {
         return make_validation_error(ParseError::kInvalidValue, "option '--dry-run' is not supported yet");
+    }
+    if (options.strict_checksums && !capabilities->supports_strict_checksums) {
+        return make_validation_error(
+            ParseError::kInvalidValue,
+            "option '--strict-checksums' is not supported by command '" + command + "'");
     }
     return {};
 }

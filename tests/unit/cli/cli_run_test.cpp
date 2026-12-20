@@ -295,6 +295,23 @@ TEST(validate_quiet_and_verbose_together) {
     REQUIRE(digamma::cli::validate(result.args).ok());
 }
 
+TEST(validate_strict_checksums) {
+    const auto check = [](std::initializer_list<const char*> args) {
+        return digamma::cli::validate(parse_args(args).args);
+    };
+
+    REQUIRE(check({"dgm", "x", "archive.v6", "--strict-checksums"}).ok());
+    REQUIRE(check({"dgm", "e", "archive.v6", "--strict-checksums"}).ok());
+    REQUIRE(check({"dgm", "t", "archive.v6", "--strict-checksums"}).ok());
+
+    REQUIRE_EQ(check({"dgm", "a", "archive.v6", "file.txt", "--strict-checksums"}).error,
+               ParseError::kInvalidValue);
+    REQUIRE_EQ(check({"dgm", "l", "archive.v6", "--strict-checksums"}).error,
+               ParseError::kInvalidValue);
+    REQUIRE_EQ(check({"dgm", "i", "archive.v6", "--strict-checksums"}).error,
+               ParseError::kInvalidValue);
+}
+
 // --- progress ---------------------------------------------------------------
 
 TEST(resolve_progress_mode) {
@@ -462,6 +479,36 @@ TEST(run_cli_json_list) {
     REQUIRE(contains(listed.out, "\"schema\":\"dgm.list/1\""));
     REQUIRE(contains(listed.out, "\"path\":"));
     REQUIRE(contains(listed.out, "\"type\":\"file\""));
+}
+
+TEST(run_cli_test_json_report) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+
+    const RunResult tested = run({"dgm", "t", "--json", archive.c_str()});
+    REQUIRE_EQ(tested.code, ExitCode::kOk);
+    REQUIRE(contains(tested.out, "\"schema\":\"dgm.test/1\""));
+    REQUIRE(contains(tested.out, "\"status\":\"ok\""));
+    REQUIRE(contains(tested.out, "\"blocks_checked\":"));
+    REQUIRE(contains(tested.out, "\"blocks_unverified\":0"));
+    REQUIRE(contains(tested.out, "\"checksums_complete\":true"));
+}
+
+TEST(run_cli_info_shows_codecs) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "data.txt", std::string(64 * 1024, 'a'));
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/data.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+
+    const RunResult info = run({"dgm", "i", archive.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "codec dglz (id 0x10, params 24 B)"));
 }
 
 TEST(run_cli_progress_json) {

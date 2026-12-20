@@ -109,7 +109,7 @@ elseif(CASE STREQUAL "add_list_extract")
     expect_contains("${last_out}" "2 entries")
 
     run_dgm(0 t archive.v6)
-    expect_contains("${last_err}" "OK")
+    expect_contains("${last_err}" "Checked 1 block")
 
     run_dgm(0 x archive.v6 -o extracted -y)
     expect_content("${work}/extracted/a.txt" "alpha\n")
@@ -184,6 +184,30 @@ elseif(CASE STREQUAL "checksum_mismatch")
     # inside the stored payload.
     corrupt_byte("${work}/archive.v6" 4144)
     run_dgm(5 t archive.v6)
+
+elseif(CASE STREQUAL "unsupported_checksum")
+    file(WRITE "${work}/data.txt" "some data to pack into a block")
+    run_dgm(0 a archive.v6 data.txt)
+
+    execute_process(COMMAND "${PATCHER}" "${work}/archive.v6" 2
+                    RESULT_VARIABLE patch_code)
+    if(NOT patch_code EQUAL 0)
+        fail("could not patch the checksum algorithm (exit ${patch_code})")
+    endif()
+
+    # Non-strict: the block is decoded but not verified -> warning, exit 0.
+    run_dgm(0 t archive.v6)
+    expect_contains("${last_err}" "not verified")
+
+    # Strict: an unsupported checksum is an error (kUnsupportedEntry -> 2).
+    run_dgm(2 t archive.v6 --strict-checksums)
+
+    run_dgm(0 x archive.v6 -o out -y)
+    run_dgm(2 x archive.v6 -o strict -y --strict-checksums)
+
+    # The container itself is still readable.
+    run_dgm(0 l archive.v6)
+    expect_contains("${last_out}" "data.txt")
 
 elseif(CASE STREQUAL "bad_archive")
     file(WRITE "${work}/garbage.v6" "this is not an archive")

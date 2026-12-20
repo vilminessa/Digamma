@@ -65,6 +65,9 @@ Canonical long names are used in JSON documents and progress events.
 `h`/`help` is a command only in command position: `dgm a archive.v6 help`
 treats `help` as an item name.
 
+`dgm i <archive>` prints the TOC codec table with hexadecimal codec ids and
+the parameter size, for example `codec dglz (id 0x10, params 24 B)`.
+
 ---
 
 ## 4. Options
@@ -90,6 +93,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--progress=MODE` | `--progress=MODE`, `-progress=MODE` | `auto`, `bar`, `plain`, `none`, `json` |
 | `-bd` | `-bd` | same as `--progress=none` |
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
+| `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
 | `--` | `--` | end of switches |
 
 Repetition rules:
@@ -100,6 +104,12 @@ Repetition rules:
   `verbose - quiet`. Informational messages are suppressed when
   `quiet > verbose`.
 * `-x` and `-i` accumulate in order. Excludes win over includes.
+
+`--strict-checksums` is accepted by `x`, `e` and `t`. Without it, a block
+whose checksum algorithm is not implemented in this build is still decoded
+(so codec errors are caught) but not checksummed: the command succeeds with a
+warning and exit code 0. With it, such a block is an error
+(`kUnsupportedEntry`, exit 2).
 
 ### 4.1 Switches rejected in v1
 
@@ -273,7 +283,12 @@ instead.
 | `schema` | string | `"dgm.test/1"` |
 | `command` | string | `"test"` |
 | `archive` | string | archive path |
-| `ok` | boolean | always `true` in this document |
+| `status` | string | `ok` when every block was verified, `incomplete` otherwise |
+| `ok` | boolean | `true`: the check itself succeeded (strict failures are `dgm.error/1`) |
+| `blocks_checked` | integer | blocks decoded and checksummed (or without a checksum) |
+| `blocks_unverified` | integer | blocks decoded but not checksummed (unsupported algorithm) |
+| `bytes_checked` | integer | uncompressed bytes of `blocks_checked` |
+| `checksums_complete` | boolean | `false` when at least one block was not verified |
 
 ### 9.3 `dgm.info/1`
 

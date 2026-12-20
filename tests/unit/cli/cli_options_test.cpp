@@ -408,3 +408,17 @@ TEST(parse_applies_auto_extension) {
     REQUIRE(disabled.ok());
     REQUIRE_EQ(disabled.args.operands.front(), std::string("digamma_missing_archive_9f3a"));
 }
+
+TEST(strict_checksums_flag) {
+    const ParseResult long_form = parse_args({"dgm", "t", "archive.v6", "--strict-checksums"});
+    REQUIRE(long_form.ok());
+    REQUIRE(long_form.args.options.strict_checksums);
+
+    const ParseResult single_dash = parse_args({"dgm", "x", "archive.v6", "-strict-checksums"});
+    REQUIRE(single_dash.ok());
+    REQUIRE(single_dash.args.options.strict_checksums);
+
+    const ParseResult absent = parse_args({"dgm", "t", "archive.v6"});
+    REQUIRE(absent.ok());
+    REQUIRE(!absent.args.options.strict_checksums);
+}

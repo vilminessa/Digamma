@@ -72,6 +72,7 @@ struct Options {
     ProgressMode progress = ProgressMode::kAuto;  // --progress, -bd
     bool dry_run = false;                         // --dry-run
     std::optional<std::string> codec;              // --codec=NAME
+    bool strict_checksums = false;                 // --strict-checksums
 
     // An empty string means "ask for the password later".
     std::optional<std::string> password;  // -p[PASS], --password[=PASS]

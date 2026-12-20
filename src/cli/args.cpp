@@ -184,6 +184,7 @@ enum class OptionId {
     kMultithread,
     kOutputDir,
     kLevel,
+    kStrictChecksums,
 };
 
 enum class ValueKind {
@@ -222,6 +223,7 @@ constexpr OptionSpec kOptions[] = {
     {"-y", OptionId::kYes, ValueKind::kNone, 0},
     {"--dry-run", OptionId::kDryRun, ValueKind::kNone, 0},
     {"--no-auto-ext", OptionId::kNoAutoExt, ValueKind::kNone, 0},
+    {"--strict-checksums", OptionId::kStrictChecksums, ValueKind::kNone, 0},
     {"--password", OptionId::kPassword, ValueKind::kOptional, kStyleEquals},
     {"--overwrite", OptionId::kOverwrite, ValueKind::kRequired, kStyleEquals},
     {"--progress", OptionId::kProgress, ValueKind::kRequired, kStyleEquals},
@@ -367,6 +369,9 @@ ParseResult parse(std::span<const std::string> argv) {
                     break;
                 case OptionId::kNoAutoExt:
                     options.no_auto_extension = true;
+                    break;
+                case OptionId::kStrictChecksums:
+                    options.strict_checksums = true;
                     break;
                 case OptionId::kStdin:
                     options.stdin_data = true;
@@ -557,6 +562,7 @@ void print_help(std::ostream& out) {
     out << "  -p[PASS]          set a password (not supported yet)\n";
     out << "  --password[=PASS] set a password (not supported yet)\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";
+    out << "  --strict-checksums  fail on checksums this build cannot verify (x, e, t)\n";
     out << "  --                end of switches\n";
     out << "  -h, --help        show this help\n";
     out << "  --version         show version\n\n";
