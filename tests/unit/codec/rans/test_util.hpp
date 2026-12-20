@@ -81,12 +81,13 @@ inline std::vector<std::byte> decode_all(const std::vector<std::uint32_t>& state
                                         const std::vector<std::uint32_t>& lane_len,
                                         const std::vector<std::byte>& payload,
                                         std::uint32_t raw_size,
+                                        std::size_t max_output,
                                         const DecodeTable& lut,
                                         const Params& params) {
     std::vector<std::byte> out;
     const std::uint32_t lanes = static_cast<std::uint32_t>(state.size());
-    const Status status =
-        digamma::codec::rans::decode(state, lane_len, payload, raw_size, lut, params, lanes, out);
+    const Status status = digamma::codec::rans::decode(state, lane_len, payload, raw_size,
+                                                      max_output, lut, params, lanes, out);
     REQUIRE_EQ(status, Status::kOk);
     return out;
 }

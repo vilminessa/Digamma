@@ -18,10 +18,14 @@ std::size_t encode_uleb128(uint32_t value, std::span<std::byte> out) noexcept {
 }
 
 VarintDecode decode_uleb128(std::span<const std::byte> data, std::size_t& offset) noexcept {
+    if (offset > data.size()) {
+        return VarintDecode{VarintError::kTruncated, 0, 0};
+    }
     uint64_t value = 0;
     const std::size_t start = offset;
+    const std::size_t available = data.size() - start;
     for (std::size_t index = 0; index < 5; ++index) {
-        if (start + index >= data.size()) {
+        if (index >= available) {
             return VarintDecode{VarintError::kTruncated, 0, 0};
         }
         const uint8_t byte = std::to_integer<uint8_t>(data[start + index]);

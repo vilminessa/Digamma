@@ -245,7 +245,7 @@ TEST(rans_decode_rejects_truncated_payload) {
 
     const std::vector<std::uint32_t> lane_len{0};
     std::vector<std::byte> out;
-    REQUIRE_EQ(decode(encoded.state, lane_len, {}, 6, lut, kDefaultParams, 1, out),
+    REQUIRE_EQ(decode(encoded.state, lane_len, {}, 6, 6, lut, kDefaultParams, 1, out),
                Status::kTruncated);
 }
 
@@ -259,7 +259,7 @@ TEST(rans_decode_rejects_corrupt_state) {
     std::vector<std::uint32_t> state{encoded.state[0] + kScale};
     const std::vector<std::uint32_t> lane_len{0};
     std::vector<std::byte> out;
-    REQUIRE_EQ(decode(state, lane_len, {}, 4, lut, kDefaultParams, 1, out), Status::kCorrupt);
+    REQUIRE_EQ(decode(state, lane_len, {}, 4, 4, lut, kDefaultParams, 1, out), Status::kCorrupt);
 }
 
 TEST(rans_decode_rejects_trailing_bytes) {
@@ -269,7 +269,8 @@ TEST(rans_decode_rejects_trailing_bytes) {
     const std::vector<std::uint32_t> lane_len{1};
     const std::vector<std::byte> payload{std::byte{0}};
     std::vector<std::byte> out;
-    REQUIRE_EQ(decode(state, lane_len, payload, 4, lut, kDefaultParams, 1, out), Status::kCorrupt);
+    REQUIRE_EQ(decode(state, lane_len, payload, 4, 4, lut, kDefaultParams, 1, out),
+               Status::kCorrupt);
 }
 
 TEST(rans_decode_rejects_bad_arguments) {
@@ -279,17 +280,50 @@ TEST(rans_decode_rejects_bad_arguments) {
     const std::vector<std::uint32_t> lane_len{0};
     std::vector<std::byte> out;
 
-    REQUIRE_EQ(decode(state, lane_len, {}, 1, lut, kDefaultParams, 0, out), Status::kInvalid);
-    REQUIRE_EQ(decode(state, lane_len, {}, 1, lut, kDefaultParams, 33, out), Status::kInvalid);
-    REQUIRE_EQ(decode(state, lane_len, {}, 0, lut, kDefaultParams, 1, out), Status::kInvalid);
+    REQUIRE_EQ(decode(state, lane_len, {}, 1, 1, lut, kDefaultParams, 0, out), Status::kInvalid);
+    REQUIRE_EQ(decode(state, lane_len, {}, 1, 1, lut, kDefaultParams, 33, out), Status::kInvalid);
+    REQUIRE_EQ(decode(state, lane_len, {}, 0, 1, lut, kDefaultParams, 1, out), Status::kInvalid);
     // State vector does not match the lane count.
-    REQUIRE_EQ(decode(state, lane_len, {}, 1, lut, kDefaultParams, 2, out), Status::kInvalid);
+    REQUIRE_EQ(decode(state, lane_len, {}, 1, 1, lut, kDefaultParams, 2, out), Status::kInvalid);
     // Lane lengths do not add up to the payload size.
     const std::vector<std::uint32_t> one_lane_len{1};
-    REQUIRE_EQ(decode(state, one_lane_len, {}, 1, lut, kDefaultParams, 1, out),
+    REQUIRE_EQ(decode(state, one_lane_len, {}, 1, 1, lut, kDefaultParams, 1, out),
                Status::kInvalid);
     // The LUT does not match the scale.
     const digamma::codec::rans::DecodeTable empty_lut;
-    REQUIRE_EQ(decode(state, lane_len, {}, 1, empty_lut, kDefaultParams, 1, out),
+    REQUIRE_EQ(decode(state, lane_len, {}, 1, 1, empty_lut, kDefaultParams, 1, out),
                Status::kInvalid);
+}
+
+TEST(rans_decode_rejects_raw_size_over_limit) {
+    const auto table = rans_test::table_of({{'a', 4096}});
+    const auto lut = rans_test::lut_of(table, kScale);
+    const std::vector<std::uint32_t> state{kLowerBound};
+    const std::vector<std::uint32_t> lane_len{0};
+    std::vector<std::byte> out;
+
+    // A degenerate table decodes symbols without consuming any payload; the
+    // budget must reject a hostile raw_size before allocating or looping.
+    REQUIRE_EQ(decode(state, lane_len, {}, std::uint32_t{1} << 30, std::size_t{1} << 20, lut,
+                      kDefaultParams, 1, out),
+               Status::kInvalid);
+    REQUIRE(out.empty());
+
+    // Exactly the budget is accepted.
+    REQUIRE_EQ(decode(state, lane_len, {}, std::uint32_t{1} << 20, std::size_t{1} << 20, lut,
+                      kDefaultParams, 1, out),
+               Status::kOk);
+    REQUIRE_EQ(out.size(), std::size_t{1} << 20);
+}
+
+TEST(rans_decode_rejects_bad_initial_state) {
+    const auto table = rans_test::table_of({{'a', 4096}});
+    const auto lut = rans_test::lut_of(table, kScale);
+    const std::vector<std::uint32_t> lane_len{0};
+    std::vector<std::byte> out;
+    for (const std::uint32_t initial : {std::uint32_t{0}, kLowerBound * 256}) {
+        const std::vector<std::uint32_t> state{initial};
+        REQUIRE_EQ(decode(state, lane_len, {}, 4, 4, lut, kDefaultParams, 1, out),
+                   Status::kInvalid);
+    }
 }

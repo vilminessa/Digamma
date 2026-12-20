@@ -40,6 +40,27 @@ std::size_t first_frame_entry(const std::vector<std::byte>& payload, const Layou
     return layout.entry_count;
 }
 
+// Last non-empty frame of a payload, located through the directory.
+struct FrameSlot {
+    std::size_t entry = 0;
+    std::size_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
+    FrameSlot slot;
+    std::size_t offset = layout.frames_offset;
+    for (std::size_t entry = 0; entry < layout.entry_count; ++entry) {
+        const std::uint32_t comp = load_u32(payload, layout.directory_offset + entry * 8 + 4);
+        if (comp != 0) {
+            slot = {entry, offset, comp};
+        }
+        offset += comp;
+    }
+    REQUIRE_EQ(offset, payload.size());
+    return slot;
+}
+
 Status decode_status(const std::vector<std::byte>& payload, std::uint32_t expected) {
     return decompress(payload, expected, Config{}).status;
 }
@@ -215,4 +236,106 @@ TEST(registry_unknown_codec_id) {
     REQUIRE_EQ(digamma::codec::dglz::decompress_with(0x01, data, static_cast<std::uint32_t>(data.size()),
                                                     Config{}).status,
                Status::kUnsupported);
+}
+
+TEST(error_cumulative_raw_budget) {
+    // Two segments of the same stream: each raw_size is within N on its own,
+    // the sum is not.
+    const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
+    std::vector<std::byte> payload = compress_ok(data, Config{});
+    const Layout layout = layout_of(payload);
+    REQUIRE_EQ(layout.num_segments, 2u);
+
+    const std::size_t entry = layout.directory_offset;  // LIT segment 0
+    const std::uint32_t comp = load_u32(payload, entry + 4);
+    REQUIRE(comp != 0);
+    REQUIRE_EQ(load_u32(payload, entry + 8), 0u);  // LIT segment 1 is empty
+    store_u32(payload, entry + 8, static_cast<std::uint32_t>(data.size()));
+    store_u32(payload, entry + 12, comp);
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_global_raw_budget) {
+    // Every stream's first segment claims N symbols: each stream is within the
+    // per-stream bound, but all six together exceed the global 3N budget.
+    const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
+    std::vector<std::byte> payload = compress_ok(data, Config{});
+    const Layout layout = layout_of(payload);
+    REQUIRE_EQ(layout.stream_mask, std::uint8_t{0x3F});
+    for (std::size_t stream = 0; stream < 6; ++stream) {
+        const std::size_t entry = layout.directory_offset + stream * 2 * 8;
+        REQUIRE(load_u32(payload, entry) != 0u);
+        store_u32(payload, entry, static_cast<std::uint32_t>(data.size()));
+        store_u32(payload, entry + 4, 68);
+    }
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_flagged_stream_without_symbols) {
+    const std::vector<std::byte> one{std::byte{0x5A}};
+    std::vector<std::byte> payload = compress_ok(one, Config{});
+    const Layout layout = layout_of(payload);
+    REQUIRE_EQ(layout.stream_mask, std::uint8_t{0x03});  // LIT and LL
+    store_u32(payload, layout.directory_offset, 0);       // LIT raw_size
+    store_u32(payload, layout.directory_offset + 4, 0);   // LIT comp_size
+    REQUIRE_EQ(decode_status(payload, 1), Status::kInvalid);
+}
+
+TEST(error_empty_stream_mask) {
+    // A mask with no streams leaves the LZ layer nothing to reconstruct from.
+    const std::vector<std::byte> data = sample();
+    std::vector<std::byte> payload = sample_payload();
+    payload.resize(16);
+    payload[9] = std::byte{0};
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kTruncated);
+}
+
+TEST(error_lanes_mismatch) {
+    // The payload was written for 8 lanes; parsing it as 4 must fail.
+    const std::vector<std::byte> data = sample();
+    const std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.lanes = 4;
+    REQUIRE(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status != Status::kOk);
+}
+
+TEST(error_hostile_state) {
+    const std::vector<std::byte> one{std::byte{0x5A}};
+    for (const std::uint32_t hostile : {0u, 0xFFFFFFFFu}) {
+        std::vector<std::byte> payload = compress_ok(one, Config{});
+        const Layout layout = layout_of(payload);
+        const FrameSlot slot = last_frame(payload, layout);
+        REQUIRE(slot.size >= 4 + 8 * 8);
+
+        store_u32(payload, slot.offset + 4, hostile);         // state[0]
+        store_u32(payload, slot.offset + 4 + 8 * 4, 1);       // lane_len[0]
+        store_u32(payload, layout.directory_offset + slot.entry * 8 + 4, slot.size + 1);
+        payload.push_back(std::byte{0});  // the one lane byte
+
+        const Status status = decode_status(payload, 1);
+        REQUIRE(status != Status::kOk);
+        REQUIRE((status == Status::kInvalid || status == Status::kTruncated || status == Status::kCorrupt));
+    }
+}
+
+TEST(error_max_block_size) {
+    const std::vector<std::byte> data = sample();
+    Config config;
+    config.max_block_size = 1000;
+    REQUIRE_EQ(digamma::codec::dglz::compress(data, config).status, Status::kInvalid);
+
+    const std::vector<std::byte> payload = compress_ok(data, Config{});
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status, Status::kInvalid);
+    config.max_block_size = 0;
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status, Status::kInvalid);
+}
+
+TEST(error_max_window) {
+    const std::vector<std::byte> data = sample();
+    const std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.max_window = 0;
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status, Status::kInvalid);
+    config.max_window = digamma::codec::lz::kMaxWindow + 1;
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status, Status::kInvalid);
 }

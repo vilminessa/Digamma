@@ -1,8 +1,10 @@
 #include "digamma/codec/rans/model.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace digamma::codec::rans {
 
@@ -29,6 +31,19 @@ Status normalize(const std::array<std::uint64_t, kSymbols>& histogram,
                  std::array<std::uint16_t, kSymbols>& freq) noexcept {
     freq.fill(0);
     if (scale == 0 || scale > 0xFFFFu || total_samples == 0) {
+        return Status::kInvalid;
+    }
+
+    // total_samples is documented as the sum of the histogram; reject a
+    // mismatch instead of silently scaling by a wrong denominator.
+    std::uint64_t histogram_sum = 0;
+    for (const std::uint64_t count : histogram) {
+        if (histogram_sum > std::numeric_limits<std::uint64_t>::max() - count) {
+            return Status::kInvalid;
+        }
+        histogram_sum += count;
+    }
+    if (histogram_sum != total_samples) {
         return Status::kInvalid;
     }
 
@@ -110,7 +125,10 @@ Status normalize(const std::array<std::uint64_t, kSymbols>& histogram,
 }
 
 Status build_lut(const FrequencyTable& table, std::uint32_t scale, DecodeTable& lut) {
-    if (scale == 0 || scale > 0xFFFFu) {
+    if (scale == 0 || scale > kScale) {
+        return Status::kInvalid;
+    }
+    if (std::has_single_bit(scale) == false) {
         return Status::kInvalid;
     }
     if (total(table.freq) != scale) {
@@ -123,15 +141,15 @@ Status build_lut(const FrequencyTable& table, std::uint32_t scale, DecodeTable& 
         return Status::kInvalid;
     }
 
-    lut.entries.assign(scale, LutEntry{});
+    const std::uint32_t scale_bits = static_cast<std::uint32_t>(std::countr_zero(scale));
+    lut.entries.assign(scale, 0);
     for (std::size_t symbol = 0; symbol < kSymbols; ++symbol) {
-        const std::uint16_t freq = table.freq[symbol];
-        const std::uint16_t base = cum[symbol];
-        for (std::uint16_t offset = 0; offset < freq; ++offset) {
-            LutEntry& entry = lut.entries[static_cast<std::size_t>(base) + offset];
-            entry.symbol = static_cast<std::uint8_t>(symbol);
-            entry.freq = freq;
-            entry.cum = base;
+        const std::uint32_t freq = table.freq[symbol];
+        const std::uint32_t base = cum[symbol];
+        const std::uint32_t packed_symbol = static_cast<std::uint32_t>(symbol) << 24;
+        const std::uint32_t packed_freq = (freq - 1) << scale_bits;
+        for (std::uint32_t offset = 0; offset < freq; ++offset) {
+            lut.entries[base + offset] = packed_symbol | packed_freq | base;
         }
     }
     return Status::kOk;

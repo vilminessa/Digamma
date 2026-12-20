@@ -1,5 +1,7 @@
 // Bit-exact golden vectors from the rANS v1 specification.
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -12,6 +14,7 @@ using digamma::codec::rans::kLowerBound;
 using digamma::codec::rans::kScale;
 using digamma::codec::rans::EncoderOutput;
 using digamma::codec::rans::Status;
+using digamma::codec::rans::write_frame;
 
 TEST(rans_production_parameters) {
     REQUIRE_EQ(kScale, std::uint32_t{4096});
@@ -35,8 +38,7 @@ TEST(rans_golden_v0) {
     REQUIRE(rans_test::concat_regions(encoded).empty());
 
     const auto lut = rans_test::lut_of(table, params.scale);
-    const auto decoded =
-        rans_test::decode_all(encoded.state, lengths, {}, 3, lut, params);
+    const auto decoded = rans_test::decode_all(encoded.state, lengths, {}, 3, 3, lut, params);
     REQUIRE_EQ(decoded.size(), input.size());
     REQUIRE(decoded == input);
 }
@@ -58,7 +60,7 @@ TEST(rans_golden_v1) {
     REQUIRE_EQ(std::to_integer<std::uint8_t>(payload[0]), std::uint8_t{0x72});
 
     const auto lut = rans_test::lut_of(table, params.scale);
-    const auto decoded = rans_test::decode_all(encoded.state, lengths, payload, 4, lut, params);
+    const auto decoded = rans_test::decode_all(encoded.state, lengths, payload, 4, 4, lut, params);
     REQUIRE_EQ(decoded.size(), input.size());
     REQUIRE(decoded == input);
 }
@@ -79,7 +81,8 @@ TEST(rans_golden_v2) {
     REQUIRE_EQ(std::to_integer<std::uint8_t>(payload[0]), std::uint8_t{0x64});
 
     const auto lut = rans_test::lut_of(table, kDefaultParams.scale);
-    const auto decoded = rans_test::decode_all(encoded.state, lengths, payload, 6, lut, kDefaultParams);
+    const auto decoded =
+        rans_test::decode_all(encoded.state, lengths, payload, 6, 6, lut, kDefaultParams);
     REQUIRE_EQ(decoded.size(), input.size());
     REQUIRE(decoded == input);
 }
@@ -101,7 +104,61 @@ TEST(rans_golden_v3) {
     REQUIRE(rans_test::concat_regions(encoded).empty());
 
     const auto lut = rans_test::lut_of(table, kDefaultParams.scale);
-    const auto decoded = rans_test::decode_all(encoded.state, lengths, {}, 6, lut, kDefaultParams);
+    const auto decoded =
+        rans_test::decode_all(encoded.state, lengths, {}, 6, 6, lut, kDefaultParams);
     REQUIRE_EQ(decoded.size(), input.size());
     REQUIRE(decoded == input);
+}
+
+// Two lanes with a non-empty payload. Hand-computed for M = 8, L = 256 and
+// the skewed model {a: 6, b: 2}: "abababab" puts four a's on lane 0 and four
+// b's on lane 1. Lane 1 renormalises on its fourth b (16510 >= 16384),
+// emitting 0x7E and ending in state 262; lane 0 never renormalises and ends
+// in state 802.
+TEST(rans_golden_multilane_renormalisation) {
+    const auto params = rans_test::params_of(3, 256);  // M = 8, L = 256
+    const auto table = rans_test::table_of({{'a', 6}, {'b', 2}});
+    const auto input = rans_test::bytes_of("abababab");
+
+    EncoderOutput encoded;
+    REQUIRE_EQ(encode(input, table, params, 2, encoded), Status::kOk);
+    REQUIRE_EQ(encoded.state.size(), std::size_t{2});
+    REQUIRE_EQ(encoded.state[0], std::uint32_t{0x00000322});
+    REQUIRE_EQ(encoded.state[1], std::uint32_t{0x00000106});
+
+    const auto lengths = rans_test::lane_lengths(encoded);
+    REQUIRE_EQ(lengths.size(), std::size_t{2});
+    REQUIRE_EQ(lengths[0], std::uint32_t{0});
+    REQUIRE_EQ(lengths[1], std::uint32_t{1});
+
+    const auto payload = rans_test::concat_regions(encoded);
+    REQUIRE_EQ(payload.size(), std::size_t{1});
+    REQUIRE_EQ(std::to_integer<std::uint8_t>(payload[0]), std::uint8_t{0x7E});
+
+    const auto lut = rans_test::lut_of(table, params.scale);
+    const auto decoded = rans_test::decode_all(encoded.state, lengths, payload, 8, 8, lut, params);
+    REQUIRE_EQ(decoded.size(), input.size());
+    REQUIRE(decoded == input);
+}
+
+// Exact on-disk bytes of a single-lane frame for the V2 table ("banana").
+TEST(rans_frame_golden_bytes_v2) {
+    const auto table = rans_test::table_of({{'a', 2048}, {'b', 683}, {'n', 1365}});
+    EncoderOutput encoded;
+    REQUIRE_EQ(encode(rans_test::bytes_of("banana"), table, kDefaultParams, 1, encoded),
+               Status::kOk);
+
+    std::vector<std::byte> bytes;
+    REQUIRE_EQ(write_frame(encoded, 6, bytes), Status::kOk);
+
+    const std::array<std::uint8_t, 13> expected{
+        0x06, 0x00, 0x00, 0x00,  // raw_size = 6
+        0x75, 0x08, 0xD8, 0x00,  // state = 0x00D80875
+        0x01, 0x00, 0x00, 0x00,  // lane_len = 1
+        0x64,                   // payload
+    };
+    REQUIRE_EQ(bytes.size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        REQUIRE_EQ(std::to_integer<std::uint8_t>(bytes[index]), expected[index]);
+    }
 }

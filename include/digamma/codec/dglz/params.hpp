@@ -58,12 +58,15 @@ struct CodecParams {
     [[nodiscard]] bool valid() const noexcept;
 };
 
-// Serialises the 24-byte parameter block.
+// Serialises the 24-byte parameter block. This is the only DGLZ entry point
+// that returns a bare vector: a failed allocation surfaces as std::bad_alloc.
+// Every Result/Status entry point reports it as Status::kOutOfMemory.
 [[nodiscard]] std::vector<std::byte> encode_params(const CodecParams& params);
 
 // Parses and validates a parameter block. Returns kTruncated for a short
-// buffer, kUnsupported for an unknown version and kInvalid for any other
-// inconsistency (lanes, scale, flags, reserved fields, segment_shift).
+// buffer, kUnsupported for an unknown version (checked first) and kInvalid
+// for any other inconsistency (lanes, scale, flags, reserved fields,
+// segment_shift).
 [[nodiscard]] Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept;
 
 }  // namespace digamma::codec::dglz

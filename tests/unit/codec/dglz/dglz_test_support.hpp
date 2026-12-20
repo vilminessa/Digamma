@@ -3,6 +3,7 @@
 // Helpers shared by the DGLZ unit tests: deterministic corpora, round-trip
 // wrappers and a mirror of the payload layout for corruption tests.
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -144,12 +145,7 @@ inline void store_u32(std::vector<std::byte>& data, std::size_t offset, std::uin
 }
 
 inline std::size_t popcount(std::uint8_t mask) {
-    std::size_t count = 0;
-    while (mask != 0) {
-        count += mask & 1u;
-        mask = static_cast<std::uint8_t>(mask >> 1);
-    }
-    return count;
+    return static_cast<std::size_t>(std::popcount(mask));
 }
 
 struct Layout {

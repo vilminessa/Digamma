@@ -9,6 +9,7 @@ std::vector<Token> parse(std::span<const std::byte> data, MatchFinderParams para
     MatchFinder finder(data, params, max_window);
 
     std::vector<Token> tokens;
+    tokens.reserve(data.size() / 8 + 16);
     uint32_t pos = 0;
     uint32_t lit = 0;
     while (pos < n) {

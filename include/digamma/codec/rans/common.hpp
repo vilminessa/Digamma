@@ -52,7 +52,7 @@ struct Params {
         if (scale != (std::uint32_t{1} << scale_bits)) {
             return false;
         }
-        if (scale > 0xFFFFu) {
+        if (scale > kScale) {
             return false;
         }
         if (lower_bound < scale || lower_bound > kLowerBound) {

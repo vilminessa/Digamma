@@ -58,6 +58,11 @@ Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept
 
     CodecParams parsed;
     parsed.version = std::to_integer<std::uint8_t>(data[0]);
+    if (parsed.version != kCodecParamsVersion) {
+        // Version first: an unknown version may legitimately reuse the
+        // reserved fields for something else.
+        return Status::kUnsupported;
+    }
     parsed.lanes = std::to_integer<std::uint8_t>(data[1]);
     parsed.rans_scale_bits = std::to_integer<std::uint8_t>(data[2]);
     parsed.flags = std::to_integer<std::uint8_t>(data[3]);
@@ -73,9 +78,6 @@ Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept
         return Status::kInvalid;
     }
 
-    if (parsed.version != kCodecParamsVersion) {
-        return Status::kUnsupported;
-    }
     if (!parsed.valid()) {
         return Status::kInvalid;
     }

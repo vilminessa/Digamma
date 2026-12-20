@@ -112,8 +112,8 @@ void roundtrip(Distribution distribution, std::size_t size, std::uint32_t lanes)
     REQUIRE_EQ(frame.raw_size, static_cast<std::uint32_t>(data.size()));
 
     std::vector<std::byte> decoded;
-    REQUIRE_EQ(decode(frame.state, frame.lane_len, frame.payload, frame.raw_size, lut,
-                      kDefaultParams, lanes, decoded),
+    REQUIRE_EQ(decode(frame.state, frame.lane_len, frame.payload, frame.raw_size, data.size(),
+                      lut, kDefaultParams, lanes, decoded),
                Status::kOk);
     REQUIRE_EQ(decoded.size(), data.size());
     REQUIRE(decoded == data);

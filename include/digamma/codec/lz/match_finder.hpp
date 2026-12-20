@@ -35,6 +35,8 @@ struct Match {
 
 class MatchFinder {
 public:
+    // Throws std::invalid_argument for hash_bits outside [1, 31], a window
+    // outside [1, kMaxWindow] or an input that does not fit 32-bit positions.
     MatchFinder(std::span<const std::byte> data, MatchFinderParams params, uint32_t max_window = kMaxWindow);
 
     // Inserts every position in [inserted(), position). Idempotent for a
@@ -43,19 +45,26 @@ public:
 
     // Best match at position against the already inserted positions. Matches
     // shorter than kMinMatchEnc are not reported.
-    [[nodiscard]] std::optional<Match> find_best(uint32_t position) const;
+    [[nodiscard]] std::optional<Match> find_best(uint32_t position);
 
     [[nodiscard]] uint32_t inserted() const noexcept { return inserted_; }
 
 private:
     [[nodiscard]] uint32_t hash4(uint32_t position) const noexcept;
-    [[nodiscard]] uint32_t match_length(uint32_t candidate, uint32_t position, uint32_t max_length) const noexcept;
+
+    // hash4() memoized per position: a searched position is inserted later,
+    // so without the cache every hash would be computed twice.
+    [[nodiscard]] uint32_t cached_hash(uint32_t position) noexcept;
+
+    [[nodiscard]] uint32_t match_length(uint32_t candidate, uint32_t position, uint32_t max_length,
+                                       uint32_t best_length) const noexcept;
 
     std::span<const std::byte> data_;
     MatchFinderParams params_;
     uint32_t max_window_;
     std::vector<uint32_t> head_;
     std::vector<uint32_t> prev_;
+    std::vector<uint32_t> hash_cache_;  // hash + 1, 0 means "not computed yet"
     uint32_t inserted_ = 0;
 };
 

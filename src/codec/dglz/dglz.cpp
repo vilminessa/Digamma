@@ -1,9 +1,11 @@
 #include "digamma/codec/dglz/dglz.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -35,17 +37,22 @@ struct SegmentEntry {
     std::uint32_t comp_size = 0;
 };
 
+// Global bound on the raw symbols of all six streams for a block of `size`
+// bytes. LIT holds at most one byte per output byte, LL at most one value per
+// token plus the trailing one, and ML/D0/D1/D2 exactly one byte per match;
+// with at most size/3 matches (a match covers at least three bytes) the total
+// is at most size + 5*(size/3) + 1 <= 3*size. The per-stream bound of `size`
+// alone would allow six times that.
+[[nodiscard]] constexpr std::uint64_t max_raw_symbols(std::uint32_t size) noexcept {
+    return 3ull * size;
+}
+
 [[nodiscard]] std::uint8_t stream_bit(std::size_t index) noexcept {
     return static_cast<std::uint8_t>(1u << index);
 }
 
 [[nodiscard]] std::size_t popcount(std::uint8_t mask) noexcept {
-    std::size_t count = 0;
-    while (mask != 0) {
-        count += mask & 1u;
-        mask = static_cast<std::uint8_t>(mask >> 1);
-    }
-    return count;
+    return static_cast<std::size_t>(std::popcount(mask));
 }
 
 // Bits of streams that carry at least one symbol. The LZ header records the
@@ -112,13 +119,14 @@ struct SegmentEntry {
     }
 }
 
-}  // namespace
-
-Result compress(std::span<const std::byte> data, const Config& config) {
+Result compress_impl(std::span<const std::byte> data, const Config& config) {
     if (data.empty()) {
         return {Status::kInvalid, {}};
     }
     if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.max_block_size == 0 || data.size() > config.max_block_size) {
         return {Status::kInvalid, {}};
     }
     if (config.lanes == 0 || config.lanes > rans::kMaxLanes) {
@@ -146,49 +154,14 @@ Result compress(std::span<const std::byte> data, const Config& config) {
         return {model_status, {}};
     }
 
-    // Code every (stream, segment) slice and collect the frames in the same
-    // order as the directory records.
-    std::vector<SegmentEntry> directory;
-    directory.reserve(popcount(header.stream_mask) * static_cast<std::size_t>(header.num_segments));
-    std::vector<std::byte> frames;
-    for (std::size_t index = 0; index < kStreamCount; ++index) {
-        if ((header.stream_mask & stream_bit(index)) == 0) {
-            continue;
-        }
-        const std::vector<std::byte>& stream = streams.data[index];
-        const std::vector<std::uint32_t>& segment_sizes = streams.segment_sizes[index];
-        std::size_t offset = 0;
-        for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
-            const std::uint32_t raw_size = segment_sizes[segment];
-            SegmentEntry entry{raw_size, 0};
-            if (raw_size != 0) {
-                rans::EncoderOutput encoded;
-                if (rans::encode(std::span<const std::byte>(stream.data() + offset, raw_size), tables[index],
-                                 params, config.lanes, encoded) != rans::Status::kOk) {
-                    return {Status::kInvalid, {}};
-                }
-                std::vector<std::byte> frame;
-                if (rans::write_frame(encoded, raw_size, frame) != rans::Status::kOk) {
-                    return {Status::kInvalid, {}};
-                }
-                if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
-                    return {Status::kInvalid, {}};
-                }
-                entry.comp_size = static_cast<std::uint32_t>(frame.size());
-                frames.insert(frames.end(), frame.begin(), frame.end());
-            }
-            directory.push_back(entry);
-            offset += raw_size;
-        }
-        if (offset != stream.size()) {
-            return {Status::kInvalid, {}};
-        }
-    }
-
+    // Fixed prefix: LzHeader, the frequency tables and a zeroed directory that
+    // is patched once each frame has been encoded. Frames are appended in the
+    // same order as their directory records.
     const std::vector<std::byte> header_bytes = lz::encode_header(header);
+    const std::size_t stream_count = popcount(header.stream_mask);
+    const std::size_t entry_count = stream_count * static_cast<std::size_t>(header.num_segments);
     std::vector<std::byte> out;
-    out.reserve(header_bytes.size() + popcount(header.stream_mask) * kTableBytes + directory.size() * 8 +
-                frames.size());
+    out.reserve(header_bytes.size() + stream_count * kTableBytes + entry_count * 8);
     out.insert(out.end(), header_bytes.begin(), header_bytes.end());
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -201,19 +174,56 @@ Result compress(std::span<const std::byte> data, const Config& config) {
             out.push_back(encoded[1]);
         }
     }
-    for (const SegmentEntry& entry : directory) {
-        std::byte encoded[8];
-        detail::store_u32_le(encoded, entry.raw_size);
-        detail::store_u32_le(encoded + 4, entry.comp_size);
-        out.insert(out.end(), encoded, encoded + 8);
+    const std::size_t directory_offset = out.size();
+    out.resize(directory_offset + entry_count * 8, std::byte{0});
+
+    // Reused across segments: the per-lane regions and the frame buffer keep
+    // their capacity instead of being reallocated for every segment.
+    rans::EncoderOutput encoded;
+    std::vector<std::byte> frame;
+    std::size_t entry_index = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        const std::vector<std::byte>& stream = streams.data[index];
+        const std::vector<std::uint32_t>& segment_sizes = streams.segment_sizes[index];
+        std::size_t offset = 0;
+        for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
+            const std::uint32_t raw_size = segment_sizes[segment];
+            std::byte* record = out.data() + directory_offset + entry_index * 8;
+            detail::store_u32_le(record, raw_size);
+            if (raw_size != 0) {
+                if (rans::encode(std::span<const std::byte>(stream.data() + offset, raw_size), tables[index],
+                                 params, config.lanes, encoded) != rans::Status::kOk) {
+                    return {Status::kInvalid, {}};
+                }
+                if (rans::write_frame(encoded, raw_size, frame) != rans::Status::kOk) {
+                    return {Status::kInvalid, {}};
+                }
+                if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
+                    return {Status::kInvalid, {}};
+                }
+                detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
+                // `record` is dead after this insert may reallocate `out`.
+                out.insert(out.end(), frame.begin(), frame.end());
+            }
+            ++entry_index;
+            offset += raw_size;
+        }
+        if (offset != stream.size()) {
+            return {Status::kInvalid, {}};
+        }
     }
-    out.insert(out.end(), frames.begin(), frames.end());
+    if (entry_index != entry_count) {
+        return {Status::kInvalid, {}};
+    }
     return {Status::kOk, std::move(out)};
 }
 
-Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
-                            std::uint32_t lanes, TokenBlock& out) {
-    if (expected_size == 0) {
+Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                 std::uint32_t lanes, std::uint32_t max_block_size, TokenBlock& out) {
+    if (expected_size == 0 || max_block_size == 0 || expected_size > max_block_size) {
         return Status::kInvalid;
     }
     if (lanes == 0 || lanes > rans::kMaxLanes) {
@@ -258,8 +268,7 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
         }
     }
 
-    const std::size_t stream_count = popcount(header.stream_mask);
-    const std::size_t entry_count = stream_count * static_cast<std::size_t>(header.num_segments);
+    const std::size_t entry_count = popcount(header.stream_mask) * static_cast<std::size_t>(header.num_segments);
     if (entry_count > (payload.size() - cursor) / 8) {
         return Status::kTruncated;
     }
@@ -273,29 +282,52 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
     LzStreams streams;
     streams.resize_segments(header.num_segments);
 
-    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
+    // First pass over the directory: validate the raw sizes and reserve every
+    // stream. The budget is global, so all six streams together stay bounded.
+    std::uint64_t raw_budget = 0;
     std::size_t entry_index = 0;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
         }
-        std::uint64_t raw_total = 0;
+        std::uint64_t stream_total = 0;
         for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
             const SegmentEntry entry = directory[entry_index++];
-            if (entry.raw_size == 0) {
-                if (entry.comp_size != 0) {
-                    return Status::kInvalid;
-                }
-                continue;
+            if (entry.raw_size == 0 && entry.comp_size != 0) {
+                return Status::kInvalid;
             }
-            // Resource bound: a valid stream never holds more raw bytes than
-            // the block itself, so every size below is capped by expected_size.
             if (entry.raw_size > expected_size) {
                 return Status::kInvalid;
             }
-            raw_total += entry.raw_size;
-            if (raw_total > expected_size) {
+            stream_total += entry.raw_size;
+            if (stream_total > expected_size) {
                 return Status::kInvalid;
+            }
+            raw_budget += entry.raw_size;
+            if (raw_budget > max_raw_symbols(expected_size)) {
+                return Status::kInvalid;
+            }
+        }
+        if (stream_total == 0) {
+            // A flagged stream must carry at least one symbol.
+            return Status::kInvalid;
+        }
+        streams.data[index].reserve(static_cast<std::size_t>(stream_total));
+    }
+
+    // Second pass: parse and decode the frames in directory order.
+    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
+    rans::FrameView frame;
+    std::vector<std::byte> segment_data;
+    entry_index = 0;
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        for (std::uint32_t segment = 0; segment < header.num_segments; ++segment) {
+            const SegmentEntry entry = directory[entry_index++];
+            if (entry.raw_size == 0) {
+                continue;  // comp_size is 0, checked in the first pass
             }
             if (entry.comp_size < frame_header) {
                 return Status::kInvalid;
@@ -304,34 +336,27 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
                 return Status::kTruncated;
             }
 
-            rans::FrameView frame;
+            // read_frame reports the whole buffer as consumed on success;
+            // that is exactly entry.comp_size, so it needs no extra check.
             std::size_t consumed = 0;
             const Status frame_status =
                 from_rans_status(rans::read_frame(payload.subspan(cursor, entry.comp_size), lanes, frame, consumed));
             if (!ok(frame_status)) {
                 return frame_status;
             }
-            if (consumed != entry.comp_size) {
-                return Status::kInvalid;
-            }
             if (frame.raw_size != entry.raw_size) {
                 return Status::kCorrupt;
             }
 
-            std::vector<std::byte> segment_data;
-            const Status decode_status = from_rans_status(rans::decode(frame.state, frame.lane_len, frame.payload,
-                                                                      frame.raw_size, luts[index], params, lanes,
-                                                                      segment_data));
+            const Status decode_status =
+                from_rans_status(rans::decode(frame.state, frame.lane_len, frame.payload, frame.raw_size,
+                                              expected_size, luts[index], params, lanes, segment_data));
             if (!ok(decode_status)) {
                 return decode_status;
             }
             streams.data[index].insert(streams.data[index].end(), segment_data.begin(), segment_data.end());
             streams.segment_sizes[index][segment] = entry.raw_size;
             cursor += entry.comp_size;
-        }
-        if (raw_total == 0) {
-            // A flagged stream must carry at least one symbol.
-            return Status::kInvalid;
         }
     }
 
@@ -344,9 +369,17 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
     return Status::kOk;
 }
 
-Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size, const Config& config) {
+Result decompress_impl(std::span<const std::byte> payload, std::uint32_t expected_size, const Config& config) {
+    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
+        return {Status::kInvalid, {}};
+    }
+    if (config.max_block_size == 0 || expected_size > config.max_block_size) {
+        return {Status::kInvalid, {}};
+    }
+
     TokenBlock block;
-    const Status status = decode_token_streams(payload, expected_size, config.lanes, block);
+    const Status status =
+        decode_token_streams(payload, expected_size, config.lanes, block, config.max_block_size);
     if (!ok(status)) {
         return {status, {}};
     }
@@ -359,29 +392,64 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
     }
 }
 
+}  // namespace
+
+Result compress(std::span<const std::byte> data, const Config& config) {
+    try {
+        return compress_impl(data, config);
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
+    }
+}
+
+Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                            std::uint32_t lanes, TokenBlock& out, std::uint32_t max_block_size) {
+    try {
+        return decode_token_streams_impl(payload, expected_size, lanes, max_block_size, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size, const Config& config) {
+    try {
+        return decompress_impl(payload, expected_size, config);
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
+    }
+}
+
 Result compress_with(std::uint8_t codec_id, std::span<const std::byte> data, const Config& config) {
-    switch (codec_id) {
-        case kCodecStore:
-            return {Status::kOk, std::vector<std::byte>(data.begin(), data.end())};
-        case kCodecDglz:
-            return compress(data, config);
-        default:
-            return {Status::kUnsupported, {}};
+    try {
+        switch (codec_id) {
+            case kCodecStore:
+                return {Status::kOk, std::vector<std::byte>(data.begin(), data.end())};
+            case kCodecDglz:
+                return compress(data, config);
+            default:
+                return {Status::kUnsupported, {}};
+        }
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
     }
 }
 
 Result decompress_with(std::uint8_t codec_id, std::span<const std::byte> payload, std::uint32_t expected_size,
                        const Config& config) {
-    switch (codec_id) {
-        case kCodecStore:
-            if (payload.size() != expected_size) {
-                return {Status::kInvalid, {}};
-            }
-            return {Status::kOk, std::vector<std::byte>(payload.begin(), payload.end())};
-        case kCodecDglz:
-            return decompress(payload, expected_size, config);
-        default:
-            return {Status::kUnsupported, {}};
+    try {
+        switch (codec_id) {
+            case kCodecStore:
+                if (payload.size() != expected_size) {
+                    return {Status::kInvalid, {}};
+                }
+                return {Status::kOk, std::vector<std::byte>(payload.begin(), payload.end())};
+            case kCodecDglz:
+                return decompress(payload, expected_size, config);
+            default:
+                return {Status::kUnsupported, {}};
+        }
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
     }
 }
 

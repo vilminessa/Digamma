@@ -112,6 +112,14 @@ TEST(header_matches_the_input) {
     REQUIRE((header->stream_mask & ~digamma::codec::lz::kAllStreamsMask) == 0);
 }
 
+TEST(single_byte_payload_size) {
+    // The overhead example of docs/DGLZ.md §11: 16-byte header, two tables,
+    // two directory records and two 68-byte frame headers.
+    const std::vector<std::byte> one{std::byte{0x5A}};
+    const std::vector<std::byte> payload = compress_ok(one, Config{});
+    REQUIRE_EQ(payload.size(), std::size_t{1192});
+}
+
 TEST(empty_input_is_rejected) {
     Config config;
     const dglz_test::Result result = digamma::codec::dglz::compress({}, config);

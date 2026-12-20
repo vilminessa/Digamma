@@ -1,7 +1,9 @@
 #include "digamma/codec/lz/decoder.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <span>
+#include <stdexcept>
 
 #include "digamma/codec/lz/common.hpp"
 
@@ -84,13 +86,38 @@ void require_read(ReadError error, const char* stream) {
     throw LzException(LzError::kInvalidValue, std::string(stream) + " stream holds an invalid value");
 }
 
+// Copies length bytes from distance bytes back into dst. The block is already
+// sized, so nothing is zero-filled here: non-overlapping matches use memcpy,
+// overlapping ones repeat the already written period by doubling.
+void copy_match(std::byte* dst, uint32_t distance, uint32_t length) noexcept {
+    if (distance == 1) {
+        std::memset(dst, std::to_integer<int>(dst[-1]), length);
+        return;
+    }
+    if (distance >= length) {
+        std::memcpy(dst, dst - distance, length);
+        return;
+    }
+    std::memcpy(dst, dst - distance, distance);
+    uint32_t written = distance;
+    while (written < length) {
+        // The written prefix is periodic with period `distance`, so copying
+        // from its start doubles the valid region each step.
+        const uint32_t chunk = std::min(written, length - written);
+        std::memcpy(dst + written, dst, chunk);
+        written += chunk;
+    }
+}
+
 }  // namespace
 
 std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHeader& header,
                                            const DecodeOptions& options) {
+    if (options.max_window == 0 || options.max_window > kMaxWindow) {
+        throw std::invalid_argument("LZ decode: max_window must be in [1, kMaxWindow]");
+    }
     const uint32_t n = header.uncompressed_size;
-    std::vector<std::byte> out;
-    out.reserve(n);
+    std::vector<std::byte> out(n);
 
     StreamReader lit(streams.view(StreamIndex::kLit));
     StreamReader ll(streams.view(StreamIndex::kLl));
@@ -108,7 +135,9 @@ std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHea
         }
         std::span<const std::byte> literals;
         require_read(lit.read_bytes(literal_count, literals), "LIT");
-        out.insert(out.end(), literals.begin(), literals.end());
+        if (literal_count > 0) {
+            std::memcpy(out.data() + pos, literals.data(), literal_count);
+        }
         pos += literal_count;
         if (pos == n) {
             break;  // the trailing literal run (possibly empty) ended the block
@@ -141,17 +170,7 @@ std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHea
         if (length > n - pos) {
             fail(LzError::kLengthExceeded, "match is longer than the remaining block");
         }
-
-        const std::size_t old_size = out.size();
-        out.resize(old_size + length);
-        if (distance >= length) {
-            std::memcpy(out.data() + old_size, out.data() + old_size - distance, length);
-        } else {
-            // Overlapping copy: each byte depends on one written earlier.
-            for (uint32_t index = 0; index < length; ++index) {
-                out[old_size + index] = out[old_size + index - distance];
-            }
-        }
+        copy_match(out.data() + pos, distance, length);
         pos += length;
     }
 

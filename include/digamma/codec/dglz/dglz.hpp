@@ -5,8 +5,11 @@
 // compress() runs the LZ parser of the LZ layer, normalises one rANS model per
 // token stream and codes every (stream, segment) slice with the rANS layer.
 // decompress() reverses the path; every size field is validated against the
-// remaining payload before it is used, so a corrupt block never drives an
-// allocation. The payload layout is normative in docs/DGLZ.md.
+// remaining payload before it is used, expected_size is bounded by
+// Config::max_block_size, and the total raw size of all token streams is
+// bounded as well (see docs/DGLZ.md §9), so a corrupt block never drives an
+// allocation larger than a small multiple of the block size. The payload
+// layout is normative in docs/DGLZ.md.
 //
 // The codec registry is deliberately minimal: id 0 is STORE (identity), id
 // 0x10 is DGLZ. Anything else is kUnsupported.
@@ -28,14 +31,17 @@ namespace digamma::codec::dglz {
 //
 // `max` selects the LZ "max" preset (otherwise "fast"); `lanes` is the rANS
 // interleaving factor; `segment_shift` is the LZ segment size (16 => 64 KiB,
-// 0 => one segment for the whole block); `max_window` bounds match distances.
+// 0 => one segment for the whole block); `max_window` bounds match distances;
+// `max_block_size` is the resource limit for one block (default 1 GiB, the
+// container limit; tighten it, or raise it up to the u32 limit, as needed).
 // The decoder reads segment_shift and the window from the payload, so only
-// `lanes` and `max_window` matter there.
+// `lanes`, `max_window` and `max_block_size` matter there.
 struct Config {
     bool max = false;
     std::uint32_t lanes = rans::kDefaultLanes;
     std::uint8_t segment_shift = kDefaultSegmentShift;
     std::uint32_t max_window = lz::kMaxWindow;
+    std::uint32_t max_block_size = kMaxBlockSize;
 };
 
 struct Result {
@@ -52,6 +58,7 @@ struct Result {
 [[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config = {});
 
 // Decodes a DGLZ payload that must expand to exactly expected_size bytes.
+// expected_size must be in [1, config.max_block_size].
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                                 const Config& config = {});
 
@@ -64,7 +71,8 @@ struct TokenBlock {
 };
 
 [[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
-                                         std::uint32_t lanes, TokenBlock& out);
+                                         std::uint32_t lanes, TokenBlock& out,
+                                         std::uint32_t max_block_size = kMaxBlockSize);
 
 // Codec registry dispatch. STORE passes bytes through unchanged; DGLZ calls
 // compress()/decompress(). Unknown ids return kUnsupported.

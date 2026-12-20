@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,6 +80,17 @@ LzError expect_error(Function&& function) {
         return error.error();
     }
     return LzError::kNone;
+}
+
+// True when fn throws std::invalid_argument (a configuration error).
+template <typename Function>
+bool throws_invalid_argument(Function&& function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
 }
 
 }  // namespace lz_test

@@ -108,6 +108,47 @@ TEST(rans_normalize_always_sums_to_scale) {
     REQUIRE_EQ(total(freq), kScale);
 }
 
+TEST(rans_normalize_rejects_wrong_total) {
+    // The histogram sums to 3 but the caller claims 1: scaling by the wrong
+    // denominator could overflow the u16 frequencies.
+    Histogram histogram{};
+    histogram[0] = 2;
+    histogram[1] = 1;
+    Frequencies freq{};
+    REQUIRE_EQ(normalize(histogram, 1, 8, freq), Status::kInvalid);
+}
+
+TEST(rans_normalize_non_production_scale) {
+    Histogram histogram{};
+    histogram[0] = 5;
+    histogram[1] = 3;
+    Frequencies freq{};
+    REQUIRE_EQ(normalize(histogram, 8, 8, freq), Status::kOk);
+    REQUIRE_EQ(freq[0], std::uint16_t{5});
+    REQUIRE_EQ(freq[1], std::uint16_t{3});
+    REQUIRE_EQ(total(freq), std::uint32_t{8});
+
+    // Three equal symbols at scale 8: 2 each, then the two spare slots go to
+    // the first two symbols.
+    Histogram three{};
+    three[0] = 1;
+    three[1] = 1;
+    three[2] = 1;
+    Frequencies small{};
+    REQUIRE_EQ(normalize(three, 3, 8, small), Status::kOk);
+    REQUIRE_EQ(small[0], std::uint16_t{3});
+    REQUIRE_EQ(small[1], std::uint16_t{3});
+    REQUIRE_EQ(small[2], std::uint16_t{2});
+    REQUIRE_EQ(total(small), std::uint32_t{8});
+}
+
+TEST(rans_build_lut_rejects_wrong_cum) {
+    auto table = rans_test::table_of({{'a', 5}, {'b', 3}});
+    table.cum[static_cast<std::size_t>('b')] = 4;
+    digamma::codec::rans::DecodeTable lut;
+    REQUIRE_EQ(build_lut(table, 8, lut), Status::kInvalid);
+}
+
 TEST(rans_build_cum_and_lut) {
     const auto table = rans_test::table_of({{'a', 5}, {'b', 3}});
     REQUIRE_EQ(table.cum[static_cast<std::size_t>('a')], std::uint16_t{0});
@@ -116,15 +157,21 @@ TEST(rans_build_cum_and_lut) {
     digamma::codec::rans::DecodeTable lut;
     REQUIRE_EQ(build_lut(table, 8, lut), Status::kOk);
     REQUIRE_EQ(lut.entries.size(), std::size_t{8});
+    constexpr std::uint32_t kSmallScaleBits = 3;
+    constexpr std::uint32_t kSmallMask = 7;
     for (std::size_t slot = 0; slot < 5; ++slot) {
-        REQUIRE_EQ(lut.entries[slot].symbol, static_cast<std::uint8_t>('a'));
-        REQUIRE_EQ(lut.entries[slot].cum, std::uint16_t{0});
-        REQUIRE_EQ(lut.entries[slot].freq, std::uint16_t{5});
+        REQUIRE_EQ(digamma::codec::rans::lut_symbol(lut.entries[slot]),
+                   static_cast<std::uint8_t>('a'));
+        REQUIRE_EQ(digamma::codec::rans::lut_cum(lut.entries[slot], kSmallMask), std::uint32_t{0});
+        REQUIRE_EQ(digamma::codec::rans::lut_freq(lut.entries[slot], kSmallScaleBits, kSmallMask),
+                   std::uint32_t{5});
     }
     for (std::size_t slot = 5; slot < 8; ++slot) {
-        REQUIRE_EQ(lut.entries[slot].symbol, static_cast<std::uint8_t>('b'));
-        REQUIRE_EQ(lut.entries[slot].cum, std::uint16_t{5});
-        REQUIRE_EQ(lut.entries[slot].freq, std::uint16_t{3});
+        REQUIRE_EQ(digamma::codec::rans::lut_symbol(lut.entries[slot]),
+                   static_cast<std::uint8_t>('b'));
+        REQUIRE_EQ(digamma::codec::rans::lut_cum(lut.entries[slot], kSmallMask), std::uint32_t{5});
+        REQUIRE_EQ(digamma::codec::rans::lut_freq(lut.entries[slot], kSmallScaleBits, kSmallMask),
+                   std::uint32_t{3});
     }
 
     // A table whose frequencies do not cover the scale is rejected.

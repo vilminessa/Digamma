@@ -7,6 +7,15 @@
 namespace digamma::codec::lz {
 namespace {
 
+void validate_config(const Config& config) {
+    if (config.segment_shift != 0 && config.segment_shift != 16) {
+        throw std::invalid_argument("LZ config: segment_shift must be 0 or 16");
+    }
+    if (config.max_window == 0 || config.max_window > kMaxWindow) {
+        throw std::invalid_argument("LZ config: max_window must be in [1, kMaxWindow]");
+    }
+}
+
 void append_distance(LzStreams& streams, StreamIndex index, uint32_t segment, uint8_t value) {
     streams.stream(index).push_back(static_cast<std::byte>(value));
     streams.segments(index)[segment] += 1;
@@ -34,6 +43,7 @@ Config max_config() {
 
 LzHeader make_header(std::size_t uncompressed_size, const Config& config) {
     check_size(uncompressed_size);
+    validate_config(config);
     LzHeader header;
     header.version = kLzVersion;
     header.window_block = config.window_block;
@@ -47,18 +57,25 @@ LzHeader make_header(std::size_t uncompressed_size, const Config& config) {
 
 LzStreams encode(std::span<const std::byte> data, const Config& config) {
     check_size(data.size());
+    validate_config(config);
     const std::vector<Token> tokens = parse(data, config.match_finder, config.max_window);
 
     LzStreams streams;
     streams.resize_segments(num_segments(static_cast<uint32_t>(data.size()), config.segment_shift));
+    streams.stream(StreamIndex::kLit).reserve(data.size());
+    for (const StreamIndex index :
+         {StreamIndex::kLl, StreamIndex::kMl, StreamIndex::kD0, StreamIndex::kD1, StreamIndex::kD2}) {
+        // At most one distance byte per match and a match spans at least
+        // kMinMatchEnc bytes, so a quarter of the block is a good estimate.
+        streams.stream(index).reserve(data.size() / 4 + 16);
+    }
 
     for (const Token& token : tokens) {
         const uint32_t segment = segment_of(token.position, config.segment_shift);
         if (token.kind == Token::Kind::kLiteralRun) {
             std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
-            for (uint32_t offset = 0; offset < token.length; ++offset) {
-                literals.push_back(data[token.position + offset]);
-            }
+            const std::span<const std::byte> run = data.subspan(token.position, token.length);
+            literals.insert(literals.end(), run.begin(), run.end());
             streams.segments(StreamIndex::kLit)[segment] += token.length;
             append_lz_value(streams.stream(StreamIndex::kLl), token.length);
             streams.segments(StreamIndex::kLl)[segment] += static_cast<uint32_t>(lz_value_size(token.length));
