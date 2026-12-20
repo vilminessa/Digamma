@@ -418,6 +418,55 @@ TEST(cuda_rans_encode_deterministic) {
     REQUIRE_EQ(first.stats.bytes_out, second.stats.bytes_out);
 }
 
+TEST(cuda_rans_encode_multi_table) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    constexpr std::uint32_t lanes = 8;
+    const std::array<FrequencyTable, 3> tables{
+        make_table(TableKind::kUniform), make_table(TableKind::kSkewed),
+        make_table(TableKind::kSingle)};
+    const std::vector<std::uint16_t> freq_all = concat_tables(tables);
+
+    constexpr std::size_t frame_count = 9;
+    std::vector<std::vector<std::byte>> data_frames;
+    data_frames.reserve(frame_count);
+    std::vector<RansEncodeInput> inputs;
+    inputs.reserve(frame_count);
+    std::vector<EncodedFrame> expected;
+    expected.reserve(frame_count);
+    std::uint32_t slot = 0;
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        const std::uint32_t table = static_cast<std::uint32_t>(index % tables.size());
+        data_frames.push_back(make_data(index % 2 == 0 ? DataKind::kRandom : DataKind::kText,
+                                        1 + (index * 91) % 2000,
+                                        static_cast<std::uint32_t>(index * 7 + 3)));
+        if (table == 2) {
+            std::fill(data_frames.back().begin(), data_frames.back().end(), std::byte{0});
+        }
+        expected.push_back(encode_frame(data_frames.back(), tables[table], lanes));
+        RansEncodeInput input;
+        input.symbols = data_frames.back();
+        input.out_offset = slot;
+        input.table_index = table;
+        inputs.push_back(input);
+        slot += static_cast<std::uint32_t>(slot_capacity(lanes, data_frames.back().size()));
+    }
+
+    std::vector<std::byte> payload(slot);
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+    auto stats = digamma::cuda::rans_encode_frames(freq_all.data(), 3, lanes, inputs, payload,
+                                                   stream.value());
+    REQUIRE(stats.ok());
+    REQUIRE_EQ(stats.value().frames, static_cast<std::uint64_t>(frame_count));
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        const std::span<const std::byte> frame_bytes(payload.data() + inputs[index].out_offset,
+                                                    expected[index].bytes.size());
+        REQUIRE(std::equal(frame_bytes.begin(), frame_bytes.end(), expected[index].bytes.begin()));
+    }
+}
+
 TEST(cuda_rans_workspace_reuse) {
     if (!require_gpu(__func__)) {
         return;

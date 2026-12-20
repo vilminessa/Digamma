@@ -28,26 +28,29 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_encode_kernel(
     const std::uint16_t* __restrict__ freq,
     const std::uint32_t* __restrict__ magic,
     std::uint32_t lanes,
+    const RansBlockDesc* __restrict__ blocks,
     const RansEncodeDesc* __restrict__ frames,
-    std::uint32_t frame_count,
     const std::uint8_t* __restrict__ symbols,
     std::uint8_t* __restrict__ payload,
     std::uint32_t* __restrict__ states,
     std::uint32_t* __restrict__ lengths,
     std::uint32_t* __restrict__ error) {
     // --- Model in shared memory: frequencies, reciprocals, prefix sums. -----
+    const RansBlockDesc block = blocks[blockIdx.x];
+    const std::uint16_t* const table_freq = freq + block.table_index * 256u;
+    const std::uint32_t* const table_magic = magic + block.table_index * 256u;
     __shared__ std::uint16_t shared_freq[256];
     __shared__ std::uint32_t shared_magic[256];
     __shared__ std::uint32_t shared_cum[256];
     for (int symbol = threadIdx.x; symbol < 256; symbol += Threads) {
-        shared_freq[symbol] = freq[symbol];
-        shared_magic[symbol] = magic[symbol];
+        shared_freq[symbol] = table_freq[symbol];
+        shared_magic[symbol] = table_magic[symbol];
     }
     if (threadIdx.x == 0) {
         std::uint32_t running = 0;
         for (int symbol = 0; symbol < 256; ++symbol) {
             shared_cum[symbol] = running;
-            running += static_cast<std::uint32_t>(freq[symbol]);
+            running += static_cast<std::uint32_t>(table_freq[symbol]);
         }
     }
     __syncthreads();
@@ -58,10 +61,9 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_encode_kernel(
     const std::uint32_t lane = warp_lane % lanes;
     const std::uint32_t slot = warp_lane / lanes;
     const std::uint32_t frames_per_warp = 32u / lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
-    const std::uint32_t frame =
-        static_cast<std::uint32_t>(blockIdx.x) * frames_per_cta + warp_id * frames_per_warp + slot;
-    const bool active = slot < frames_per_warp && frame < frame_count;
+    const std::uint32_t local = warp_id * frames_per_warp + slot;
+    const bool active = slot < frames_per_warp && local < block.frame_count;
+    const std::uint32_t frame = block.frame_base + local;
 
     RansEncodeDesc desc{};
     if (active) {
@@ -133,8 +135,8 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_encode_kernel(
             }
             prefix = scan - length;
             if (active) {
-                states[frame * lanes + lane] = final_state;
-                lengths[frame * lanes + lane] = length;
+                states[desc.frame_index * lanes + lane] = final_state;
+                lengths[desc.frame_index * lanes + lane] = length;
             }
         } else {
             if (x != final_state) {
@@ -149,19 +151,16 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_encode_kernel(
 
 template <int Threads>
 cudaError_t launch_encode(const RansEncodeLaunchArgs& args) {
-    const std::uint32_t frames_per_warp = 32u / args.lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
-    const std::uint32_t blocks = (args.frame_count + frames_per_cta - 1u) / frames_per_cta;
-    rans_encode_kernel<Threads><<<blocks, Threads, 0, args.stream>>>(
-        args.freq, args.magic, args.lanes, args.frames, args.frame_count, args.symbols,
-        args.payload, args.states, args.lengths, args.error);
+    rans_encode_kernel<Threads><<<args.block_count, Threads, 0, args.stream>>>(
+        args.freq, args.magic, args.lanes, args.blocks, args.frames, args.symbols, args.payload,
+        args.states, args.lengths, args.error);
     return cudaGetLastError();
 }
 
 }  // namespace
 
 cudaError_t rans_encode_launch(const RansEncodeLaunchArgs& args) {
-    if (args.frame_count == 0) {
+    if (args.block_count == 0) {
         return cudaSuccess;  // nothing to launch; the host already handles this
     }
     switch (args.block_size) {

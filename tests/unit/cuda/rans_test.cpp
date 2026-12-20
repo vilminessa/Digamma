@@ -114,6 +114,103 @@ TEST(cuda_rans_multi_frame_batch) {
     REQUIRE(output == expected);
 }
 
+TEST(cuda_rans_multi_table_batch) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    constexpr std::uint32_t lanes = 8;
+    const std::array<FrequencyTable, 3> tables{
+        make_table(TableKind::kUniform), make_table(TableKind::kSkewed),
+        make_table(TableKind::kSingle)};
+    const std::vector<std::uint16_t> freq_all = concat_tables(tables);
+
+    constexpr std::size_t frame_count = 12;
+    std::vector<EncodedFrame> frames;
+    std::vector<RansFrameView> views;
+    frames.reserve(frame_count);
+    views.reserve(frame_count);
+    std::vector<std::byte> expected;
+    std::uint32_t offset = 0;
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        const std::uint32_t table = static_cast<std::uint32_t>(index % tables.size());
+        const std::size_t size = 1 + (index * 137) % 3000;
+        std::vector<std::byte> data =
+            make_data(index % 2 == 0 ? DataKind::kRandom : DataKind::kText, size,
+                      static_cast<std::uint32_t>(index * 13 + 1));
+        if (table == 2) {
+            // The single-symbol table only supports symbol 0.
+            std::fill(data.begin(), data.end(), std::byte{0});
+        }
+        frames.push_back(encode_frame(data, tables[table], lanes));
+        const CpuDecode cpu = cpu_decode(frames.back(), tables[table]);
+        REQUIRE_EQ(cpu.status, Status::kOk);
+        expected.insert(expected.end(), cpu.output.begin(), cpu.output.end());
+        views.push_back(gpu_view(frames.back(), offset, table));
+        offset += static_cast<std::uint32_t>(size);
+    }
+
+    std::vector<std::byte> output(expected.size());
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+    auto stats = digamma::cuda::rans_decode_frames(freq_all.data(), 3, lanes, views, output,
+                                                   stream.value());
+    REQUIRE(stats.ok());
+    REQUIRE_EQ(stats.value().status, RansStatus::kOk);
+    REQUIRE_EQ(stats.value().first_failed_frame, digamma::cuda::kNoFailedFrame);
+    REQUIRE_EQ(stats.value().frames, static_cast<std::uint64_t>(frame_count));
+    REQUIRE(output == expected);
+}
+
+TEST(cuda_rans_first_failed_frame) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    constexpr std::uint32_t lanes = 4;
+    const std::array<FrequencyTable, 2> tables{make_table(TableKind::kUniform),
+                                              make_table(TableKind::kSkewed)};
+    const std::vector<std::uint16_t> freq_all = concat_tables(tables);
+
+    constexpr std::size_t frame_count = 6;
+    std::vector<EncodedFrame> frames;
+    frames.reserve(frame_count);
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        const std::vector<std::byte> data =
+            make_data(DataKind::kRandom, 600, static_cast<std::uint32_t>(index + 1));
+        frames.push_back(encode_frame(data, tables[index % 2], lanes));
+    }
+
+    // Frame 2: one unused byte in the last region -> corrupt.
+    frames[2].bytes.push_back(std::byte{0});
+    header_words(frames[2]).lane_len[lanes - 1] += 1;
+    // Frame 5: lane 0 has no payload -> truncated. It is the "worse" status,
+    // but it comes after frame 2, so the first failure must still be frame 2.
+    {
+        const HeaderWords header = header_words(frames[5]);
+        REQUIRE(header.lane_len[0] > 0);
+        header.lane_len[1] += header.lane_len[0];
+        header.lane_len[0] = 0;
+    }
+
+    std::vector<RansFrameView> views;
+    views.reserve(frame_count);
+    std::uint32_t offset = 0;
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        views.push_back(gpu_view(frames[index], offset, static_cast<std::uint32_t>(index % 2)));
+        offset += frames[index].raw_size;
+    }
+
+    std::vector<std::byte> output(offset);
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+    auto stats = digamma::cuda::rans_decode_frames(freq_all.data(), 2, lanes, views, output,
+                                                   stream.value());
+    REQUIRE(stats.ok());
+    REQUIRE_EQ(stats.value().failed_frames, std::uint64_t{2});
+    REQUIRE_EQ(stats.value().first_failed_frame, std::uint32_t{2});
+    REQUIRE_EQ(stats.value().first_failed_status, RansStatus::kCorrupt);
+    REQUIRE_EQ(stats.value().status, RansStatus::kCorrupt);
+}
+
 TEST(cuda_rans_deterministic) {
     if (!require_gpu(__func__)) {
         return;

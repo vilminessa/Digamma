@@ -34,6 +34,8 @@ struct RansFrameView {
     std::span<const std::byte> payload;
     std::uint32_t raw_size = 0;
     std::uint32_t out_offset = 0;
+    // Selects the frequency table for this frame (0 with a single table).
+    std::uint32_t table_index = 0;
 };
 
 // Per-frame status produced on the device. The device has no separate
@@ -86,14 +88,22 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Sentinel of RansDecodeStats::first_failed_frame when every frame decoded ok.
+inline constexpr std::uint32_t kNoFailedFrame = 0xFFFFFFFFu;
+
 // Aggregate result of one rans_decode_frames() call.
 struct RansDecodeStats {
     std::uint64_t frames = 0;       // frames in the batch
     std::uint64_t symbols = 0;      // sum of raw_size over all frames
     std::uint64_t bytes_out = 0;    // sum of raw_size over frames decoded ok
     std::uint64_t failed_frames = 0;
-    // Worst frame status: kTruncated wins over kCorrupt, matching the CPU
-    // decoder, which reports truncation as soon as a lane runs out.
+    // Lowest frame index (in the caller's order) whose status is not ok, and
+    // that frame's status. This matches the order the CPU decoder reports
+    // errors in; kNoFailedFrame / kOk when everything decoded.
+    std::uint32_t first_failed_frame = kNoFailedFrame;
+    RansStatus first_failed_status = RansStatus::kOk;
+    // Status of the first failed frame (kOk when every frame decoded). It is
+    // the first failure, not the worst one.
     RansStatus status = RansStatus::kOk;
 };
 
@@ -129,6 +139,28 @@ struct RansDecodeStats {
     RansWorkspace& workspace,
     RansTimings* timings = nullptr);
 
+// Multi-table variant: `freq` holds `table_count` consecutive 256-entry
+// tables and every frame picks one with RansFrameView::table_index. The host
+// groups the frames by table (a CTA only ever decodes frames of one table),
+// but `output` and the reported statuses keep the caller's frame order.
+[[nodiscard]] core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansFrameView> frames,
+    std::span<std::byte> output,
+    Stream& stream);
+
+[[nodiscard]] core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansFrameView> frames,
+    std::span<std::byte> output,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings = nullptr);
+
 // One frame to encode. `out_offset` is the byte offset in the payload buffer
 // where the frame's serialised bytes are written:
 // `raw_size u32 | state[N] u32 | lane_len[N] u32 | regions`, exactly the
@@ -136,6 +168,8 @@ struct RansDecodeStats {
 struct RansEncodeInput {
     std::span<const std::byte> symbols;
     std::uint32_t out_offset = 0;
+    // Selects the frequency table for this frame (0 with a single table).
+    std::uint32_t table_index = 0;
 };
 
 struct RansEncodeStats {
@@ -162,6 +196,27 @@ struct RansEncodeStats {
 // Workspace/timing overload of the encoder, see the decoder comment.
 [[nodiscard]] core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     const std::uint16_t freq[256],
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings = nullptr);
+
+// Multi-table encoder, see the decoder variant. RansEncodeInput::table_index
+// selects the table; the frames are grouped on the host and the output stays
+// at the caller's `out_offset` slots.
+[[nodiscard]] core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream);
+
+[[nodiscard]] core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
     std::uint32_t lanes,
     std::span<const RansEncodeInput> frames,
     std::span<std::byte> payload_out,

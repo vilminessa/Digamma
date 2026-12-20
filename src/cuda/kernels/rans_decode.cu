@@ -24,25 +24,27 @@ template <int Threads>
 __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
     const std::uint16_t* __restrict__ freq,
     std::uint32_t lanes,
+    const RansBlockDesc* __restrict__ blocks,
     const RansFrameDesc* __restrict__ frames,
-    std::uint32_t frame_count,
     const std::uint32_t* __restrict__ header_arena,
     const std::uint8_t* __restrict__ payload_arena,
     std::uint8_t* __restrict__ output,
     std::uint8_t* __restrict__ statuses) {
     // --- Decode LUT: cum in shared, then every slot filled in parallel. -----
+    const RansBlockDesc block = blocks[blockIdx.x];
+    const std::uint16_t* const table_freq = freq + block.table_index * 256u;
     __shared__ std::uint32_t lut[kScale];  // 16 KiB
     __shared__ std::uint32_t cum[256];
     if (threadIdx.x == 0) {
         std::uint32_t running = 0;
         for (int symbol = 0; symbol < 256; ++symbol) {
             cum[symbol] = running;
-            running += static_cast<std::uint32_t>(freq[symbol]);
+            running += static_cast<std::uint32_t>(table_freq[symbol]);
         }
     }
     __syncthreads();
     for (int symbol = threadIdx.x; symbol < 256; symbol += Threads) {
-        const std::uint32_t f = freq[symbol];
+        const std::uint32_t f = table_freq[symbol];
         if (f == 0) {
             continue;
         }
@@ -61,11 +63,9 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
     const std::uint32_t lane = warp_lane % lanes;
     const std::uint32_t slot = warp_lane / lanes;
     const std::uint32_t frames_per_warp = 32u / lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
-    const std::uint32_t frame =
-        static_cast<std::uint32_t>(blockIdx.x) * frames_per_cta + warp_id * frames_per_warp + slot;
-
-    const bool active = slot < frames_per_warp && frame < frame_count;
+    const std::uint32_t local = warp_id * frames_per_warp + slot;
+    const bool active = slot < frames_per_warp && local < block.frame_count;
+    const std::uint32_t frame = block.frame_base + local;
 
     RansFrameDesc desc{};
     std::uint32_t state = 0;
@@ -146,25 +146,22 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
         } else if ((corrupt_bits & group_mask) != 0) {
             status = 2;
         }
-        statuses[frame] = static_cast<std::uint8_t>(status);
+        statuses[desc.frame_index] = static_cast<std::uint8_t>(status);
     }
 }
 
 template <int Threads>
 cudaError_t launch_decode(const RansLaunchArgs& args) {
-    const std::uint32_t frames_per_warp = 32u / args.lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
-    const std::uint32_t blocks = (args.frame_count + frames_per_cta - 1u) / frames_per_cta;
-    rans_decode_kernel<Threads><<<blocks, Threads, 0, args.stream>>>(
-        args.freq, args.lanes, args.frames, args.frame_count, args.header_arena,
-        args.payload_arena, args.output, args.statuses);
+    rans_decode_kernel<Threads><<<args.block_count, Threads, 0, args.stream>>>(
+        args.freq, args.lanes, args.blocks, args.frames, args.header_arena, args.payload_arena,
+        args.output, args.statuses);
     return cudaGetLastError();
 }
 
 }  // namespace
 
 cudaError_t rans_decode_launch(const RansLaunchArgs& args) {
-    if (args.frame_count == 0) {
+    if (args.block_count == 0) {
         return cudaSuccess;  // nothing to launch; the host already handles this
     }
     switch (args.block_size) {

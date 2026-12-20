@@ -46,11 +46,50 @@ void store_u32_le(std::byte* out, std::uint32_t value) noexcept {
     }
 }
 
+// Frames grouped by table index (stable, so equal tables keep the caller's
+// order), then split into CTA-sized slices. A CTA never mixes tables.
+struct FramePlan {
+    std::vector<std::uint32_t> order;  // kernel position -> caller frame index
+    std::vector<detail::RansBlockDesc> blocks;
+};
+
+[[nodiscard]] FramePlan plan_frames(std::span<const std::uint32_t> table_index,
+                                    std::uint32_t lanes, int block_size) {
+    FramePlan plan;
+    plan.order.resize(table_index.size());
+    for (std::size_t index = 0; index < plan.order.size(); ++index) {
+        plan.order[index] = static_cast<std::uint32_t>(index);
+    }
+    std::stable_sort(plan.order.begin(), plan.order.end(),
+                     [&](std::uint32_t lhs, std::uint32_t rhs) {
+                         return table_index[lhs] < table_index[rhs];
+                     });
+
+    const auto frames_per_cta = static_cast<std::size_t>(block_size / 32) * (32u / lanes);
+    std::size_t position = 0;
+    while (position < plan.order.size()) {
+        const std::uint32_t table = table_index[plan.order[position]];
+        std::size_t group_end = position;
+        while (group_end < plan.order.size() && table_index[plan.order[group_end]] == table) {
+            ++group_end;
+        }
+        for (std::size_t base = position; base < group_end; base += frames_per_cta) {
+            const auto count = static_cast<std::uint32_t>(
+                std::min(frames_per_cta, group_end - base));
+            plan.blocks.push_back(detail::RansBlockDesc{
+                static_cast<std::uint32_t>(base), count, table, 0});
+        }
+        position = group_end;
+    }
+    return plan;
+}
+
 // Independent cached buffers inside a RansWorkspace. Decode and encode share
 // the frequency and payload slots; the others are only used by one of them.
 enum class DeviceSlot : std::size_t {
     kFrequency,
     kHeader,
+    kBlocks,
     kDescriptors,
     kPayload,
     kOutput,
@@ -237,7 +276,7 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     std::span<std::byte> output,
     Stream& stream) {
     RansWorkspace workspace;
-    return rans_decode_frames(freq, lanes, frames, output, stream, workspace, nullptr);
+    return rans_decode_frames(freq, 1, lanes, frames, output, stream, workspace, nullptr);
 }
 
 core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
@@ -248,16 +287,42 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     Stream& stream,
     RansWorkspace& workspace,
     RansTimings* timings) {
+    return rans_decode_frames(freq, 1, lanes, frames, output, stream, workspace, timings);
+}
+
+core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansFrameView> frames,
+    std::span<std::byte> output,
+    Stream& stream) {
+    RansWorkspace workspace;
+    return rans_decode_frames(freq, table_count, lanes, frames, output, stream, workspace, nullptr);
+}
+
+core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansFrameView> frames,
+    std::span<std::byte> output,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings) {
     // --- Validation --------------------------------------------------------
-    if (freq == nullptr || lanes == 0 || lanes > kMaxLanes) {
+    if (freq == nullptr || table_count == 0 || lanes == 0 || lanes > kMaxLanes ||
+        table_count > std::numeric_limits<std::uint32_t>::max() / 256u) {
         return core::ResourceError::kInvalidArgument;
     }
-    std::uint32_t freq_sum = 0;
-    for (int symbol = 0; symbol < 256; ++symbol) {
-        freq_sum += freq[symbol];
-    }
-    if (freq_sum != kScale) {
-        return core::ResourceError::kInvalidArgument;
+    for (std::uint32_t table = 0; table < table_count; ++table) {
+        std::uint32_t freq_sum = 0;
+        for (int symbol = 0; symbol < 256; ++symbol) {
+            freq_sum += freq[table * 256u + static_cast<std::uint32_t>(symbol)];
+        }
+        if (freq_sum != kScale) {
+            return core::ResourceError::kInvalidArgument;
+        }
     }
 
     const std::size_t header_stride = 4 + 8 * static_cast<std::size_t>(lanes);
@@ -269,7 +334,8 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     std::uint64_t total_raw = 0;
     std::uint64_t total_payload = 0;
     for (const RansFrameView& frame : frames) {
-        if (frame.raw_size == 0 || frame.header.size() < header_stride) {
+        if (frame.raw_size == 0 || frame.header.size() < header_stride ||
+            frame.table_index >= table_count) {
             return core::ResourceError::kInvalidArgument;
         }
         if (load_u32_le(frame.header.data()) != frame.raw_size) {
@@ -318,8 +384,9 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
 
     // --- Staging arenas (host) ---------------------------------------------
     std::vector<std::uint32_t> header_arena(header_bytes / 4, 0);
-    std::vector<detail::RansFrameDesc> descriptors(frames.size());
     std::vector<std::uint8_t> payload_arena(total_payload);
+    std::vector<std::uint32_t> payload_offsets(frames.size());
+    std::vector<std::uint32_t> table_indices(frames.size());
     std::uint32_t payload_offset = 0;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const RansFrameView& frame = frames[index];
@@ -329,25 +396,44 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
             std::memcpy(payload_arena.data() + payload_offset, frame.payload.data(),
                         frame.payload.size());
         }
-        descriptors[index] = detail::RansFrameDesc{
-            static_cast<std::uint32_t>(index * header_stride),
-            payload_offset,
+        payload_offsets[index] = payload_offset;
+        table_indices[index] = frame.table_index;
+        payload_offset += static_cast<std::uint32_t>(frame.payload.size());
+    }
+
+    // Grouped by table for the CTA mapping; results map back via frame_index.
+    const FramePlan plan =
+        plan_frames(table_indices, lanes, RansWorkspaceAccess::block_size(workspace));
+    std::vector<detail::RansFrameDesc> descriptors(frames.size());
+    for (std::size_t position = 0; position < plan.order.size(); ++position) {
+        const std::uint32_t original = plan.order[position];
+        const RansFrameView& frame = frames[original];
+        descriptors[position] = detail::RansFrameDesc{
+            static_cast<std::uint32_t>(static_cast<std::size_t>(original) * header_stride),
+            payload_offsets[original],
             frame.out_offset,
             frame.raw_size,
+            original,
         };
-        payload_offset += static_cast<std::uint32_t>(frame.payload.size());
     }
 
     // --- Workspace buffers -------------------------------------------------
     core::ResourceError error = core::ResourceError::kOk;
+    const std::size_t table_bytes =
+        static_cast<std::size_t>(table_count) * 256 * sizeof(std::uint16_t);
     void* const frequency_buffer =
-        RansWorkspaceAccess::device(workspace, DeviceSlot::kFrequency,
-                                    256 * sizeof(std::uint16_t), error);
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kFrequency, table_bytes, error);
     if (error != core::ResourceError::kOk) {
         return error;
     }
     void* const header_buffer =
         RansWorkspaceAccess::device(workspace, DeviceSlot::kHeader, header_bytes, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
+    }
+    void* const block_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kBlocks,
+                                    plan.blocks.size() * sizeof(detail::RansBlockDesc), error);
     if (error != core::ResourceError::kOk) {
         return error;
     }
@@ -386,12 +472,18 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
         return copy_h2d_async(destination, source, bytes, stream.handle());
     };
     if (core::Result<void, core::ResourceError> status =
-            copy_up(frequency_buffer, freq, 256 * sizeof(std::uint16_t));
+            copy_up(frequency_buffer, freq, table_bytes);
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(header_buffer, header_arena.data(), header_bytes);
+        !status) {
+        return status.error();
+    }
+    if (core::Result<void, core::ResourceError> status =
+            copy_up(block_buffer, plan.blocks.data(),
+                    plan.blocks.size() * sizeof(detail::RansBlockDesc));
         !status) {
         return status.error();
     }
@@ -410,9 +502,10 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
 
     detail::RansLaunchArgs args;
     args.freq = static_cast<const std::uint16_t*>(frequency_buffer);
+    args.blocks = static_cast<const detail::RansBlockDesc*>(block_buffer);
+    args.block_count = static_cast<std::uint32_t>(plan.blocks.size());
     args.lanes = lanes;
     args.frames = static_cast<const detail::RansFrameDesc*>(descriptor_buffer);
-    args.frame_count = static_cast<std::uint32_t>(frames.size());
     args.header_arena = static_cast<const std::uint32_t*>(header_buffer);
     args.payload_arena = static_cast<const std::uint8_t*>(payload_buffer);
     args.output = static_cast<std::uint8_t*>(output_buffer);
@@ -446,8 +539,6 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     RansDecodeStats stats;
     stats.frames = frames.size();
     stats.symbols = total_raw;
-    bool truncated = false;
-    bool corrupt = false;
     const auto* codes = static_cast<const std::uint8_t*>(status_host);
     for (std::size_t index = 0; index < frames.size(); ++index) {
         if (codes[index] == 0) {
@@ -455,14 +546,15 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
             continue;
         }
         ++stats.failed_frames;
-        if (codes[index] == 1) {
-            truncated = true;
-        } else {
-            corrupt = true;  // 2, or anything unexpected from a broken device buffer
+        // The lowest failed index, not the worst status: that is the order in
+        // which the CPU decoder reports errors.
+        if (stats.first_failed_frame == kNoFailedFrame) {
+            stats.first_failed_frame = static_cast<std::uint32_t>(index);
+            stats.first_failed_status =
+                codes[index] == 1 ? RansStatus::kTruncated : RansStatus::kCorrupt;
         }
     }
-    stats.status = truncated ? RansStatus::kTruncated
-                             : (corrupt ? RansStatus::kCorrupt : RansStatus::kOk);
+    stats.status = stats.first_failed_status;
     return stats;
 }
 
@@ -473,7 +565,7 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     std::span<std::byte> payload_out,
     Stream& stream) {
     RansWorkspace workspace;
-    return rans_encode_frames(freq, lanes, frames, payload_out, stream, workspace, nullptr);
+    return rans_encode_frames(freq, 1, lanes, frames, payload_out, stream, workspace, nullptr);
 }
 
 core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
@@ -484,16 +576,43 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     Stream& stream,
     RansWorkspace& workspace,
     RansTimings* timings) {
+    return rans_encode_frames(freq, 1, lanes, frames, payload_out, stream, workspace, timings);
+}
+
+core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream) {
+    RansWorkspace workspace;
+    return rans_encode_frames(freq, table_count, lanes, frames, payload_out, stream, workspace,
+                              nullptr);
+}
+
+core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t* freq,
+    std::uint32_t table_count,
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings) {
     // --- Validation --------------------------------------------------------
-    if (freq == nullptr || lanes == 0 || lanes > kMaxLanes) {
+    if (freq == nullptr || table_count == 0 || lanes == 0 || lanes > kMaxLanes ||
+        table_count > std::numeric_limits<std::uint32_t>::max() / 256u) {
         return core::ResourceError::kInvalidArgument;
     }
-    std::uint32_t freq_sum = 0;
-    for (int symbol = 0; symbol < 256; ++symbol) {
-        freq_sum += freq[symbol];
-    }
-    if (freq_sum != kScale) {
-        return core::ResourceError::kInvalidArgument;
+    for (std::uint32_t table = 0; table < table_count; ++table) {
+        std::uint32_t freq_sum = 0;
+        for (int symbol = 0; symbol < 256; ++symbol) {
+            freq_sum += freq[table * 256u + static_cast<std::uint32_t>(symbol)];
+        }
+        if (freq_sum != kScale) {
+            return core::ResourceError::kInvalidArgument;
+        }
     }
     if (frames.size() > std::numeric_limits<std::uint32_t>::max() ||
         payload_out.size() > std::numeric_limits<std::uint32_t>::max() ||
@@ -507,7 +626,7 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     std::vector<std::pair<std::uint64_t, std::uint64_t>> slots;
     slots.reserve(frames.size());
     for (const RansEncodeInput& frame : frames) {
-        if (frame.symbols.empty()) {
+        if (frame.symbols.empty() || frame.table_index >= table_count) {
             return core::ResourceError::kInvalidArgument;  // empty frames are rejected
         }
         if (frame.symbols.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -537,23 +656,39 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
 
     // --- Staging -----------------------------------------------------------
     // Same reciprocal scheme as the CPU encoder; 0 marks "not needed".
-    std::array<std::uint32_t, 256> magic{};
-    for (std::size_t symbol = 0; symbol < magic.size(); ++symbol) {
-        if (freq[symbol] > 1) {
-            magic[symbol] = codec::rans::make_reciprocal(freq[symbol]).magic;
+    std::vector<std::uint32_t> magic(static_cast<std::size_t>(table_count) * 256, 0);
+    for (std::uint32_t table = 0; table < table_count; ++table) {
+        for (std::size_t symbol = 0; symbol < 256; ++symbol) {
+            const std::uint32_t f = freq[table * 256u + symbol];
+            if (f > 1) {
+                magic[table * 256u + symbol] = codec::rans::make_reciprocal(f).magic;
+            }
         }
     }
 
     std::vector<std::uint8_t> symbol_arena(total_symbols);
-    std::vector<detail::RansEncodeDesc> descriptors(frames.size());
+    std::vector<std::uint32_t> symbol_offsets(frames.size());
+    std::vector<std::uint32_t> table_indices(frames.size());
     std::uint32_t symbol_offset = 0;
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const RansEncodeInput& frame = frames[index];
         std::memcpy(symbol_arena.data() + symbol_offset, frame.symbols.data(),
                     frame.symbols.size());
-        descriptors[index] = detail::RansEncodeDesc{
-            symbol_offset, frame.out_offset, static_cast<std::uint32_t>(frame.symbols.size()), 0};
+        symbol_offsets[index] = symbol_offset;
+        table_indices[index] = frame.table_index;
         symbol_offset += static_cast<std::uint32_t>(frame.symbols.size());
+    }
+
+    // Grouped by table for the CTA mapping; results map back via frame_index.
+    const FramePlan plan =
+        plan_frames(table_indices, lanes, RansWorkspaceAccess::block_size(workspace));
+    std::vector<detail::RansEncodeDesc> descriptors(frames.size());
+    for (std::size_t position = 0; position < plan.order.size(); ++position) {
+        const std::uint32_t original = plan.order[position];
+        const RansEncodeInput& frame = frames[original];
+        descriptors[position] = detail::RansEncodeDesc{
+            symbol_offsets[original], frame.out_offset,
+            static_cast<std::uint32_t>(frame.symbols.size()), original};
     }
 
     // --- Workspace buffers -------------------------------------------------
@@ -561,20 +696,28 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     const std::size_t lane_bytes = lane_entries * sizeof(std::uint32_t);
 
     core::ResourceError error = core::ResourceError::kOk;
+    const std::size_t table_bytes =
+        static_cast<std::size_t>(table_count) * 256 * sizeof(std::uint16_t);
+    const std::size_t magic_bytes =
+        static_cast<std::size_t>(table_count) * 256 * sizeof(std::uint32_t);
     void* const frequency_buffer =
-        RansWorkspaceAccess::device(workspace, DeviceSlot::kFrequency,
-                                    256 * sizeof(std::uint16_t), error);
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kFrequency, table_bytes, error);
     if (error != core::ResourceError::kOk) {
         return error;
     }
     void* const magic_buffer =
-        RansWorkspaceAccess::device(workspace, DeviceSlot::kMagic,
-                                    magic.size() * sizeof(std::uint32_t), error);
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kMagic, magic_bytes, error);
     if (error != core::ResourceError::kOk) {
         return error;
     }
     void* const symbol_buffer =
         RansWorkspaceAccess::device(workspace, DeviceSlot::kSymbols, total_symbols, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
+    }
+    void* const block_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kBlocks,
+                                    plan.blocks.size() * sizeof(detail::RansBlockDesc), error);
     if (error != core::ResourceError::kOk) {
         return error;
     }
@@ -628,17 +771,23 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     };
     const std::uint32_t zero = 0;
     if (core::Result<void, core::ResourceError> status =
-            copy_up(frequency_buffer, freq, 256 * sizeof(std::uint16_t));
+            copy_up(frequency_buffer, freq, table_bytes);
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(magic_buffer, magic.data(), magic.size() * sizeof(std::uint32_t));
+            copy_up(magic_buffer, magic.data(), magic_bytes);
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(symbol_buffer, symbol_arena.data(), symbol_arena.size());
+        !status) {
+        return status.error();
+    }
+    if (core::Result<void, core::ResourceError> status =
+            copy_up(block_buffer, plan.blocks.data(),
+                    plan.blocks.size() * sizeof(detail::RansBlockDesc));
         !status) {
         return status.error();
     }
@@ -659,8 +808,9 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     args.freq = static_cast<const std::uint16_t*>(frequency_buffer);
     args.magic = static_cast<const std::uint32_t*>(magic_buffer);
     args.lanes = lanes;
+    args.blocks = static_cast<const detail::RansBlockDesc*>(block_buffer);
+    args.block_count = static_cast<std::uint32_t>(plan.blocks.size());
     args.frames = static_cast<const detail::RansEncodeDesc*>(descriptor_buffer);
-    args.frame_count = static_cast<std::uint32_t>(frames.size());
     args.symbols = static_cast<const std::uint8_t*>(symbol_buffer);
     args.payload = static_cast<std::uint8_t*>(payload_buffer);
     args.states = static_cast<std::uint32_t*>(states_buffer);

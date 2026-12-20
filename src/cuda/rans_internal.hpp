@@ -1,7 +1,7 @@
 #pragma once
 
 // Internal bridge between the host-side rANS orchestration (rans.cpp) and the
-// kernel launcher (kernels/rans_decode.cu).
+// kernel launchers (kernels/rans_decode.cu, kernels/rans_encode.cu).
 
 #include <cstdint>
 
@@ -9,19 +9,32 @@
 
 namespace digamma::cuda::detail {
 
-// 16 bytes per frame, matching the device layout.
+// One CTA's slice of the batch. The host groups frames by table index and
+// splits every group into CTA-sized chunks, so a CTA only ever works with one
+// frequency table.
+struct RansBlockDesc {
+    std::uint32_t frame_base;   // first frame of the slice (kernel order)
+    std::uint32_t frame_count;  // frames in the slice
+    std::uint32_t table_index;  // frequency table shared by those frames
+    std::uint32_t reserved;
+};
+
+// Decode frame descriptor (20 bytes). `frame_index` is the caller's frame
+// index, used to write statuses back in the original order.
 struct RansFrameDesc {
     std::uint32_t header_offset;   // byte offset into the header arena
     std::uint32_t payload_offset;  // byte offset into the payload arena
     std::uint32_t out_offset;      // byte offset into the output buffer
     std::uint32_t raw_size;        // symbols to decode for this frame
+    std::uint32_t frame_index;     // caller's index
 };
 
 struct RansLaunchArgs {
-    const std::uint16_t* freq = nullptr;          // 256 frequencies, sum = 4096
+    const std::uint16_t* freq = nullptr;          // table_count * 256 entries
+    const RansBlockDesc* blocks = nullptr;        // device, one per CTA
+    std::uint32_t block_count = 0;
     std::uint32_t lanes = 0;                      // 1..32
-    const RansFrameDesc* frames = nullptr;        // device
-    std::uint32_t frame_count = 0;
+    const RansFrameDesc* frames = nullptr;        // device, kernel order
     const std::uint32_t* header_arena = nullptr;  // device, u32 aligned
     const std::uint8_t* payload_arena = nullptr;  // device
     std::uint8_t* output = nullptr;               // device
@@ -33,20 +46,22 @@ struct RansLaunchArgs {
 // Launches the decode kernel. Returns the CUDA status of the launch.
 [[nodiscard]] cudaError_t rans_decode_launch(const RansLaunchArgs& args);
 
-// 16 bytes per frame, matching the device layout.
+// Encode frame descriptor (16 bytes). `frame_index` is the caller's frame
+// index, used to store states and lengths in the original order.
 struct RansEncodeDesc {
     std::uint32_t symbol_offset;  // byte offset into the symbol arena
     std::uint32_t out_offset;     // byte offset of the serialised frame
     std::uint32_t raw_size;       // symbols to encode for this frame
-    std::uint32_t reserved;
+    std::uint32_t frame_index;    // caller's index
 };
 
 struct RansEncodeLaunchArgs {
-    const std::uint16_t* freq = nullptr;    // 256 frequencies, sum = 4096
-    const std::uint32_t* magic = nullptr;   // 256 reciprocals (0 when unused)
+    const std::uint16_t* freq = nullptr;    // table_count * 256 entries
+    const std::uint32_t* magic = nullptr;   // table_count * 256 reciprocals
     std::uint32_t lanes = 0;                // 1..32
-    const RansEncodeDesc* frames = nullptr; // device
-    std::uint32_t frame_count = 0;
+    const RansBlockDesc* blocks = nullptr;  // device, one per CTA
+    std::uint32_t block_count = 0;
+    const RansEncodeDesc* frames = nullptr; // device, kernel order
     const std::uint8_t* symbols = nullptr;  // device, concatenated frame symbols
     std::uint8_t* payload = nullptr;        // device, caller's output buffer
     std::uint32_t* states = nullptr;        // device, lanes per frame

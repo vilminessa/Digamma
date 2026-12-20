@@ -148,14 +148,26 @@ inline FrameView parse_frame(const EncodedFrame& frame) {
     return view;
 }
 
-inline RansFrameView gpu_view(const EncodedFrame& frame, std::uint32_t out_offset) {
+inline RansFrameView gpu_view(const EncodedFrame& frame, std::uint32_t out_offset,
+                              std::uint32_t table_index = 0) {
     const FrameView parsed = parse_frame(frame);
     RansFrameView view;
     view.header = std::span<const std::byte>(frame.bytes.data(), 4 + 8 * frame.lanes);
     view.payload = parsed.payload;
     view.raw_size = frame.raw_size;
     view.out_offset = out_offset;
+    view.table_index = table_index;
     return view;
+}
+
+// Packs several frequency tables into the layout the multi-table calls expect.
+inline std::vector<std::uint16_t> concat_tables(std::span<const FrequencyTable> tables) {
+    std::vector<std::uint16_t> freq(tables.size() * 256);
+    for (std::size_t table = 0; table < tables.size(); ++table) {
+        std::copy(tables[table].freq.begin(), tables[table].freq.end(),
+                  freq.begin() + static_cast<std::ptrdiff_t>(table * 256));
+    }
+    return freq;
 }
 
 struct CpuDecode {
