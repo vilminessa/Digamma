@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <utility>
@@ -121,6 +122,7 @@ TEST(resources_validate_matrix) {
     REQUIRE_EQ(validate(limits), ResourceError::kOk);
 }
 
+#if !DIGAMMA_HAS_CUDA
 TEST(resources_null_backend_without_cuda) {
     const std::unique_ptr<ResourceBackend> backend = make_resource_backend();
     REQUIRE(backend != nullptr);
@@ -166,6 +168,36 @@ TEST(resources_null_backend_without_cuda) {
     REQUIRE(!stats.gpu);
     REQUIRE_EQ(stats.allocations, std::uint64_t{0});
 }
+#else
+// With CUDA enabled the factory must hand out the CUDA backend. Tests skip
+// when no GPU is visible (CI), e.g. under CUDA_VISIBLE_DEVICES=-1.
+TEST(resources_factory_uses_cuda_backend) {
+    const std::unique_ptr<ResourceBackend> backend = make_resource_backend();
+    REQUIRE(backend != nullptr);
+
+    std::vector<DeviceResources> devices;
+    if (backend->enumerate(devices) != ResourceError::kOk || devices.empty()) {
+        std::printf("[ SKIP ] resources_factory_uses_cuda_backend: no CUDA device visible\n");
+        return;
+    }
+    REQUIRE_EQ(devices.front().index, 0);
+    REQUIRE(!devices.front().name.empty());
+    REQUIRE(devices.front().total_memory_bytes > 0);
+    std::printf("[ INFO ] CUDA device: %s\n", devices.front().name.c_str());
+
+    ResourceSnapshot snapshot;
+    REQUIRE_EQ(backend->resolve(ResourceLimits{}, snapshot), ResourceError::kOk);
+    REQUIRE(snapshot.gpu);
+    REQUIRE(snapshot.device.index >= 0);
+    REQUIRE(snapshot.pool_budget_bytes > 0);
+
+    ResourceLimits forced_cpu;
+    forced_cpu.device = -1;
+    REQUIRE_EQ(backend->resolve(forced_cpu, snapshot), ResourceError::kOk);
+    REQUIRE(!snapshot.gpu);
+    REQUIRE_EQ(snapshot.device.index, -1);
+}
+#endif
 
 TEST(resource_scope_applies_and_restores_once) {
     FakeBackend backend;

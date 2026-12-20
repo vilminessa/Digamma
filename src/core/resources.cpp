@@ -3,6 +3,19 @@
 #include <memory>
 #include <utility>
 
+#include "digamma/config.hpp"
+
+#if DIGAMMA_HAS_CUDA
+namespace digamma::cuda {
+
+// Defined by the CUDA backend (src/cuda/resources.cpp). Declared here instead
+// of including digamma/cuda/resources.hpp so the core objects stay free of
+// CUDA headers; digamma_core links digamma_cuda, which provides the symbol.
+std::unique_ptr<core::ResourceBackend> make_cuda_resource_backend();
+
+}  // namespace digamma::cuda
+#endif
+
 namespace digamma::core {
 namespace {
 
@@ -91,9 +104,11 @@ ResourceError validate(const ResourceLimits& limits) noexcept {
 }
 
 std::unique_ptr<ResourceBackend> make_resource_backend() {
-    // DIGAMMA_HAS_CUDA selects the CUDA backend once it exists; the neutral
-    // CPU stub is the only implementation for now.
+#if DIGAMMA_HAS_CUDA
+    return cuda::make_cuda_resource_backend();
+#else
     return std::make_unique<NullResourceBackend>();
+#endif
 }
 
 ResourceScope::~ResourceScope() {
