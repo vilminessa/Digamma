@@ -119,17 +119,19 @@ TEST(format_reader_block_archive) {
     REQUIRE_EQ(reader.value().block_count(), uint64_t{1});
     REQUIRE_EQ(reader.value().blocks()[0].index.offset, uint64_t{4096});
     REQUIRE_EQ(reader.value().blocks()[0].header.uncompressed_size, uint32_t{100});
+    REQUIRE(reader.value().blocks()[0].checksum_supported);  // CRC32C was verified
     REQUIRE_EQ(reader.value().toc().entries.size(), std::size_t{1});
     REQUIRE_EQ(reader.value().toc().entries[0].extents->size(), std::size_t{1});
 }
 
 TEST(format_reader_block_archive_unknown_checksum_is_skipped) {
     // checksum_alg 4 (BLAKE3-32) is not implemented: the block is accepted
-    // without verifying the checksum.
+    // without verifying the checksum, but the caller is told about it.
     const std::vector<std::byte> archive = make_block_archive(4);
     const Result<ArchiveReader> reader = ArchiveReader::open(archive);
     REQUIRE(reader.ok());
     REQUIRE_EQ(reader.value().block_count(), uint64_t{1});
+    REQUIRE(!reader.value().blocks()[0].checksum_supported);
 }
 
 TEST(format_reader_block_archive_bad_checksum) {

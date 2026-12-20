@@ -11,7 +11,7 @@ namespace digamma::format {
 // Fixed 128-byte header at offset 0 of every archive.
 struct FileHeader {
     uint16_t format_version = kFormatVersion;
-    uint16_t min_reader_version = kMinReaderVersion;
+    uint16_t min_reader_version = kWriterMinReaderVersion;
     uint32_t header_size = kFileHeaderSize;
     uint64_t flags_required = 0;
     uint64_t flags_optional = 0;

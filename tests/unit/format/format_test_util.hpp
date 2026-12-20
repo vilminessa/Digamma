@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -7,6 +8,8 @@
 #include <string_view>
 #include <vector>
 
+#include "digamma/format/constants.hpp"
+#include "digamma/format/file_header.hpp"
 #include "digamma/util/hex.hpp"
 #include "test.hpp"
 
@@ -52,6 +55,24 @@ inline std::vector<std::byte> text_bytes(std::string_view text) {
 inline void flip_byte(std::vector<std::byte>& data, std::size_t index) {
     REQUIRE(index < data.size());
     data[index] = static_cast<std::byte>(std::to_integer<uint8_t>(data[index]) ^ 0xFFu);
+}
+
+// Re-encodes the FileHeader of an archive after applying mutate(), so tests can
+// change header fields while keeping header_crc32c valid.
+template <typename Mutator>
+inline void patch_header(std::vector<std::byte>& archive, Mutator&& mutate) {
+    using namespace digamma::format;
+    REQUIRE(archive.size() >= kFileHeaderSize);
+    const std::span<const std::byte, kFileHeaderSize> in(archive.data(), kFileHeaderSize);
+    const Result<FileHeader> decoded = decode_file_header(in);
+    REQUIRE(decoded.ok());
+    FileHeader header = decoded.value();
+    mutate(header);
+    std::array<std::byte, kFileHeaderSize> bytes{};
+    REQUIRE_EQ(encode_file_header(header, bytes), FormatError::kOk);
+    for (std::size_t index = 0; index < bytes.size(); ++index) {
+        archive[index] = bytes[index];
+    }
 }
 
 }  // namespace format_test

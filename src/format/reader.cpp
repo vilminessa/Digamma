@@ -57,6 +57,7 @@ FormatError validate_block(std::span<const std::byte> archive, uint64_t index, c
     if (block.codec_id != kCodecStore) {
         return FormatError::kUnsupportedCodec;  // "codec not supported yet"
     }
+    bool checksum_supported = true;
     if ((entry.flags & kBlkfChecksum) != 0) {
         if (block.payload_checksum != entry.checksum) {
             return FormatError::kBadBlockIndex;
@@ -74,12 +75,16 @@ FormatError validate_block(std::span<const std::byte> archive, uint64_t index, c
                 break;
             }
             default:
-                break;  // XXH3 / BLAKE3 are not implemented: skip with a warning
+                // XXH3 / BLAKE3 (alg 2..4) and unknown algorithms are reserved
+                // in v1: skip verification but let the caller warn.
+                checksum_supported = false;
+                break;
         }
     }
 
     out.index = entry;
     out.header = block;
+    out.checksum_supported = checksum_supported;
     return FormatError::kOk;
 }
 
@@ -108,6 +113,17 @@ Result<ArchiveReader> ArchiveReader::open(std::span<const std::byte> archive) no
 
     if (reader.footer_.flags != static_cast<uint32_t>(reader.header_.flags_required)) {
         return FormatError::kFlagMismatch;
+    }
+    // The footer is authoritative. A concrete header hint that disagrees is
+    // corruption; UINT64_MAX in the header means "absent/unknown" and is not a
+    // contradiction.
+    const auto contradicts = [](uint64_t header_value, uint64_t footer_value) {
+        return header_value != kNoOffset && header_value != footer_value;
+    };
+    if (contradicts(reader.header_.toc_offset, reader.footer_.toc_offset) ||
+        contradicts(reader.header_.blkx_offset, reader.footer_.blkx_offset) ||
+        contradicts(reader.header_.pathx_offset, reader.footer_.pathx_offset)) {
+        return FormatError::kOffsetMismatch;
     }
     if (footer_location.value().offset + kFooterSize != archive.size()) {
         return FormatError::kTrailingData;  // v1 forbids anything after the footer

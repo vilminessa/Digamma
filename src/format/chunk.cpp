@@ -52,6 +52,10 @@ Result<ChunkView> read_chunk(std::span<const std::byte> archive, uint64_t offset
     }
     const ChunkHeader header = decoded.value();
 
+    // Only class bytes 0x00 (ancillary) and 0x80 (critical) exist.
+    if (!is_valid_chunk_class(header.type)) {
+        return FormatError::kBadChunkClass;
+    }
     if (is_critical_chunk(header.type) && (header.flags & ~kChfKnownMask) != 0) {
         return FormatError::kUnknownChunkFlags;
     }

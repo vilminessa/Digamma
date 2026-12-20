@@ -58,6 +58,8 @@ enum class FormatError : uint8_t {
     kNotSeekable,         // streaming read is not supported in v1
     kBlockOverlap,        // two blocks overlap
     kFlagMismatch,        // footer.flags != low 32 bits of header.flags_required
+    kOffsetMismatch,      // header offset hint contradicts the footer
+    kBadChunkClass,       // chunk class byte is neither 0x00 nor 0x80
     kIoError,             // file could not be opened or read
 };
 

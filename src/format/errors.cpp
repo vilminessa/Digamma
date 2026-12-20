@@ -102,6 +102,10 @@ const char* to_string(FormatError error) noexcept {
             return "overlapping blocks";
         case FormatError::kFlagMismatch:
             return "header/footer flags mismatch";
+        case FormatError::kOffsetMismatch:
+            return "header offset hint contradicts the footer";
+        case FormatError::kBadChunkClass:
+            return "bad chunk class byte";
         case FormatError::kIoError:
             return "I/O error";
     }

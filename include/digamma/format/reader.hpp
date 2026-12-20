@@ -19,6 +19,10 @@ namespace digamma::format {
 struct BlockInfo {
     BlockIndexEntry index;
     BlockHeader header;
+    // False when BLKF_CHECKSUM is set but checksum_alg is not implemented
+    // (algorithms 2..4 are reserved in v1): the reader skipped verification
+    // and callers should surface a warning.
+    bool checksum_supported = true;
 };
 
 // Eager, seekable reader skeleton: open() validates the header, locates the

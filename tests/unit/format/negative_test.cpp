@@ -293,3 +293,67 @@ TEST(format_negative_extents_block_out_of_range) {
     toc.entries[0].extents = std::vector<Extent>{{0, 90, 10}};
     REQUIRE(validate_toc_against_blocks(toc, block_sizes) == FormatError::kOk);
 }
+
+TEST(format_version_policy) {
+    // The format family is pinned: a different format_version is rejected even
+    // when the reader would otherwise understand the layout.
+    std::vector<std::byte> archive = build_empty_archive();
+    patch_header(archive, [](FileHeader& header) { header.format_version = 7; });
+    const Result<ArchiveReader> wrong_family = ArchiveReader::open(archive);
+    REQUIRE(!wrong_family.ok());
+    REQUIRE(wrong_family.error() == FormatError::kBadVersion);
+
+    // min_reader_version 6 (the current capability) is accepted.
+    archive = build_empty_archive();
+    REQUIRE(ArchiveReader::open(archive).ok());
+    patch_header(archive, [](FileHeader& header) { header.min_reader_version = kReaderCapability; });
+    REQUIRE(ArchiveReader::open(archive).ok());
+
+    // min_reader_version 7 needs a newer reader than this one.
+    patch_header(archive, [](FileHeader& header) { header.min_reader_version = kReaderCapability + 1; });
+    const Result<ArchiveReader> too_new = ArchiveReader::open(archive);
+    REQUIRE(!too_new.ok());
+    REQUIRE(too_new.error() == FormatError::kBadVersion);
+}
+
+TEST(format_negative_required_flag_encrypted) {
+    FileHeader header;
+    header.flags_required = kHdrfEncrypted;
+    std::array<std::byte, kFileHeaderSize> bytes{};
+    REQUIRE_EQ(encode_file_header(header, bytes), FormatError::kOk);
+    const Result<FileHeader> decoded = decode_file_header(bytes);
+    REQUIRE(!decoded.ok());
+    REQUIRE(decoded.error() == FormatError::kUnknownRequiredFlag);
+
+    // Any non-zero flags_required is rejected, not only unknown bits.
+    std::vector<std::byte> archive = build_empty_archive();
+    patch_header(archive, [](FileHeader& patched) { patched.flags_required = kHdrfEncrypted; });
+    const Result<ArchiveReader> reader = ArchiveReader::open(archive);
+    REQUIRE(!reader.ok());
+    REQUIRE(reader.error() == FormatError::kUnknownRequiredFlag);
+}
+
+TEST(format_negative_header_footer_offset_mismatch) {
+    std::vector<std::byte> archive = build_empty_archive();
+    patch_header(archive, [](FileHeader& header) { header.toc_offset = 0x2000; });
+    const Result<ArchiveReader> reader = ArchiveReader::open(archive);
+    REQUIRE(!reader.ok());
+    REQUIRE(reader.error() == FormatError::kOffsetMismatch);
+}
+
+TEST(format_negative_header_block_hint_without_footer) {
+    std::vector<std::byte> archive = build_empty_archive();
+    patch_header(archive, [](FileHeader& header) { header.blkx_offset = 0x2000; });
+    const Result<ArchiveReader> reader = ArchiveReader::open(archive);
+    REQUIRE(!reader.ok());
+    REQUIRE(reader.error() == FormatError::kOffsetMismatch);
+}
+
+TEST(format_negative_chunk_bad_class) {
+    // Class byte 0x40 is neither ancillary (0x00) nor critical (0x80).
+    const std::vector<std::byte> chunk =
+        build_store_chunk(make_fourcc('X', 'X', 'X', 0x40), 1, text_bytes("payload"));
+    const Result<ChunkView> view = read_chunk(chunk, 0, true);
+    REQUIRE(!view.ok());
+    REQUIRE(view.error() == FormatError::kBadChunkClass);
+}

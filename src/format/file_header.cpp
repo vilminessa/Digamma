@@ -99,10 +99,12 @@ Result<FileHeader> decode_file_header(std::span<const std::byte, kFileHeaderSize
         }
     }
 
-    if (header.format_version != kFormatVersion || header.min_reader_version > kMinReaderVersion) {
+    if (header.format_version != kFormatVersion || header.min_reader_version > kReaderCapability) {
         return FormatError::kBadVersion;
     }
-    if ((header.flags_required & ~kHdrfRequiredKnownMask) != 0) {
+    // The v1 reader implements none of the required features, so any non-zero
+    // flags_required -- known bit or not -- is rejected.
+    if (header.flags_required != 0) {
         return FormatError::kUnknownRequiredFlag;
     }
     if (!is_valid_block_alignment(header.block_alignment)) {

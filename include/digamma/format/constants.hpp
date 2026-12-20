@@ -29,7 +29,15 @@ inline constexpr std::array<std::byte, 4> kBlockMagic{
     std::byte{0x42}, std::byte{0x4C}, std::byte{0x4B}, std::byte{0x06}};
 
 inline constexpr uint16_t kFormatVersion = 6;
-inline constexpr uint16_t kMinReaderVersion = 6;
+
+// Highest min_reader_version this reader implements. The decoder accepts an
+// archive when min_reader_version <= kReaderCapability.
+inline constexpr uint16_t kReaderCapability = 6;
+
+// Value this writer puts into min_reader_version by default: the minimum a
+// reader must support for the features actually used. Every v1 feature needs
+// revision 6, so this equals kFormatVersion today.
+inline constexpr uint16_t kWriterMinReaderVersion = 6;
 
 // ---------------------------------------------------------------------------
 // Fixed structure sizes
@@ -60,12 +68,25 @@ inline constexpr uint32_t kChunkMeta = make_fourcc('M', 'E', 'T', 0x00);
 inline constexpr uint32_t kChunkToc = make_fourcc('T', 'O', 'C', 0x80);
 inline constexpr uint32_t kChunkBlkx = make_fourcc('B', 'L', 'K', 0x80);
 inline constexpr uint32_t kChunkPathx = make_fourcc('P', 'A', 'T', 0x00);
-inline constexpr uint32_t kChunkCods = make_fourcc('C', 'O', 'D', 0x00);
+inline constexpr uint32_t kChunkCodx = make_fourcc('C', 'O', 'D', 0x00);
 inline constexpr uint32_t kChunkEncr = make_fourcc('E', 'N', 'C', 0x80);
 
-// A chunk type is critical when bit 31 of the FourCC is set.
+// Only two class bytes are defined. Anything else is a hard error.
+inline constexpr uint8_t kChunkClassAncillary = 0x00;
+inline constexpr uint8_t kChunkClassCritical = 0x80;
+
+[[nodiscard]] constexpr uint8_t chunk_class(uint32_t type) noexcept {
+    return static_cast<uint8_t>((type >> 24) & 0xFFu);
+}
+
+[[nodiscard]] constexpr bool is_valid_chunk_class(uint32_t type) noexcept {
+    const uint8_t cls = chunk_class(type);
+    return cls == kChunkClassAncillary || cls == kChunkClassCritical;
+}
+
+// A chunk type is critical when its class byte is exactly 0x80.
 [[nodiscard]] constexpr bool is_critical_chunk(uint32_t type) noexcept {
-    return (type & 0x8000'0000u) != 0;
+    return chunk_class(type) == kChunkClassCritical;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +144,9 @@ inline constexpr uint64_t kTocfRequiredUnknownMask = 0xFFFF'FFC0ull;
 
 inline constexpr uint16_t kCodecStore = 0x00;
 inline constexpr uint16_t kCodecDglz = 0x10;
+// The container field is u16, but only 0x00..0xFF are assigned. Ids above 0xFF
+// are reserved until the codec API widens.
+inline constexpr uint16_t kCodecMaxAssigned = 0xFF;
 
 // ---------------------------------------------------------------------------
 // TOC property ids

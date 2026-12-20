@@ -36,10 +36,23 @@ defines the container and how codec payloads are framed.
 | magic2 | `D7 44 47 4D 45 4E 44 06`        | Footer offset `0x00` |
 | BLK    | `42 4C 4B 06`                   | block header offset `0x00` |
 
-`format_version = 6`, `min_reader_version = 6`.
+`format_version = 6` in v1.
 
-A reader that does not understand `format_version`, or whose own version is
-lower than `min_reader_version`, must refuse the archive.
+### 2.1 Version policy
+
+* `format_version` (together with the trailing `06` of the magic) identifies the
+  **format family / generation**. It changes only on an incompatible redesign,
+  not for additive evolution.
+* `min_reader_version` is the **minimum reader revision this archive actually
+  needs**, derived from the features the writer used. A v1 archive that uses no
+  newer capability always carries `6`.
+* A decoder accepts an archive when `format_version == 6` (the family it
+  implements) **and** `min_reader_version <= reader capability`. The current
+  reader capability is `6`, so `min_reader_version = 7` is rejected as
+  "unsupported version".
+* The writer's default for the field is the minimum its features require (`6`),
+  not the reader capability. The two are separate constants so they can drift
+  apart in later revisions.
 
 ---
 
@@ -69,6 +82,8 @@ lower than `min_reader_version`, must refuse the archive.
 ```
 
 * Blocks start at multiples of `block_alignment`.
+* META is **not** a tail chunk: when present it follows the FileHeader
+  directly, before the blocks (§6.6, §10).
 * The writer's tail order is: **TOC, BLKX, PATHX, Footer**. A reader uses the
   offsets from the Footer, not the physical order alone.
 * The Footer is authoritative. Offset and count fields in the FileHeader are
@@ -87,8 +102,8 @@ lower than `min_reader_version`, must refuse the archive.
 | `0x00` | 8    | `magic1`             | bytes | `D7 44 47 4D 0D 0A 1A 06` |
 | `0x08` | 2    | `format_version`     | u16  | `6` |
 | `0x0A` | 2    | `min_reader_version` | u16  | `6` |
-| `0x0C` | 4    | `header_size`        | u32  | `128` |
-| `0x10` | 8    | `flags_required`     | u64  | must be understood (§4.2) |
+| `0x0C` | 4    | `header_size`        | u32  | `128` (fixed, §4.5) |
+| `0x10` | 8    | `flags_required`     | u64  | must be zero in v1 (§4.2) |
 | `0x18` | 8    | `flags_optional`     | u64  | may be ignored (§4.3) |
 | `0x20` | 8    | `toc_offset`         | u64  | hint in streaming |
 | `0x28` | 8    | `blkx_offset`        | u64  | `UINT64_MAX` = absent |
@@ -101,21 +116,24 @@ lower than `min_reader_version`, must refuse the archive.
 | `0x5C` | 4    | `default_block_size` | u32  | default 4 MiB |
 | `0x60` | 4    | `creator_version`    | u32  | `major << 16 \| minor << 8 \| patch`; 1.0.0 = `0x00010000` |
 | `0x64` | 4    | `header_crc32c`      | u32  | CRC32C over bytes `0x00..0x63` |
-| `0x68` | 24   | `reserved`           | bytes| 24 zero bytes |
+| `0x68` | 24   | `reserved`           | bytes| 24 zero bytes (§4.5) |
 
 ### 4.2 `flags_required`
 
-An **unknown bit is a hard error**: the archive cannot be read.
+**The v1 reader implements none of the required features, so it rejects any
+non-zero `flags_required`** — unknown bits and the known bits below alike.
+The bits are defined so future versions can negotiate them:
 
 | Bit | Name             | Meaning |
 |----:|------------------|---------|
 | 0   | `HDRF_ENCRYPTED` | encrypted archive |
-| 1   | `HDRF_MULTIVOLUME`| split into volumes |
+| 1   | `HDRF_MULTIVOLUME` | split into volumes |
 | 2   | `HDRF_PATCH`     | incremental patch |
 | 3   | `HDRF_FILTERS`   | pre-processing filters |
 | 4   | `HDRF_DEDUP`     | deduplication |
 
-In v1, `flags_required` is always `0`.
+In v1, `flags_required` is always `0`; `HDRF_ENCRYPTED` does not change that
+(v1 has no encryption at all).
 
 ### 4.3 `flags_optional`
 
@@ -139,6 +157,27 @@ Without that flag those fields must be real values.
 
 For `blkx_offset` and `pathx_offset`, `UINT64_MAX` always means "absent"; while
 streaming it may also mean "present, but its offset is not known in the header".
+
+### 4.5 Header size and reserved bytes
+
+In the v6 family the FileHeader is **exactly 128 bytes**: `header_size` must be
+`128`. The 24 reserved bytes at `0x68..0x7F` are not an extension mechanism for
+the header; a reader rejects any other `header_size` and any non-zero reserved
+byte.
+
+### 4.6 Informational fields
+
+`total_size_original`, `total_size_payload`, `block_count` and `entry_count`
+are **informational, implementation-defined hints**. A reader must not rely on
+them. The authoritative sources and what the reference reader checks:
+
+| Header field | Authoritative source | Checked by the reader |
+|--------------|----------------------|-----------------------|
+| `block_count` | BLKX payload size / 32 | if not `UINT64_MAX`, it must equal the BLKX count |
+| `entry_count` | TOC `entry_count` | no (hint only) |
+| `total_size_original` | TOC entries and EXTENTS | no (hint only) |
+| `total_size_payload` | BLKX records | no (hint only) |
+| `toc_offset`, `blkx_offset`, `pathx_offset` | Footer | a concrete header value must match the Footer (§5.3) |
 
 ---
 
@@ -170,6 +209,21 @@ A reader may scan for `magic2` from the end of the file in 64 KiB windows with
 3. every offset and size fits inside `archive_size`.
 
 The **first valid candidate from the end** is authoritative.
+
+### 5.3 Precedence of presence and encoding signals
+
+The Footer is authoritative and header flags are hints. On disagreement:
+
+| Signal | Header | Footer | Behaviour |
+|--------|--------|--------|-----------|
+| TOC / BLKX / PATHX offsets | hint; `UINT64_MAX` = absent/unknown | authoritative | a concrete header value that differs from the Footer is a hard error; `UINT64_MAX` in the header is "unknown" and not a conflict |
+| `flags_required` | authoritative | `flags` mirrors its low 32 bits | mismatch is a hard error |
+| META presence | `HDRF_META` in `flags_optional` | — | META is read at `header_size` when the flag is set |
+| NAME encoding | `HDRF_NAMES_UTF8` (hint) | — | the per-entry NAME `enc` byte is authoritative |
+| counts and total sizes | hint | derived from TOC / BLKX | see §4.6 |
+
+A reader must reject an archive whose Footer contradicts the FileHeader on
+offsets or sizes. It must not reject on mere presence flags it does not need.
 
 ---
 
@@ -228,8 +282,15 @@ A type is the three ASCII mnemonic bytes plus a class byte: `0x00` = ancillary,
 | `CODX`   | `43 4F 44 00`| `0x00444F43` | ancillary| standalone codec table (not written in v1) |
 | `ENCR`   | `45 4E 43 80`| `0x80434E45` | critical | encryption (not written in v1) |
 
+* Only class bytes `0x00` (ancillary) and `0x80` (critical) are defined. Any
+  other value of the class byte (the high byte of the FourCC) is a hard error.
 * An **unknown critical** chunk is a hard error.
-* An **unknown ancillary** chunk is skipped using its `stored_size`.
+* `CODX` (`COD` + class `0x00`) is not written as a standalone chunk in v1. The
+  only codec mechanism is the codec table inside the TOC (§8.3).
+* Unknown **ancillary** chunks may be skipped only inside a structure that
+  explicitly defines an extension point (unknown META keys, unknown EXTRA pids,
+  unknown TOC pids below `0x8000`). The v1 tail is **closed** (§6.6): an unknown
+  ancillary chunk in the tail is an error, not a skip.
 
 ### 6.5 Versions
 
@@ -238,14 +299,23 @@ chunk a `version != 1` is a hard error.
 
 ### 6.6 Allowed tail chunks in v1
 
-| Chunk  | Required | Compression |
-|--------|----------|-------------|
-| TOC    | yes      | STORE or DGLZ |
-| BLKX   | yes when `block_count > 0` | none |
-| PATHX  | no       | allowed |
+The tail between the block region and the Footer is **closed** in v1: exactly
+TOC (mandatory), then BLKX when `block_count > 0`, then optional PATHX, in that
+order, with only zero padding in between. Any other chunk in the tail is
+forbidden.
 
-Any other chunk is forbidden. Between chunks and before the Footer there may
-only be zero padding.
+| Chunk  | Required | Compression | Notes |
+|--------|----------|-------------|-------|
+| TOC    | yes      | STORE or DGLZ | |
+| BLKX   | yes when `block_count > 0` | none | |
+| PATHX  | no       | allowed | advisory |
+
+META is **not** a tail chunk: it sits directly after the FileHeader at
+`header_size` when `HDRF_META` is set (§3, §10).
+
+A future version may open the tail by chaining chunks through their
+`next_offset` (the end of a chunk including its padding). A v1 reader must not
+follow such a chain.
 
 ---
 
@@ -330,6 +400,13 @@ entry[entry_count]
 
 `time_base` is a fixed 8-byte `i64`, **not** a varint.
 
+The TOC envelope is **not extensible**: a reader must reject trailing bytes
+after the declared entries. Evolution happens through:
+
+* `toc_flags` bits `32..63` (optional, ignored by older readers),
+* new property pids (unknown pids below `0x8000` are skipped),
+* the nested `EXTRA` field (§8.8).
+
 ### 8.2 `toc_flags`
 
 | Bit | Name              | Meaning |
@@ -358,6 +435,13 @@ bytes  params
 * `name_len` and `params_len` are at most 1 MiB.
 * An unknown `codec_id` in the table is allowed; it is an error only when the
   codec is actually used.
+
+Codec parameters (`lanes`, `scale_bits`, window, ...) are carried **only** in
+`params` of the TOC codec table. The compressed payload's own header
+(`LzHeader`) does **not** duplicate them. A reader must take the parameters
+from the codec table; when the table has no entry for the codec it uses the
+DGLZ v1 defaults. If the parameters and the payload disagree, the codec
+reports an error.
 
 ### 8.4 Entry record
 
@@ -490,6 +574,10 @@ repeat count times:
 
 Unknown keys are skipped.
 
+`COMPRESSION_MODE` is a UTF-8 text value (`fast` or `max`) rather than an
+enum: META is ancillary metadata a reader may skip entirely, and a
+human-readable string stays self-describing in diagnostics and logs.
+
 ---
 
 ## 11. Codec registry
@@ -498,12 +586,15 @@ Unknown keys are skipped.
 |--------------|---------|
 | `0x00`       | `STORE` — payload as-is. For a block `compressed_size == uncompressed_size` and `BLKF_COMPRESSED = 0`; for a chunk `CHF_COMPRESSED = 0`. |
 | `0x01..0x0F` | reserved for CPU codecs |
-| `0x10`       | `DGLZ` — LZ + rANS v1 (specified by the codec module) |
+| `0x10`       | `DGLZ` — LZ + rANS v1 (specified by the codec module); parameters come from the TOC codec table (§8.3) |
 | `0x11..0x1F` | CPU entropy codecs |
 | `0x20..0x2F` | GPU codecs |
 | `0x30..0x3F` | experimental |
 
 Codec ids are never reused for a different meaning.
+
+The `codec_id` field is `u16` in the container, but only `0x00..0xFF` are
+assigned today. Ids above `0xFF` are **reserved** until the codec API widens.
 
 ---
 
@@ -532,8 +623,22 @@ Coverage:
 | 3 | BLAKE3-64 (first 8 bytes) |
 | 4 | BLAKE3-32 |
 
-A v1 writer uses `0` or `1`, `1` by default. An unknown `checksum_alg` does not
-prevent decompression: the check is skipped with a warning.
+A v1 writer uses `0` or `1`, `1` by default.
+
+`checksum_alg` values `2..4` (XXH3-64, BLAKE3-64, BLAKE3-32) and `FILE_HASH`
+algorithms other than `1` are **reserved, not implemented in v1**. When
+`BLKF_CHECKSUM` is set with an algorithm the reader cannot verify, it skips the
+check but must signal that outward (the reference reader sets
+`BlockInfo::checksum_supported = false`; the CLI prints a warning). An unknown
+`checksum_alg` never prevents decompression.
+
+### 12.1 Verification levels by command
+
+| Command (`dgm`) | What is verified |
+|-----------------|------------------|
+| `l` (list) | structures only: header/footer CRC, chunk framing and CRC, TOC/BLKX/META/PATHX syntax, offsets and bounds. Payloads are not verified. |
+| `t` (test) | everything: structures plus block payload checksums and every decodable payload. |
+| `x` (extract) | blocks are verified as they are extracted. |
 
 ---
 
