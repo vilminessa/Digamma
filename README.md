@@ -9,17 +9,22 @@ and archives use the `.v6` extension.
 
 ## What works
 
-- **Commands**: `a` add, `x` extract, `e` extract-flat, `l` list, `t` test
-  integrity, `i` info, `h` help. `u` and `d` are parsed but not implemented.
+- **Commands**: `a` create or replace, `x` extract, `e` extract-flat, `l` list,
+  `t` test integrity, `i` info, `h` help. `u` and `d` are parsed but not
+  implemented.
 - **Container**: the block-based `.v6` format (see [docs/FORMAT.md](docs/FORMAT.md)),
   with an authoritative footer, TOC/BLKX tail chunks, CRC32C integrity and a
   versioning policy (`format_version` family + `min_reader_version`).
 - **Compression**: DGLZ, an LZ layer entropy-coded with interleaved rANS lanes
-  (see [docs/DGLZ.md](docs/DGLZ.md)); solid blocks, per-block codec ids,
-  STORE fallback. `-mx=0..9` selects store/fast/max presets.
+  (see [docs/DGLZ.md](docs/DGLZ.md)), plus the second-generation DGLZ2 codec
+  (id `0x11`, see [docs/DGLZ2.md](docs/DGLZ2.md)); solid blocks, per-block codec
+  ids, STORE fallback. `-mx=0..9` selects store/fast/max presets. The CLI still
+  writes only DGLZ v1: `--codec` is rejected.
 - **Extraction**: safe path validation (no escapes from the output directory),
   overwrite modes (`ask`, `all`, `skip`, `rename`, `rename-new`, `none`),
-  atomic file publication, include/exclude wildcards, mtime restoration.
+  atomic file publication, include/exclude wildcards, mtime restoration. Hard
+  links and symbolic links are not extracted: `x`/`e` report
+  `kUnsupportedEntry`.
 - **CLI**: UTF-8 arguments, JSON output documents (`--json`), progress modes
   (`auto`, `bar`, `plain`, `none`, `json`), cancellation with Ctrl+C. The full
   contract is [docs/CLI.md](docs/CLI.md).
@@ -31,8 +36,10 @@ and archives use the `.v6` extension.
 
 - CMake >= 3.28
 - A C++20 compiler: MSVC (primary), GCC or Clang
-- Optional: CUDA 12.x for the CUDA backend (`DIGAMMA_WITH_CUDA=ON`; the GPU
-  backend itself is not implemented yet, the option wires the build only)
+- Optional: CUDA 12.x for the CUDA backend (`DIGAMMA_WITH_CUDA=ON`). The CUDA
+  resource backend is wired in and the rANS kernels are implemented and covered
+  by tests, but they are not connected to CLI decoding yet; NVML and power
+  limits are absent.
 
 ## Building
 
@@ -58,7 +65,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 Useful CMake options: `DIGAMMA_BUILD_TESTS` (default ON),
-`DIGAMMA_WITH_CUDA` (default OFF), `DIGAMMA_WARNINGS_AS_ERRORS` (default OFF).
+`DIGAMMA_BUILD_FUZZ` (default OFF), `DIGAMMA_WITH_CUDA` (default OFF),
+`DIGAMMA_WARNINGS_AS_ERRORS` (default OFF).
 
 CI (GitHub Actions) builds and tests on Windows/MSVC. A Linux job with
 GCC + ASan/UBSan runs as **best effort** (`continue-on-error`) until the Linux
@@ -69,7 +77,7 @@ build is verified end to end; Windows is the supported platform today.
 ```text
 dgm <command> [<archive>] [<items>...] [<switches>...]
 
-dgm a archive.v6 files...      add files or directories
+dgm a archive.v6 files...      create or replace archive from files or directories
 dgm x archive.v6 [patterns...]  extract with full paths
 dgm e archive.v6 [patterns...]  extract without paths
 dgm l archive.v6 [patterns...]  list contents
@@ -85,20 +93,22 @@ switches, JSON schemas and the exact behaviour.
 ## Layout
 
 ```text
-include/digamma/   public headers (util, fs, format, codec, core, status)
+include/digamma/   public headers (util, fs, format, codec, core, cuda, status)
 src/util/          byte IO, varint, CRC32C, hex
 src/fs/            UTF-8 paths, safe path checks, walk, file IO
 src/format/        .v6 container: header, footer, chunks, TOC, BLKX
 src/codec/lz/      LZ match finder, parser, token streams
 src/codec/rans/    interleaved rANS entropy coder
-src/codec/dglz/    LZ + rANS assembly, codec registry
+src/codec/dglz/    LZ + rANS assembly (DGLZ v1)
+src/codec/dglz2/   second-generation codec (DGLZ2, id 0x11)
 src/core/          archive pipeline (create/list/extract/test/inspect),
-                   policies, progress, cancellation, resources
+                   codec registry, policies, progress, cancellation, resources
 src/cli/           dgm executable, argument parser, output
-src/cuda/          optional CUDA backend (placeholder)
-tests/             unit, round-trip, CLI integration (fuzz is reserved)
+src/cuda/          optional CUDA backend (rANS kernels, resources)
+tests/             unit, round-trip, CLI integration
+tests/fuzz/        decoder fuzz harnesses (DIGAMMA_BUILD_FUZZ)
 bench/             benchmark harness and corpora
-docs/              FORMAT, DGLZ, CLI, ARCHITECTURE, ADRs
+docs/              FORMAT, DGLZ, DGLZ2, RANS, LZ, CLI, ARCHITECTURE, ADRs
 ```
 
 Every `src/*` subdirectory owns its `CMakeLists.txt` and declares an OBJECT
@@ -108,6 +118,9 @@ library, so layers can be developed in parallel.
 
 - [docs/FORMAT.md](docs/FORMAT.md) - `.v6` container specification
 - [docs/DGLZ.md](docs/DGLZ.md) - DGLZ block codec specification
+- [docs/DGLZ2.md](docs/DGLZ2.md) - DGLZ2 block codec specification
+- [docs/RANS.md](docs/RANS.md) - rANS entropy layer specification
+- [docs/LZ.md](docs/LZ.md) - LZ token layer specification
 - [docs/CLI.md](docs/CLI.md) - CLI grammar, options, exit codes, JSON documents
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - layers, dependency rules, data flow
 - [docs/adr/](docs/adr) - architecture decision records

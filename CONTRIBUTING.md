@@ -34,6 +34,9 @@ Before opening a pull request, at least:
 
 Run a subset with `ctest --test-dir build/msvc-debug -R <regex>`.
 
+Fuzz harnesses (`tests/fuzz/`) are off by default; build them with
+`-DDIGAMMA_BUILD_FUZZ=ON` (see `tests/fuzz/README.md`).
+
 ### Build directories per agent/branch
 
 Presets write to `build/<presetName>`, which is shared by everyone using the
@@ -54,8 +57,12 @@ gitignored too.
 ## Code style
 
 - C++20, formatted with the repository `.clang-format`
-  (`clang-format -i <file>`); `.editorconfig` covers whitespace and line endings
-  (LF, 4-space indent, 120 columns for C++, 2 for YAML/JSON).
+  (`clang-format -i <file>`), which sets the 120-column limit
+  (`ColumnLimit: 120`); `.editorconfig` covers whitespace and line endings
+  (LF, 4-space indent, 2-space indent for YAML/JSON).
+- Language policy: English for the container and CLI specifications, the CLI
+  output, `README.md` and ADRs; Russian for the codec specifications
+  (`docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`, `docs/LZ.md`).
 - Follow the surrounding code: `[[nodiscard]]` on fallible returns, `Result`
   / status types instead of exceptions across API boundaries, no raw owning
   pointers, explicit little-endian serialisation.
@@ -69,11 +76,12 @@ Architecture-level decisions (layering, format policy, codec choice,
 dependency policy) are recorded as ADRs in `docs/adr/`. Read
 [ADR 0001](docs/adr/0001-record-architecture-decisions.md) for the process:
 one decision per file, immutable once accepted, superseded rather than edited.
-Normative format and codec rules belong in `docs/FORMAT.md` and
-`docs/DGLZ.md`, not in an ADR.
+Normative format and codec rules belong in `docs/FORMAT.md`, `docs/DGLZ.md`
+(v1), `docs/DGLZ2.md` (v2), `docs/RANS.md` and `docs/LZ.md`, not in an ADR.
 
 If your change alters documented behaviour, update the matching document
-(`docs/FORMAT.md`, `docs/DGLZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`).
+(`docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
+`docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`).
 
 ## Changelog
 
