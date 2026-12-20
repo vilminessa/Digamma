@@ -9,3 +9,15 @@ target_link_libraries(digamma_cli_options_test PRIVATE digamma_core digamma_cli 
 digamma_set_warnings(digamma_cli_options_test)
 
 add_test(NAME unit.cli_options COMMAND digamma_cli_options_test)
+
+add_executable(digamma_cli_output_test cli_output_test.cpp)
+target_link_libraries(digamma_cli_output_test PRIVATE digamma_core digamma_cli digamma_test_support)
+digamma_set_warnings(digamma_cli_output_test)
+
+add_test(NAME unit.cli_output COMMAND digamma_cli_output_test)
+
+add_executable(digamma_cli_run_test cli_run_test.cpp)
+target_link_libraries(digamma_cli_run_test PRIVATE digamma_core digamma_cli digamma_test_support)
+digamma_set_warnings(digamma_cli_run_test)
+
+add_test(NAME unit.cli_run COMMAND digamma_cli_run_test)

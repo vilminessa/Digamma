@@ -1,28 +1,31 @@
 #include <cstddef>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
 
+#include "../fs/temp_dir.hpp"
 #include "args.hpp"
-#include "output.hpp"
 #include "test.hpp"
 
 using digamma::cli::CommandKind;
-using digamma::cli::JsonWriter;
 using digamma::cli::OverwriteMode;
 using digamma::cli::ParseError;
 using digamma::cli::ParseResult;
 using digamma::cli::ProgressMode;
+using digamma::test::TempDir;
 
 namespace {
 
 ParseResult parse_args(std::initializer_list<const char*> args) {
-    std::vector<const char*> argv(args);
-    return digamma::cli::parse(static_cast<int>(argv.size()), argv.data());
+    std::vector<std::string> argv;
+    argv.reserve(args.size());
+    for (const char* arg : args) {
+        argv.emplace_back(arg);
+    }
+    return digamma::cli::parse(argv);
 }
 
 std::string join(const std::vector<std::string>& values, std::string_view separator) {
@@ -36,23 +39,9 @@ std::string join(const std::vector<std::string>& values, std::string_view separa
     return text;
 }
 
-std::vector<std::string> split(std::string_view text, char separator) {
-    std::vector<std::string> parts;
-    std::size_t start = 0;
-    while (true) {
-        const std::size_t position = text.find(separator, start);
-        if (position == std::string_view::npos) {
-            parts.emplace_back(text.substr(start));
-            return parts;
-        }
-        parts.emplace_back(text.substr(start, position - start));
-        start = position + 1;
-    }
-}
-
 }  // namespace
 
-// --- argument parsing -------------------------------------------------------
+// --- basic switches ---------------------------------------------------------
 
 TEST(stdin_and_stdout_switches) {
     const ParseResult result = parse_args({"dgm", "a", "-si", "-so", "archive.v6"});
@@ -69,16 +58,13 @@ TEST(multithread_auto) {
 }
 
 TEST(multithread_count) {
-    const ParseResult result = parse_args({"dgm", "a", "-mmt=4", "archive.v6"});
-    REQUIRE(result.ok());
-    REQUIRE(result.args.options.threads.has_value());
-    REQUIRE_EQ(result.args.options.threads.value(), 4);
-}
+    const ParseResult short_form = parse_args({"dgm", "a", "-mmt=4", "archive.v6"});
+    REQUIRE(short_form.ok());
+    REQUIRE_EQ(short_form.args.options.threads.value(), 4);
 
-TEST(threads_long_option) {
-    const ParseResult result = parse_args({"dgm", "a", "--threads=8", "archive.v6"});
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.options.threads.value(), 8);
+    const ParseResult long_form = parse_args({"dgm", "a", "--threads=8", "archive.v6"});
+    REQUIRE(long_form.ok());
+    REQUIRE_EQ(long_form.args.options.threads.value(), 8);
 }
 
 TEST(threads_invalid) {
@@ -93,10 +79,22 @@ TEST(yes_sets_overwrite_all) {
     REQUIRE_EQ(result.args.options.overwrite, OverwriteMode::kAll);
 }
 
-TEST(overwrite_long_option) {
-    const ParseResult result = parse_args({"dgm", "x", "--overwrite=skip", "archive.v6"});
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.options.overwrite, OverwriteMode::kSkip);
+TEST(overwrite_modes) {
+    struct Case {
+        const char* value;
+        OverwriteMode mode;
+    };
+    constexpr Case cases[] = {
+        {"all", OverwriteMode::kAll},         {"skip", OverwriteMode::kSkip},
+        {"rename", OverwriteMode::kRename},   {"rename-new", OverwriteMode::kRenameNew},
+        {"none", OverwriteMode::kNone},       {"ask", OverwriteMode::kAsk},
+    };
+    for (const Case& item : cases) {
+        const std::string token = std::string("--overwrite=") + item.value;
+        const ParseResult result = parse_args({"dgm", "x", token.c_str(), "archive.v6"});
+        REQUIRE(result.ok());
+        REQUIRE_EQ(result.args.options.overwrite, item.mode);
+    }
 }
 
 TEST(overwrite_invalid_mode) {
@@ -105,16 +103,28 @@ TEST(overwrite_invalid_mode) {
     REQUIRE_EQ(result.error, ParseError::kInvalidValue);
 }
 
-TEST(exclude_with_space_and_bang_match) {
-    const ParseResult spaced = parse_args({"dgm", "a", "-x", "*.tmp", "archive.v6"});
-    REQUIRE(spaced.ok());
-    REQUIRE_EQ(spaced.args.options.excludes.size(), std::size_t{1});
-    REQUIRE_EQ(spaced.args.options.excludes.front(), std::string("*.tmp"));
+// --- filters ----------------------------------------------------------------
+
+TEST(exclude_value_forms_are_equivalent) {
+    const ParseResult separated = parse_args({"dgm", "a", "-x", "*.tmp", "archive.v6"});
+    REQUIRE(separated.ok());
+    REQUIRE_EQ(separated.args.options.excludes.front(), std::string("*.tmp"));
 
     const ParseResult bang = parse_args({"dgm", "a", "-x!*.tmp", "archive.v6"});
     REQUIRE(bang.ok());
-    REQUIRE_EQ(bang.args.options.excludes.size(), std::size_t{1});
     REQUIRE_EQ(bang.args.options.excludes.front(), std::string("*.tmp"));
+
+    const ParseResult equals = parse_args({"dgm", "a", "-x=*.tmp", "archive.v6"});
+    REQUIRE(equals.ok());
+    REQUIRE_EQ(equals.args.options.excludes.front(), std::string("*.tmp"));
+
+    const ParseResult long_separated = parse_args({"dgm", "a", "--exclude", "*.tmp", "archive.v6"});
+    REQUIRE(long_separated.ok());
+    REQUIRE_EQ(long_separated.args.options.excludes.front(), std::string("*.tmp"));
+
+    const ParseResult long_equals = parse_args({"dgm", "a", "--exclude=*.tmp", "archive.v6"});
+    REQUIRE(long_equals.ok());
+    REQUIRE_EQ(long_equals.args.options.excludes.front(), std::string("*.tmp"));
 }
 
 TEST(exclude_repeated) {
@@ -133,6 +143,17 @@ TEST(include_repeated) {
     REQUIRE_EQ(join(result.args.options.includes, ","), std::string("*.cpp,*.h,*.md"));
 }
 
+TEST(empty_patterns_are_rejected) {
+    const char* const bad[] = {"-x!", "--exclude=", "-i!", "--include="};
+    for (const char* token : bad) {
+        const ParseResult result = parse_args({"dgm", "a", token, "archive.v6"});
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+}
+
+// --- counters, output modes -------------------------------------------------
+
 TEST(verbose_and_quiet_counters) {
     const ParseResult verbose = parse_args({"dgm", "a", "-v", "-v", "archive.v6"});
     REQUIRE(verbose.ok());
@@ -141,6 +162,11 @@ TEST(verbose_and_quiet_counters) {
     const ParseResult quiet = parse_args({"dgm", "a", "-q", "--quiet", "archive.v6"});
     REQUIRE(quiet.ok());
     REQUIRE_EQ(quiet.args.options.quiet, 2);
+
+    const ParseResult both = parse_args({"dgm", "a", "-q", "-v", "archive.v6"});
+    REQUIRE(both.ok());
+    REQUIRE_EQ(both.args.options.quiet, 1);
+    REQUIRE_EQ(both.args.options.verbose, 1);
 }
 
 TEST(json_flag) {
@@ -150,9 +176,20 @@ TEST(json_flag) {
 }
 
 TEST(progress_modes) {
-    const ParseResult json = parse_args({"dgm", "a", "--progress=json", "archive.v6"});
-    REQUIRE(json.ok());
-    REQUIRE_EQ(json.args.options.progress, ProgressMode::kJson);
+    struct Case {
+        const char* token;
+        ProgressMode mode;
+    };
+    constexpr Case cases[] = {
+        {"--progress=auto", ProgressMode::kAuto},   {"--progress=bar", ProgressMode::kBar},
+        {"--progress=plain", ProgressMode::kPlain}, {"--progress=none", ProgressMode::kNone},
+        {"--progress=json", ProgressMode::kJson},
+    };
+    for (const Case& item : cases) {
+        const ParseResult result = parse_args({"dgm", "a", item.token, "archive.v6"});
+        REQUIRE(result.ok());
+        REQUIRE_EQ(result.args.options.progress, item.mode);
+    }
 
     const ParseResult disabled = parse_args({"dgm", "a", "-bd", "archive.v6"});
     REQUIRE(disabled.ok());
@@ -173,94 +210,69 @@ TEST(dry_run_and_codec) {
     REQUIRE_EQ(result.args.options.codec.value(), std::string("lzma"));
 }
 
-TEST(password_short) {
-    const ParseResult result = parse_args({"dgm", "x", "-psecret", "archive.v6"});
-    REQUIRE(result.ok());
-    REQUIRE(result.args.options.password.has_value());
-    REQUIRE_EQ(result.args.options.password.value(), std::string("secret"));
+// --- password ---------------------------------------------------------------
+
+TEST(password_forms) {
+    const ParseResult attached = parse_args({"dgm", "x", "-psecret", "archive.v6"});
+    REQUIRE(attached.ok());
+    REQUIRE_EQ(attached.args.options.password.value(), std::string("secret"));
+
+    const ParseResult equals = parse_args({"dgm", "x", "-p=secret", "archive.v6"});
+    REQUIRE(equals.ok());
+    REQUIRE_EQ(equals.args.options.password.value(), std::string("secret"));
+
+    const ParseResult prompt = parse_args({"dgm", "x", "-p", "archive.v6"});
+    REQUIRE(prompt.ok());
+    REQUIRE(prompt.args.options.password.has_value());
+    REQUIRE(prompt.args.options.password->empty());
+
+    const ParseResult long_form = parse_args({"dgm", "x", "--password=hunter2", "archive.v6"});
+    REQUIRE(long_form.ok());
+    REQUIRE_EQ(long_form.args.options.password.value(), std::string("hunter2"));
 }
 
-TEST(password_prompt) {
-    const ParseResult result = parse_args({"dgm", "x", "-p", "archive.v6"});
-    REQUIRE(result.ok());
-    REQUIRE(result.args.options.password.has_value());
-    REQUIRE(result.args.options.password->empty());
-}
+// --- value forms ------------------------------------------------------------
 
-TEST(password_long) {
-    const ParseResult result = parse_args({"dgm", "x", "--password=hunter2", "archive.v6"});
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.options.password.value(), std::string("hunter2"));
-}
-
-TEST(no_auto_extension_flag) {
-    const ParseResult result =
-        parse_args({"dgm", "a", "--no-auto-ext", "digamma_missing_archive_9f3a"});
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.operands.front(), std::string("digamma_missing_archive_9f3a"));
-}
-
-TEST(double_dash_ends_options) {
-    const ParseResult result = parse_args({"dgm", "a", "--", "archive.v6", "-mx=9"});
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.operands.size(), std::size_t{2});
-    REQUIRE_EQ(result.args.operands[0], std::string("archive.v6"));
-    REQUIRE_EQ(result.args.operands[1], std::string("-mx=9"));
-    REQUIRE(!result.args.options.level.has_value());
-}
-
-TEST(list_file) {
-    const std::filesystem::path path =
-        std::filesystem::temp_directory_path() / "digamma_cli_list_9f3a.txt";
-    {
-        std::ofstream stream(path, std::ios::binary);
-        REQUIRE(static_cast<bool>(stream));
-        stream << "archive.v6\nfile.txt\n";
+TEST(output_directory_forms) {
+    for (const char* token : {"-oout", "-o=out"}) {
+        const ParseResult result = parse_args({"dgm", "x", token, "archive.v6"});
+        REQUIRE(result.ok());
+        REQUIRE_EQ(result.args.options.output_dir.value(), std::string("out"));
     }
 
-    const std::string token = "@" + path.string();
-    const ParseResult result = parse_args({"dgm", "a", token.c_str()});
-
-    std::error_code error;
-    std::filesystem::remove(path, error);
-
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.operands.size(), std::size_t{2});
-    REQUIRE_EQ(result.args.operands[0], std::string("archive.v6"));
-    REQUIRE_EQ(result.args.operands[1], std::string("file.txt"));
+    const ParseResult separated = parse_args({"dgm", "x", "-o", "out", "archive.v6"});
+    REQUIRE(separated.ok());
+    REQUIRE_EQ(separated.args.options.output_dir.value(), std::string("out"));
 }
 
-TEST(list_file_missing) {
-    const ParseResult result = parse_args({"dgm", "a", "@digamma_missing_list_9f3a.txt"});
-    REQUIRE(!result.ok());
-    REQUIRE_EQ(result.error, ParseError::kListFile);
-}
-
-TEST(auto_extension) {
-    REQUIRE_EQ(digamma::cli::apply_auto_extension("digamma_missing_archive_9f3a"),
-               std::string("digamma_missing_archive_9f3a.v6"));
-    REQUIRE_EQ(digamma::cli::apply_auto_extension("archive.v6"), std::string("archive.v6"));
-
-    const std::filesystem::path path =
-        std::filesystem::temp_directory_path() / "digamma_cli_noext_9f3a";
-    {
-        std::ofstream stream(path, std::ios::binary);
-        REQUIRE(static_cast<bool>(stream));
-        stream << "data";
+TEST(compression_level_forms) {
+    for (const char* token : {"-mx=9", "-mx9"}) {
+        const ParseResult result = parse_args({"dgm", "a", token, "archive.v6"});
+        REQUIRE(result.ok());
+        REQUIRE_EQ(result.args.options.level.value(), 9);
     }
 
-    const std::string kept = digamma::cli::apply_auto_extension(path.string());
-
-    std::error_code error;
-    std::filesystem::remove(path, error);
-
-    REQUIRE_EQ(kept, path.string());
+    const ParseResult missing = parse_args({"dgm", "a", "-mx", "archive.v6"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
 }
 
-TEST(parse_applies_auto_extension) {
-    const ParseResult result = parse_args({"dgm", "a", "digamma_missing_archive_9f3a"});
-    REQUIRE(result.ok());
-    REQUIRE_EQ(result.args.operands.front(), std::string("digamma_missing_archive_9f3a.v6"));
+TEST(single_dash_long_names_are_not_short_prefixes) {
+    // -overwrite is the long option, never "-o verwrite".
+    const ParseResult overwrite = parse_args({"dgm", "x", "-overwrite=skip", "archive.v6"});
+    REQUIRE(overwrite.ok());
+    REQUIRE_EQ(overwrite.args.options.overwrite, OverwriteMode::kSkip);
+    REQUIRE(!overwrite.args.options.output_dir.has_value());
+
+    const ParseResult missing_value = parse_args({"dgm", "x", "-overwrite", "archive.v6"});
+    REQUIRE(!missing_value.ok());
+    REQUIRE_EQ(missing_value.error, ParseError::kMissingValue);
+    REQUIRE(!missing_value.args.options.output_dir.has_value());
+
+    // -password is the long option, never "-p assword".
+    const ParseResult password = parse_args({"dgm", "x", "-password=secret", "archive.v6"});
+    REQUIRE(password.ok());
+    REQUIRE_EQ(password.args.options.password.value(), std::string("secret"));
 }
 
 TEST(info_needs_no_archive) {
@@ -276,81 +288,123 @@ TEST(unknown_option_still_fails) {
     REQUIRE_EQ(result.error, ParseError::kUnknownOption);
 }
 
-// --- output helpers ---------------------------------------------------------
+// --- command position, `--`, list files -------------------------------------
 
-TEST(json_writer_escapes_strings) {
-    JsonWriter writer;
-    writer.value("quote \" backslash \\ newline \n tab \t control \x01 end");
-    REQUIRE_EQ(writer.str(),
-               std::string("\"quote \\\" backslash \\\\ newline \\u000a tab \\u0009 control \\u0001 end\""));
+TEST(h_is_help_only_in_command_position) {
+    const ParseResult help = parse_args({"dgm", "h"});
+    REQUIRE(help.ok());
+    REQUIRE(help.args.show_help);
+
+    const ParseResult operand = parse_args({"dgm", "a", "archive.v6", "h"});
+    REQUIRE(operand.ok());
+    REQUIRE(!operand.args.show_help);
+    REQUIRE_EQ(operand.args.operands.size(), std::size_t{2});
+    REQUIRE_EQ(operand.args.operands[1], std::string("h"));
+
+    const ParseResult after_command = parse_args({"dgm", "a", "archive.v6", "help"});
+    REQUIRE(after_command.ok());
+    REQUIRE(!after_command.args.show_help);
+    REQUIRE_EQ(after_command.args.operands[0], std::string("archive.v6"));
+    REQUIRE_EQ(after_command.args.operands[1], std::string("help"));
 }
 
-TEST(json_writer_passes_utf8) {
-    JsonWriter writer;
-    writer.value("привет");
-    REQUIRE_EQ(writer.str(), std::string("\"привет\""));
+TEST(double_dash_ends_options) {
+    const ParseResult result = parse_args({"dgm", "a", "--", "archive.v6", "-mx=9"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.operands.size(), std::size_t{2});
+    REQUIRE_EQ(result.args.operands[0], std::string("archive.v6"));
+    REQUIRE_EQ(result.args.operands[1], std::string("-mx=9"));
+    REQUIRE(!result.args.options.level.has_value());
 }
 
-TEST(json_writer_nested_object) {
-    JsonWriter writer;
-    writer.begin_object();
-    writer.key("schema").value("dgm.list/1");
-    writer.key("files").begin_array().value("a.v6").value("b.txt").end_array();
-    writer.key("count").value(2);
-    writer.key("ok").value(true);
-    writer.key("missing").null_value();
-    writer.end_object();
-    REQUIRE_EQ(writer.str(),
-               std::string("{\"schema\":\"dgm.list/1\",\"files\":[\"a.v6\",\"b.txt\"],"
-                           "\"count\":2,\"ok\":true,\"missing\":null}"));
+TEST(double_dash_still_selects_the_command) {
+    const ParseResult result = parse_args({"dgm", "--", "a", "archive.v6"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.command, CommandKind::kAdd);
+    REQUIRE_EQ(result.args.operands.size(), std::size_t{1});
+
+    const ParseResult help = parse_args({"dgm", "--", "h"});
+    REQUIRE(help.ok());
+    REQUIRE(help.args.show_help);
 }
 
-TEST(json_writer_array_of_objects) {
-    JsonWriter writer;
-    writer.begin_array();
-    writer.begin_object().key("n").value(1).end_object();
-    writer.begin_object().key("n").value(2).end_object();
-    writer.end_array();
-    REQUIRE_EQ(writer.str(), std::string("[{\"n\":1},{\"n\":2}]"));
+TEST(list_file_operands_and_forced_operands) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "list.txt", "archive.v6\n-mx=9\nh\n");
+
+    const std::string token = "@" + temp.utf8() + "/list.txt";
+    const ParseResult result = parse_args({"dgm", "a", token.c_str()});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.operands.size(), std::size_t{3});
+    REQUIRE_EQ(result.args.operands[0], std::string("archive.v6"));
+    // Lines of a list file are always operands, never options or commands.
+    REQUIRE_EQ(result.args.operands[1], std::string("-mx=9"));
+    REQUIRE_EQ(result.args.operands[2], std::string("h"));
+    REQUIRE(!result.args.options.level.has_value());
+    REQUIRE(!result.args.show_help);
 }
 
-TEST(json_writer_empty_containers) {
-    JsonWriter object;
-    object.begin_object().end_object();
-    REQUIRE_EQ(object.str(), std::string("{}"));
+TEST(list_file_is_not_expanded_in_option_values) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "patterns.txt", "*.tmp\n*.log\n");
 
-    JsonWriter array;
-    array.begin_array().end_array();
-    REQUIRE_EQ(array.str(), std::string("[]"));
+    const std::string token = "@" + temp.utf8() + "/patterns.txt";
+    const ParseResult result = parse_args({"dgm", "a", "-x", token.c_str(), "archive.v6"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.options.excludes.size(), std::size_t{1});
+    REQUIRE_EQ(result.args.options.excludes.front(), token);
 }
 
-TEST(json_schema_id) {
-    REQUIRE_EQ(digamma::cli::schema_id("add"), std::string("dgm.add/1"));
+TEST(list_file_after_double_dash_is_literal) {
+    const ParseResult result = parse_args({"dgm", "a", "archive.v6", "--", "@not-a-list"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.operands.size(), std::size_t{2});
+    REQUIRE_EQ(result.args.operands[1], std::string("@not-a-list"));
 }
 
-TEST(error_and_warning_format) {
-    REQUIRE_EQ(digamma::cli::format_error("boom"), std::string("dgm: error: boom"));
-    REQUIRE_EQ(digamma::cli::format_warning("careful"), std::string("dgm: warning: careful"));
+TEST(at_escape_yields_a_literal_operand) {
+    const ParseResult result = parse_args({"dgm", "a", "archive.v6", "@@name"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.operands.size(), std::size_t{2});
+    REQUIRE_EQ(result.args.operands[1], std::string("@name"));
 }
 
-TEST(listing_table) {
-    const std::string table = digamma::cli::format_listing_table(
-        {{"2026-01-02", "12:34:56", "A", "10", "8", "file.txt"}},
-        {"", "", "", "10", "8", "1 file"});
-    const std::vector<std::string> lines = split(table, '\n');
-    REQUIRE_EQ(lines.size(), std::size_t{4});
-    REQUIRE_EQ(lines[0].substr(0, 4), std::string("Date"));
-    REQUIRE(lines[0].find("Compressed") != std::string::npos);
-    REQUIRE(lines[1].find("file.txt") != std::string::npos);
-    REQUIRE(lines[2].find("---") != std::string::npos);
-    REQUIRE(lines[3].find("1 file") != std::string::npos);
-    // Size is right aligned, so the row and the totals line up.
-    REQUIRE_EQ(lines[1].find("10"), lines[3].find("10"));
+TEST(list_file_missing) {
+    const ParseResult result = parse_args({"dgm", "a", "@digamma_missing_list_9f3a.txt"});
+    REQUIRE(!result.ok());
+    REQUIRE_EQ(result.error, ParseError::kListFile);
 }
 
-TEST(listing_table_without_rows) {
-    const std::string table = digamma::cli::format_listing_table({});
-    const std::vector<std::string> lines = split(table, '\n');
-    REQUIRE_EQ(lines.size(), std::size_t{1});
-    REQUIRE_EQ(lines[0].substr(0, 4), std::string("Date"));
+// --- UTF-8 and auto extension ------------------------------------------------
+
+TEST(utf8_arguments_round_trip) {
+    const ParseResult result =
+        parse_args({"dgm", "a", "архив.v6", "файл.txt", "-x", "временные/*.tmp"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.operands.size(), std::size_t{2});
+    REQUIRE_EQ(result.args.operands[0], std::string("архив.v6"));
+    REQUIRE_EQ(result.args.operands[1], std::string("файл.txt"));
+    REQUIRE_EQ(result.args.options.excludes.front(), std::string("временные/*.tmp"));
+}
+
+TEST(auto_extension) {
+    REQUIRE_EQ(digamma::cli::apply_auto_extension("digamma_missing_archive_9f3a"),
+               std::string("digamma_missing_archive_9f3a.v6"));
+    REQUIRE_EQ(digamma::cli::apply_auto_extension("archive.v6"), std::string("archive.v6"));
+
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "noext", "data");
+    const std::string existing = temp.utf8() + "/noext";
+    REQUIRE_EQ(digamma::cli::apply_auto_extension(existing), existing);
+}
+
+TEST(parse_applies_auto_extension) {
+    const ParseResult result = parse_args({"dgm", "a", "digamma_missing_archive_9f3a"});
+    REQUIRE(result.ok());
+    REQUIRE_EQ(result.args.operands.front(), std::string("digamma_missing_archive_9f3a.v6"));
+
+    const ParseResult disabled =
+        parse_args({"dgm", "a", "--no-auto-ext", "digamma_missing_archive_9f3a"});
+    REQUIRE(disabled.ok());
+    REQUIRE_EQ(disabled.args.operands.front(), std::string("digamma_missing_archive_9f3a"));
 }

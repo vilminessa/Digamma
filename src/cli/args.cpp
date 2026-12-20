@@ -4,14 +4,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iterator>
 #include <ostream>
 #include <sstream>
 #include <string>
-#include <system_error>
 #include <utility>
 #include <vector>
 
+#include "digamma/fs/path.hpp"
 #include "digamma/version.hpp"
 
 namespace digamma::cli {
@@ -121,24 +120,28 @@ std::optional<ProgressMode> parse_progress(std::string_view text) {
     return std::nullopt;
 }
 
-ParseResult make_error(ParseError error, std::string message) {
-    ParseResult result;
+// Builds the error result from the state parsed so far, so flags seen before
+// the error (--help, --json) are not lost.
+ParseResult fail(ParseResult& result, ParseError error, std::string message) {
     result.error = error;
     result.message = std::move(message);
-    return result;
+    return std::move(result);
 }
 
-// One argument after @listfile expansion. Lines coming from a list file are
-// not expanded again, so a self-referencing list cannot loop forever.
-struct Token {
-    std::string text;
-    bool expandable = true;
-};
+// The program speaks UTF-8 internally, but std::filesystem and the CRT want
+// the native encoding, which is UTF-16 on Windows.
+std::filesystem::path native_path(std::string_view utf8) {
+#ifdef _WIN32
+    return std::filesystem::path(digamma::fs::utf8_to_wide(utf8));
+#else
+    return std::filesystem::path(std::string(utf8));
+#endif
+}
 
-bool read_list_file(const std::string& path, std::vector<std::string>& lines, std::string& error) {
-    std::ifstream stream(path, std::ios::binary);
+bool read_list_file(std::string_view path, std::vector<std::string>& lines, std::string& error) {
+    std::ifstream stream(native_path(path), std::ios::binary);
     if (!stream) {
-        error = "cannot open list file '" + path + "'";
+        error = "cannot open list file '" + std::string(path) + "'";
         return false;
     }
 
@@ -159,306 +162,330 @@ bool read_list_file(const std::string& path, std::vector<std::string>& lines, st
     return true;
 }
 
-}  // namespace
+enum class OptionId {
+    kHelp,
+    kVersion,
+    kQuiet,
+    kVerbose,
+    kJson,
+    kYes,
+    kDryRun,
+    kNoAutoExt,
+    kPassword,
+    kOverwrite,
+    kProgress,
+    kThreads,
+    kCodec,
+    kExclude,
+    kInclude,
+    kStdin,
+    kStdout,
+    kDisableProgress,
+    kMultithread,
+    kOutputDir,
+    kLevel,
+};
 
-ParseResult parse(int argc, const char* const* argv) {
-    ParseResult result;
+enum class ValueKind {
+    kNone,      // a plain switch
+    kRequired,  // the option needs a value
+    kOptional,  // the value may be omitted (-p, -mmt)
+};
 
-    std::vector<Token> tokens;
-    tokens.reserve(argc > 0 ? static_cast<std::size_t>(argc - 1) : 0);
-    for (int index = 1; index < argc; ++index) {
-        tokens.push_back(Token{argv[index], true});
-    }
+// How a value can be attached to the option name.
+enum ValueStyle : unsigned {
+    kStyleSeparate = 1u << 0,  // -o DIR, -x PAT, --exclude PAT
+    kStyleEquals = 1u << 1,    // -mx=9, --threads=4
+    kStyleBang = 1u << 2,      // -x!PAT, -i!PAT
+    kStyleAttached = 1u << 3,  // -oDIR, -mx9, -pPASS (one leading '=' is dropped)
+};
 
-    // @listfile: replace the argument with the lines of the file. This runs
-    // before parsing so option values can also come from a list; a `--`
-    // stops the expansion. Lines from a list are not expanded again.
-    {
-        std::size_t index = 0;
-        bool ended = false;
-        while (index < tokens.size()) {
-            if (tokens[index].text == "--") {
-                ended = true;
-                ++index;
-                continue;
-            }
-            if (ended || !tokens[index].expandable || !starts_with(tokens[index].text, "@")) {
-                ++index;
-                continue;
-            }
+struct OptionSpec {
+    std::string_view name;  // canonical spelling, starts with '-'
+    OptionId id;
+    ValueKind value;
+    unsigned styles;        // bitmask of ValueStyle
+};
 
-            std::vector<std::string> lines;
-            std::string error;
-            if (!read_list_file(tokens[index].text.substr(1), lines, error)) {
-                return make_error(ParseError::kListFile, std::move(error));
-            }
+// One row per accepted spelling. Matching is exact-name first, then
+// name+separator; no option ever greedily swallows the rest of another name.
+constexpr OptionSpec kOptions[] = {
+    {"--help", OptionId::kHelp, ValueKind::kNone, 0},
+    {"-h", OptionId::kHelp, ValueKind::kNone, 0},
+    {"--version", OptionId::kVersion, ValueKind::kNone, 0},
+    {"--quiet", OptionId::kQuiet, ValueKind::kNone, 0},
+    {"-q", OptionId::kQuiet, ValueKind::kNone, 0},
+    {"--verbose", OptionId::kVerbose, ValueKind::kNone, 0},
+    {"-v", OptionId::kVerbose, ValueKind::kNone, 0},
+    {"--json", OptionId::kJson, ValueKind::kNone, 0},
+    {"--yes", OptionId::kYes, ValueKind::kNone, 0},
+    {"-y", OptionId::kYes, ValueKind::kNone, 0},
+    {"--dry-run", OptionId::kDryRun, ValueKind::kNone, 0},
+    {"--no-auto-ext", OptionId::kNoAutoExt, ValueKind::kNone, 0},
+    {"--password", OptionId::kPassword, ValueKind::kOptional, kStyleEquals},
+    {"--overwrite", OptionId::kOverwrite, ValueKind::kRequired, kStyleEquals},
+    {"--progress", OptionId::kProgress, ValueKind::kRequired, kStyleEquals},
+    {"--threads", OptionId::kThreads, ValueKind::kRequired, kStyleEquals},
+    {"--codec", OptionId::kCodec, ValueKind::kRequired, kStyleEquals},
+    {"--exclude", OptionId::kExclude, ValueKind::kRequired, kStyleSeparate | kStyleEquals},
+    {"--include", OptionId::kInclude, ValueKind::kRequired, kStyleSeparate | kStyleEquals},
+    {"-si", OptionId::kStdin, ValueKind::kNone, 0},
+    {"-so", OptionId::kStdout, ValueKind::kNone, 0},
+    {"-bd", OptionId::kDisableProgress, ValueKind::kNone, 0},
+    {"-mmt", OptionId::kMultithread, ValueKind::kOptional, kStyleEquals},
+    {"-o", OptionId::kOutputDir, ValueKind::kRequired, kStyleSeparate | kStyleAttached},
+    {"-mx", OptionId::kLevel, ValueKind::kRequired, kStyleEquals | kStyleAttached},
+    {"-x", OptionId::kExclude, ValueKind::kRequired, kStyleSeparate | kStyleBang | kStyleEquals},
+    {"-i", OptionId::kInclude, ValueKind::kRequired, kStyleSeparate | kStyleBang | kStyleEquals},
+    {"-p", OptionId::kPassword, ValueKind::kOptional, kStyleAttached},
+};
 
-            std::vector<Token> replacements;
-            replacements.reserve(lines.size());
-            for (std::string& line : lines) {
-                replacements.push_back(Token{std::move(line), false});
-            }
-            const std::size_t count = replacements.size();
-            tokens.erase(tokens.begin() + static_cast<std::ptrdiff_t>(index));
-            tokens.insert(tokens.begin() + static_cast<std::ptrdiff_t>(index),
-                          std::make_move_iterator(replacements.begin()),
-                          std::make_move_iterator(replacements.end()));
-            index += count;  // the inserted lines are not expanded again
+bool is_long_option_name(std::string_view name) {
+    for (const OptionSpec& spec : kOptions) {
+        if (starts_with(spec.name, "--") && spec.name.substr(2) == name) {
+            return true;
         }
     }
+    return false;
+}
 
+// Turns "-overwrite=skip" into "--overwrite=skip" so single-dash long names
+// can never be misread as "-o verwrite". Short options are unaffected.
+std::string_view normalize_long_alias(std::string_view token, std::string& storage) {
+    if (token.size() < 2 || token.front() != '-' || token[1] == '-') {
+        return token;
+    }
+    const std::size_t separator = token.find_first_of("=!");
+    const std::string_view name =
+        separator == std::string_view::npos ? token.substr(1) : token.substr(1, separator - 1);
+    if (!is_long_option_name(name)) {
+        return token;
+    }
+    storage.assign("--");
+    storage.append(token.substr(1));
+    return storage;
+}
+
+struct OptionMatch {
+    const OptionSpec* spec = nullptr;
+    std::string_view value;
+    bool has_value = false;
+};
+
+OptionMatch match_option(std::string_view token) {
+    for (const OptionSpec& spec : kOptions) {
+        if (token == spec.name) {
+            return {&spec, {}, false};
+        }
+    }
+    for (const OptionSpec& spec : kOptions) {
+        if ((spec.styles & kStyleEquals) != 0 && token.size() > spec.name.size() &&
+            starts_with(token, spec.name) && token[spec.name.size()] == '=') {
+            return {&spec, token.substr(spec.name.size() + 1), true};
+        }
+    }
+    for (const OptionSpec& spec : kOptions) {
+        if ((spec.styles & kStyleBang) != 0 && token.size() > spec.name.size() &&
+            starts_with(token, spec.name) && token[spec.name.size()] == '!') {
+            return {&spec, token.substr(spec.name.size() + 1), true};
+        }
+    }
+    for (const OptionSpec& spec : kOptions) {
+        if ((spec.styles & kStyleAttached) != 0 && token.size() > spec.name.size() &&
+            starts_with(token, spec.name)) {
+            std::string_view value = token.substr(spec.name.size());
+            if (value.front() == '=') {
+                value.remove_prefix(1);
+            }
+            return {&spec, value, true};
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+ParseResult parse(std::span<const std::string> argv) {
+    ParseResult result;
     Options& options = result.args.options;
-    bool options_ended = false;
 
-    for (std::size_t index = 0; index < tokens.size(); ++index) {
-        const std::string& stored = tokens[index].text;
-        const std::string_view token = stored;
+    bool options_ended = false;
+    std::string alias_storage;
+
+    for (std::size_t index = 0; index < argv.size(); ++index) {
+        if (index == 0) {
+            continue;  // program name
+        }
+        const std::string& stored = argv[index];
+        std::string_view token = stored;
 
         if (!options_ended && token == "--") {
             options_ended = true;
             continue;
         }
 
-        if (!options_ended && starts_with(token, "-")) {
-            // Long options.
-            if (token == "--version") {
-                result.args.show_version = true;
-                continue;
+        if (!options_ended && !token.empty() && token.front() == '-') {
+            token = normalize_long_alias(token, alias_storage);
+            const OptionMatch match = match_option(token);
+            if (match.spec == nullptr) {
+                return fail(result, ParseError::kUnknownOption, "unknown option '" + stored + "'");
             }
-            if (token == "--help") {
-                result.args.show_help = true;
-                continue;
-            }
-            if (token == "--quiet") {
-                ++options.quiet;
-                continue;
-            }
-            if (token == "--verbose") {
-                ++options.verbose;
-                continue;
-            }
-            if (token == "--json") {
-                options.json = true;
-                continue;
-            }
-            if (token == "--yes") {
-                options.overwrite = OverwriteMode::kAll;
-                continue;
-            }
-            if (token == "--dry-run") {
-                options.dry_run = true;
-                continue;
-            }
-            if (token == "--no-auto-ext") {
-                options.no_auto_extension = true;
-                continue;
-            }
-            if (token == "--password") {
-                options.password = std::string();
-                continue;
-            }
-            if (starts_with(token, "--password=")) {
-                options.password = std::string(token.substr(11));
-                continue;
-            }
-            if (token == "--overwrite" || starts_with(token, "--overwrite=")) {
-                if (token == "--overwrite") {
-                    return make_error(ParseError::kMissingValue,
-                                      "option '--overwrite' requires a mode, e.g. --overwrite=skip");
+            const OptionSpec& spec = *match.spec;
+
+            std::string_view value = match.value;
+            bool has_value = match.has_value;
+            if (spec.value == ValueKind::kRequired && !has_value) {
+                if ((spec.styles & kStyleSeparate) == 0 || index + 1 >= argv.size()) {
+                    return fail(result, ParseError::kMissingValue,
+                        "option '" + std::string(spec.name) + "' requires a value");
                 }
-                const std::string_view text = token.substr(12);
-                const std::optional<OverwriteMode> mode = parse_overwrite(text);
-                if (!mode.has_value()) {
-                    return make_error(ParseError::kInvalidValue,
-                                      "invalid overwrite mode '" + std::string(text) +
-                                          "' (expected all, skip, rename, rename-new, none or ask)");
-                }
-                options.overwrite = *mode;
-                continue;
-            }
-            if (token == "--progress" || starts_with(token, "--progress=")) {
-                if (token == "--progress") {
-                    return make_error(ParseError::kMissingValue,
-                                      "option '--progress' requires a mode, e.g. --progress=plain");
-                }
-                const std::string_view text = token.substr(11);
-                const std::optional<ProgressMode> mode = parse_progress(text);
-                if (!mode.has_value()) {
-                    return make_error(ParseError::kInvalidValue,
-                                      "invalid progress mode '" + std::string(text) +
-                                          "' (expected auto, bar, plain, none or json)");
-                }
-                options.progress = *mode;
-                continue;
-            }
-            if (token == "--threads" || starts_with(token, "--threads=")) {
-                if (token == "--threads") {
-                    return make_error(ParseError::kMissingValue,
-                                      "option '--threads' requires a value, e.g. --threads=4");
-                }
-                const std::string_view text = token.substr(10);
-                int threads = 0;
-                if (!parse_count(text, threads) || threads < 1) {
-                    return make_error(ParseError::kInvalidValue,
-                                      "invalid thread count '" + std::string(text) + "'");
-                }
-                options.multithread = true;
-                options.threads = threads;
-                continue;
-            }
-            if (token == "--codec" || starts_with(token, "--codec=")) {
-                if (token == "--codec") {
-                    return make_error(ParseError::kMissingValue,
-                                      "option '--codec' requires a name, e.g. --codec=lzma");
-                }
-                const std::string_view text = token.substr(8);
-                if (text.empty()) {
-                    return make_error(ParseError::kInvalidValue, "option '--codec' requires a name");
-                }
-                options.codec = std::string(text);
-                continue;
-            }
-            if (token == "--exclude" || starts_with(token, "--exclude=")) {
-                if (starts_with(token, "--exclude=")) {
-                    options.excludes.emplace_back(token.substr(10));
-                } else if (index + 1 < tokens.size()) {
-                    options.excludes.push_back(tokens[++index].text);
-                } else {
-                    return make_error(ParseError::kMissingValue,
-                                      "option '--exclude' requires a pattern");
-                }
-                continue;
-            }
-            if (token == "--include" || starts_with(token, "--include=")) {
-                if (starts_with(token, "--include=")) {
-                    options.includes.emplace_back(token.substr(10));
-                } else if (index + 1 < tokens.size()) {
-                    options.includes.push_back(tokens[++index].text);
-                } else {
-                    return make_error(ParseError::kMissingValue,
-                                      "option '--include' requires a pattern");
-                }
-                continue;
+                value = argv[++index];
+                has_value = true;
             }
 
-            // Short options.
-            if (token == "-h") {
-                result.args.show_help = true;
-                continue;
-            }
-            if (token == "-si") {
-                options.stdin_data = true;
-                continue;
-            }
-            if (token == "-so") {
-                options.stdout_output = true;
-                continue;
-            }
-            if (token == "-y") {
-                options.overwrite = OverwriteMode::kAll;
-                continue;
-            }
-            if (token == "-q") {
-                ++options.quiet;
-                continue;
-            }
-            if (token == "-v") {
-                ++options.verbose;
-                continue;
-            }
-            if (token == "-bd") {
-                options.progress = ProgressMode::kNone;
-                continue;
-            }
-            if (token == "-mmt" || starts_with(token, "-mmt=")) {
-                if (token == "-mmt") {
+            switch (spec.id) {
+                case OptionId::kHelp:
+                    result.args.show_help = true;
+                    break;
+                case OptionId::kVersion:
+                    result.args.show_version = true;
+                    break;
+                case OptionId::kQuiet:
+                    ++options.quiet;
+                    break;
+                case OptionId::kVerbose:
+                    ++options.verbose;
+                    break;
+                case OptionId::kJson:
+                    options.json = true;
+                    break;
+                case OptionId::kYes:
+                    options.overwrite = OverwriteMode::kAll;
+                    break;
+                case OptionId::kDryRun:
+                    options.dry_run = true;
+                    break;
+                case OptionId::kNoAutoExt:
+                    options.no_auto_extension = true;
+                    break;
+                case OptionId::kStdin:
+                    options.stdin_data = true;
+                    break;
+                case OptionId::kStdout:
+                    options.stdout_output = true;
+                    break;
+                case OptionId::kDisableProgress:
+                    options.progress = ProgressMode::kNone;
+                    break;
+                case OptionId::kOutputDir:
+                    if (value.empty()) {
+                        return fail(result, ParseError::kMissingValue, "option '-o' requires a directory");
+                    }
+                    options.output_dir = std::string(value);
+                    break;
+                case OptionId::kLevel: {
+                    int level = 0;
+                    if (!parse_level(value, level)) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid compression level '" + std::string(value) + "' (expected 0..9)");
+                    }
+                    options.level = level;
+                    break;
+                }
+                case OptionId::kExclude:
+                case OptionId::kInclude: {
+                    if (value.empty()) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "option '" + std::string(spec.name) + "' requires a non-empty pattern");
+                    }
+                    if (spec.id == OptionId::kExclude) {
+                        options.excludes.emplace_back(value);
+                    } else {
+                        options.includes.emplace_back(value);
+                    }
+                    break;
+                }
+                case OptionId::kPassword:
+                    options.password = has_value ? std::string(value) : std::string();
+                    break;
+                case OptionId::kOverwrite: {
+                    const std::optional<OverwriteMode> mode = parse_overwrite(value);
+                    if (!mode.has_value()) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid overwrite mode '" + std::string(value) +
+                                "' (expected all, skip, rename, rename-new, none or ask)");
+                    }
+                    options.overwrite = *mode;
+                    break;
+                }
+                case OptionId::kProgress: {
+                    const std::optional<ProgressMode> mode = parse_progress(value);
+                    if (!mode.has_value()) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid progress mode '" + std::string(value) +
+                                "' (expected auto, bar, plain, none or json)");
+                    }
+                    options.progress = *mode;
+                    break;
+                }
+                case OptionId::kThreads:
+                case OptionId::kMultithread: {
+                    if (!has_value) {
+                        options.multithread = true;
+                        options.threads.reset();  // automatic
+                        break;
+                    }
+                    int threads = 0;
+                    if (!parse_count(value, threads) || threads < 1) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid thread count '" + std::string(value) + "'");
+                    }
                     options.multithread = true;
-                    options.threads.reset();  // automatic
-                    continue;
+                    options.threads = threads;
+                    break;
                 }
-                const std::string_view text = token.substr(5);
-                int threads = 0;
-                if (!parse_count(text, threads) || threads < 1) {
-                    return make_error(ParseError::kInvalidValue,
-                                      "invalid thread count '" + std::string(text) + "'");
-                }
-                options.multithread = true;
-                options.threads = threads;
-                continue;
-            }
-            if (token == "-o" || starts_with(token, "-o")) {
-                std::string value;
-                if (token.size() > 2) {
-                    value = token.substr(2);
-                } else if (index + 1 < tokens.size()) {
-                    value = tokens[++index].text;
-                } else {
-                    return make_error(ParseError::kMissingValue, "option '-o' requires a directory");
-                }
-                options.output_dir = std::move(value);
-                continue;
-            }
-            if (token == "-mx" || starts_with(token, "-mx=")) {
-                if (token == "-mx") {
-                    return make_error(ParseError::kMissingValue, "option '-mx' requires a value, e.g. -mx=9");
-                }
-                int level = 0;
-                const std::string_view text = token.substr(4);
-                if (!parse_level(text, level)) {
-                    return make_error(ParseError::kInvalidValue,
-                                      "invalid compression level '" + std::string(text) + "' (expected 0..9)");
-                }
-                options.level = level;
-                continue;
-            }
-            if (token == "-x" || starts_with(token, "-x!")) {
-                if (token == "-x") {
-                    if (index + 1 >= tokens.size()) {
-                        return make_error(ParseError::kMissingValue,
-                                          "option '-x' requires a pattern, e.g. -x!*.tmp");
+                case OptionId::kCodec:
+                    if (value.empty()) {
+                        return fail(result, ParseError::kInvalidValue, "option '--codec' requires a name");
                     }
-                    options.excludes.push_back(tokens[++index].text);
-                } else {
-                    options.excludes.emplace_back(token.substr(3));
-                }
-                continue;
+                    options.codec = std::string(value);
+                    break;
             }
-            if (token == "-i" || starts_with(token, "-i!")) {
-                if (token == "-i") {
-                    if (index + 1 >= tokens.size()) {
-                        return make_error(ParseError::kMissingValue,
-                                          "option '-i' requires a pattern, e.g. -i!*.txt");
-                    }
-                    options.includes.push_back(tokens[++index].text);
-                } else {
-                    options.includes.emplace_back(token.substr(3));
-                }
-                continue;
-            }
-            if (token == "-p") {
-                options.password = std::string();
-                continue;
-            }
-            if (starts_with(token, "-p")) {
-                options.password = std::string(token.substr(2));
-                continue;
-            }
-
-            return make_error(ParseError::kUnknownOption, "unknown option '" + stored + "'");
-        }
-
-        if (!options_ended && (token == "h" || token == "help")) {
-            result.args.show_help = true;
             continue;
         }
 
+        // Positional token.
         if (result.args.command == CommandKind::kNone) {
+            // h/help are commands only in command position: "dgm a help"
+            // treats "help" as an ordinary operand. `--` only ends option
+            // parsing, so "dgm -- h" is still the help command.
+            if (token == "h" || token == "help") {
+                result.args.show_help = true;
+                continue;
+            }
             const CommandSpec* spec = find_command(token);
             if (spec == nullptr) {
-                return make_error(ParseError::kUnknownCommand, "unknown command '" + stored + "'");
+                return fail(result, ParseError::kUnknownCommand, "unknown command '" + stored + "'");
             }
             result.args.command = spec->kind;
             result.args.command_name = stored;
+            continue;
+        }
+
+        // Operand position: @listfile expansion, but never after `--`.
+        if (!options_ended && starts_with(token, "@@")) {
+            result.args.operands.emplace_back(token.substr(1));  // escaped literal
+            continue;
+        }
+        if (!options_ended && starts_with(token, "@")) {
+            std::vector<std::string> lines;
+            std::string error;
+            if (!read_list_file(token.substr(1), lines, error)) {
+                return fail(result, ParseError::kListFile, std::move(error));
+            }
+            for (std::string& line : lines) {
+                result.args.operands.push_back(std::move(line));
+            }
             continue;
         }
 
@@ -480,7 +507,7 @@ std::string apply_auto_extension(std::string_view archive_path) {
         return std::string(archive_path);
     }
 
-    const std::filesystem::path path{std::string(archive_path)};
+    const std::filesystem::path path = native_path(archive_path);
     if (path.has_extension()) {
         return std::string(archive_path);
     }
@@ -490,16 +517,16 @@ std::string apply_auto_extension(std::string_view archive_path) {
         return std::string(archive_path);
     }
 
-    std::filesystem::path extended = path;
+    std::string extended(archive_path);
     extended += ".v6";
-    return extended.string();
+    return extended;
 }
 
 void print_help(std::ostream& out) {
     out << "dgm " << kVersion << " (" << kProjectName << ") - archive tool\n\n";
     out << "Usage:\n";
     out << "  dgm <command> [<archive>] [<items>...] [<switches>...]\n";
-    out << "  dgm i|<switches>            show archive information\n";
+    out << "  dgm i [<switches>...]        show archive information\n";
     out << "  dgm h                       show this help\n\n";
     out << "Commands:\n";
     for (const CommandSpec& spec : kCommands) {
@@ -508,10 +535,10 @@ void print_help(std::ostream& out) {
         out << "  " << std::left << std::setw(18) << label.str() << spec.summary << " (not implemented yet)\n";
     }
     out << "\nSwitches:\n";
-    out << "  -oDIR             set output directory\n";
-    out << "  -mx=N             set compression level, 0..9\n";
-    out << "  -si               read data from stdin\n";
-    out << "  -so               write extracted data to stdout\n";
+    out << "  -o DIR, -oDIR     set output directory\n";
+    out << "  -mx=N, -mxN       set compression level, 0..9\n";
+    out << "  -si               read the archive from stdin\n";
+    out << "  -so               write extracted data to stdout (not supported yet)\n";
     out << "  -mmt[=N]          use N threads (no N: automatic)\n";
     out << "  --threads=N       use N threads\n";
     out << "  -x PAT, -x!PAT    exclude files matching pattern (repeatable)\n";
@@ -525,14 +552,15 @@ void print_help(std::ostream& out) {
     out << "  --json            emit machine-readable JSON\n";
     out << "  --progress=MODE   auto, bar, plain, none or json\n";
     out << "  -bd               disable progress (same as --progress=none)\n";
-    out << "  --dry-run         show what would be done without changing anything\n";
-    out << "  --codec=NAME      select a compression codec\n";
+    out << "  --dry-run         show what would be done (not supported yet)\n";
+    out << "  --codec=NAME      select a compression codec (not supported yet)\n";
     out << "  -p[PASS]          set a password (prompted when PASS is omitted)\n";
     out << "  --password[=PASS] set a password\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";
     out << "  --                end of switches\n";
     out << "  -h, --help        show this help\n";
     out << "  --version         show version\n\n";
+    out << "Long names also work with a single dash (-overwrite=skip).\n";
     out << "Archives use the .v6 extension.\n";
 }
 

@@ -1,44 +1,52 @@
+#include <cstddef>
 #include <iostream>
+#include <string>
+#include <vector>
 
-#include "args.hpp"
+#include "digamma/fs/path.hpp"
 #include "digamma/status.hpp"
-#include "digamma/version.hpp"
-#include "output.hpp"
+#include "run.hpp"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+// The rest of the program works with UTF-8 strings. On Windows argv from
+// main() uses the ANSI code page, so the command line is fetched as UTF-16
+// and converted; on other platforms argv is already the native encoding.
+#ifdef _WIN32
+
+int main() {
+    int argc = 0;
+    wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    if (argv == nullptr) {
+        std::cerr << "dgm: error: cannot read the command line\n";
+        return digamma::to_int(digamma::ExitCode::kFatal);
+    }
+
+    std::vector<std::string> args;
+    args.reserve(static_cast<std::size_t>(argc));
+    for (int index = 0; index < argc; ++index) {
+        args.push_back(digamma::fs::wide_to_utf8(argv[index]));
+    }
+    ::LocalFree(argv);
+
+    ::SetConsoleOutputCP(CP_UTF8);
+    return digamma::to_int(digamma::cli::run_cli(args, std::cout, std::cerr));
+}
+
+#else
 
 int main(int argc, char** argv) {
-    using digamma::cli::CommandKind;
-    using digamma::cli::ParseResult;
-    using digamma::ExitCode;
-
-    const ParseResult result = digamma::cli::parse(argc, argv);
-
-    if (result.args.show_version) {
-        std::cout << "dgm " << digamma::kVersion << " (" << digamma::kProjectName << ")\n";
-        return digamma::to_int(ExitCode::kOk);
+    std::vector<std::string> args;
+    args.reserve(static_cast<std::size_t>(argc));
+    for (int index = 0; index < argc; ++index) {
+        args.emplace_back(argv[index]);
     }
-
-    if (result.args.show_help) {
-        digamma::cli::print_help(std::cout);
-        return digamma::to_int(ExitCode::kOk);
-    }
-
-    if (argc <= 1) {
-        digamma::cli::print_help(std::cerr);
-        return digamma::to_int(ExitCode::kUsage);
-    }
-
-    if (!result.ok()) {
-        digamma::cli::print_error(std::cerr, result.message);
-        return digamma::to_int(ExitCode::kUsage);
-    }
-
-    if (result.args.command == CommandKind::kNone) {
-        digamma::cli::print_error(std::cerr, "no command given");
-        digamma::cli::print_help(std::cerr);
-        return digamma::to_int(ExitCode::kUsage);
-    }
-
-    // Every command is still a stub.
-    std::cerr << "dgm: " << result.args.command_name << ": not implemented yet\n";
-    return digamma::to_int(ExitCode::kFatal);
+    return digamma::to_int(digamma::cli::run_cli(args, std::cout, std::cerr));
 }
+
+#endif

@@ -13,8 +13,12 @@ using digamma::cli::ParseResult;
 namespace {
 
 ParseResult parse_args(std::initializer_list<const char*> args) {
-    std::vector<const char*> argv(args);
-    return digamma::cli::parse(static_cast<int>(argv.size()), argv.data());
+    std::vector<std::string> argv;
+    argv.reserve(args.size());
+    for (const char* arg : args) {
+        argv.emplace_back(arg);
+    }
+    return digamma::cli::parse(argv);
 }
 
 }  // namespace

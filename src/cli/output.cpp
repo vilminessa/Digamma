@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <system_error>
 
 namespace digamma::cli {
@@ -12,22 +13,29 @@ namespace {
 
 constexpr char kHexDigits[] = "0123456789abcdef";
 
-constexpr std::array<std::string_view, 6> kListingHeaders = {
-    "Date", "Time", "Attr", "Size", "Compressed", "Name",
-};
-
-// Size-like columns are right aligned, everything else is left aligned.
-constexpr std::array<bool, 6> kListingRightAligned = {false, false, false, true, true, false};
-
 constexpr std::string_view kColumnSeparator = "  ";
 
-void append_padded(std::string& out, std::string_view text, std::size_t width, bool right_aligned) {
-    const std::size_t padding = width > text.size() ? width - text.size() : 0;
-    if (right_aligned) {
+std::string identity_formatter(std::string_view text) {
+    return std::string(text);
+}
+
+constexpr std::array<TableColumn, 6> kListingColumns = {{
+    {"Date", Align::kLeft, identity_formatter},
+    {"Time", Align::kLeft, identity_formatter},
+    {"Attr", Align::kLeft, identity_formatter},
+    {"Size", Align::kRight, identity_formatter},
+    {"Compressed", Align::kRight, identity_formatter},
+    {"Name", Align::kLeft, identity_formatter},
+}};
+
+void append_padded(std::string& out, std::string_view text, std::size_t width, Align align) {
+    const std::size_t display = utf8_code_point_count(text);
+    const std::size_t padding = width > display ? width - display : 0;
+    if (align == Align::kRight) {
         out.append(padding, ' ');
     }
     out.append(text);
-    if (!right_aligned) {
+    if (align == Align::kLeft) {
         out.append(padding, ' ');
     }
 }
@@ -35,6 +43,7 @@ void append_padded(std::string& out, std::string_view text, std::size_t width, b
 // Pads every column except the last one, so lines never end in spaces.
 void append_row(std::string& out, const std::vector<std::string>& fields,
                 const std::vector<std::size_t>& widths) {
+    const std::array<TableColumn, 6>& columns = listing_columns();
     for (std::size_t column = 0; column < fields.size(); ++column) {
         if (column > 0) {
             out.append(kColumnSeparator);
@@ -42,26 +51,34 @@ void append_row(std::string& out, const std::vector<std::string>& fields,
         if (column + 1 == fields.size()) {
             out.append(fields[column]);
         } else {
-            append_padded(out, fields[column], widths[column], kListingRightAligned[column]);
+            append_padded(out, fields[column], widths[column], columns[column].align);
         }
     }
 }
 
 std::vector<std::string> normalize_row(const std::vector<std::string>& row) {
-    constexpr std::size_t kColumns = kListingHeaders.size();
+    const std::array<TableColumn, 6>& columns = listing_columns();
     std::vector<std::string> fields;
-    fields.reserve(kColumns);
-    for (std::size_t column = 0; column < kColumns; ++column) {
-        fields.push_back(column < row.size() ? row[column] : std::string());
+    fields.reserve(columns.size());
+    for (std::size_t column = 0; column < columns.size(); ++column) {
+        fields.push_back(column < row.size() ? columns[column].formatter(row[column]) : std::string());
     }
     // Anything past the sixth field belongs to the name (e.g. names with spaces).
-    for (std::size_t column = kColumns; column < row.size(); ++column) {
-        if (!fields[kColumns - 1].empty()) {
-            fields[kColumns - 1].push_back(' ');
+    for (std::size_t column = columns.size(); column < row.size(); ++column) {
+        if (!fields.back().empty()) {
+            fields.back().push_back(' ');
         }
-        fields[kColumns - 1] += row[column];
+        fields.back() += row[column];
     }
     return fields;
+}
+
+std::int64_t floor_div(std::int64_t value, std::int64_t divisor) {
+    std::int64_t quotient = value / divisor;
+    if ((value % divisor != 0) && ((value < 0) != (divisor < 0))) {
+        --quotient;
+    }
+    return quotient;
 }
 
 }  // namespace
@@ -217,6 +234,78 @@ JsonWriter& JsonWriter::null_value() {
     return *this;
 }
 
+const std::array<TableColumn, 6>& listing_columns() noexcept {
+    return kListingColumns;
+}
+
+std::size_t utf8_code_point_count(std::string_view text) noexcept {
+    std::size_t count = 0;
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if ((byte & 0xC0) != 0x80) {
+            ++count;  // lead byte of a code point; continuation bytes start with 10
+        }
+    }
+    return count;
+}
+
+std::string format_timestamp(std::int64_t mtime_ns) {
+    const std::int64_t seconds = floor_div(mtime_ns, 1'000'000'000);
+    const std::int64_t days = floor_div(seconds, 86400);
+    const std::int64_t seconds_of_day = seconds - days * 86400;
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    const std::int64_t shifted = days + 719468;
+    const std::int64_t era = (shifted >= 0 ? shifted : shifted - 146096) / 146097;
+    const auto day_of_era = static_cast<unsigned>(shifted - era * 146097);
+    const unsigned year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    const std::int64_t year_base = static_cast<std::int64_t>(year_of_era) + era * 400;
+    const unsigned day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    const unsigned month_prime = (5 * day_of_year + 2) / 153;
+    const unsigned day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    const unsigned month = month_prime < 10 ? month_prime + 3 : month_prime - 9;
+    const std::int64_t year = year_base + (month <= 2 ? 1 : 0);
+
+    const auto hour = static_cast<unsigned>(seconds_of_day / 3600);
+    const auto minute = static_cast<unsigned>((seconds_of_day % 3600) / 60);
+    const auto second = static_cast<unsigned>(seconds_of_day % 60);
+
+    char text[32];
+    std::snprintf(text, sizeof(text), "%04lld-%02u-%02u %02u:%02u:%02u",
+                  static_cast<long long>(year), month, day, hour, minute, second);
+    return std::string(text);
+}
+
+std::string format_attr(std::uint32_t mode, std::uint32_t dos_attr) {
+    constexpr std::uint32_t kFileTypeMask = 0170000u;
+    constexpr std::uint32_t kDirectoryType = 0040000u;
+    constexpr std::uint32_t kDosReadOnly = 0x01u;
+    constexpr std::uint32_t kDosHidden = 0x02u;
+    constexpr std::uint32_t kDosSystem = 0x04u;
+    constexpr std::uint32_t kDosDirectory = 0x10u;
+    constexpr std::uint32_t kDosArchive = 0x20u;
+
+    std::string text = ".....";
+    const bool directory = (mode & kFileTypeMask) == kDirectoryType || (dos_attr & kDosDirectory) != 0;
+    if (directory) {
+        text[0] = 'D';
+    }
+    if ((dos_attr & kDosReadOnly) != 0) {
+        text[1] = 'R';
+    }
+    if ((dos_attr & kDosHidden) != 0) {
+        text[2] = 'H';
+    }
+    if ((dos_attr & kDosSystem) != 0) {
+        text[3] = 'S';
+    }
+    if ((dos_attr & kDosArchive) != 0) {
+        text[4] = 'A';
+    }
+    return text;
+}
+
 std::string format_listing_table(const std::vector<std::vector<std::string>>& rows,
                                  const std::vector<std::string>& totals) {
     std::vector<std::vector<std::string>> normalized;
@@ -230,18 +319,18 @@ std::string format_listing_table(const std::vector<std::vector<std::string>>& ro
         totals_row = normalize_row(totals);
     }
 
-    std::vector<std::size_t> widths(kListingHeaders.size(), 0);
-    for (std::size_t column = 0; column < kListingHeaders.size(); ++column) {
-        widths[column] = kListingHeaders[column].size();
+    std::vector<std::size_t> widths(kListingColumns.size(), 0);
+    for (std::size_t column = 0; column < kListingColumns.size(); ++column) {
+        widths[column] = utf8_code_point_count(kListingColumns[column].header);
     }
     for (const std::vector<std::string>& row : normalized) {
         for (std::size_t column = 0; column < row.size(); ++column) {
-            widths[column] = std::max(widths[column], row[column].size());
+            widths[column] = std::max(widths[column], utf8_code_point_count(row[column]));
         }
     }
     if (!totals_row.empty()) {
         for (std::size_t column = 0; column < totals_row.size(); ++column) {
-            widths[column] = std::max(widths[column], totals_row[column].size());
+            widths[column] = std::max(widths[column], utf8_code_point_count(totals_row[column]));
         }
     }
 
@@ -249,9 +338,9 @@ std::string format_listing_table(const std::vector<std::vector<std::string>>& ro
     lines.reserve(normalized.size() + (totals_row.empty() ? 1 : 3));
 
     std::vector<std::string> header_fields;
-    header_fields.reserve(kListingHeaders.size());
-    for (const std::string_view header : kListingHeaders) {
-        header_fields.emplace_back(header);
+    header_fields.reserve(kListingColumns.size());
+    for (const TableColumn& column : kListingColumns) {
+        header_fields.push_back(column.formatter(column.header));
     }
     std::string header;
     append_row(header, header_fields, widths);

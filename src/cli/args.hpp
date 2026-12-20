@@ -2,6 +2,7 @@
 
 #include <iosfwd>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,6 +28,7 @@ enum class ParseError {
     kMissingValue,
     kInvalidValue,
     kListFile,
+    kNoCommand,
 };
 
 // How existing files are treated during extraction.
@@ -50,8 +52,8 @@ enum class ProgressMode {
 
 // Switches that are shared by all commands.
 struct Options {
-    std::optional<std::string> output_dir;  // -oDIR
-    std::optional<int> level;               // -mx=N, 0..9
+    std::optional<std::string> output_dir;  // -oDIR, -o DIR
+    std::optional<int> level;               // -mx=N, -mxN, 0..9
     std::vector<std::string> excludes;      // -x PAT, -x!PAT, --exclude PAT
     std::vector<std::string> includes;      // -i PAT, -i!PAT, --include PAT
 
@@ -66,14 +68,14 @@ struct Options {
     int quiet = 0;     // -q, --quiet (repeatable)
     int verbose = 0;   // -v, --verbose (repeatable)
 
-    bool json = false;                          // --json
+    bool json = false;                            // --json
     ProgressMode progress = ProgressMode::kAuto;  // --progress, -bd
-    bool dry_run = false;                      // --dry-run
-    std::optional<std::string> codec;           // --codec=NAME
+    bool dry_run = false;                         // --dry-run
+    std::optional<std::string> codec;              // --codec=NAME
 
     // An empty string means "ask for the password later".
-    std::optional<std::string> password;        // -p[PASS], --password[=PASS]
-    bool no_auto_extension = false;             // --no-auto-ext
+    std::optional<std::string> password;  // -p[PASS], --password[=PASS]
+    bool no_auto_extension = false;       // --no-auto-ext
 };
 
 struct ParsedArgs {
@@ -95,16 +97,19 @@ struct ParseResult {
     }
 };
 
-// Parses dgm command-line arguments. argv[0] is the program name.
+// Parses dgm command-line arguments. `argv[0]` is the program name, exactly
+// like main's argv; everything after it is parsed.
 //
 // Grammar: dgm <command> [archive] [items...] [options]
-// Options may appear in any order and before the command. The i and h
-// commands do not need an archive. A lone `--` ends option parsing.
-ParseResult parse(int argc, const char* const* argv);
+// Options may appear in any order and before the command. Long option names
+// also work with a single dash (-overwrite is --overwrite, never -o verwrite).
+// A lone `--` ends option parsing. `@listfile` is expanded only in operand
+// positions (lines are always operands) and `@@name` is the literal `@name`.
+[[nodiscard]] ParseResult parse(std::span<const std::string> argv);
 
 // Appends ".v6" to archive_path when it has no extension and the file does
 // not exist yet. Returns the path unchanged otherwise.
-std::string apply_auto_extension(std::string_view archive_path);
+[[nodiscard]] std::string apply_auto_extension(std::string_view archive_path);
 
 // Writes the short help text.
 void print_help(std::ostream& out);
