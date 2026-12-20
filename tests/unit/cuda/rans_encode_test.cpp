@@ -22,6 +22,8 @@ namespace {
 
 using digamma::cuda::RansEncodeInput;
 using digamma::cuda::RansEncodeStats;
+using digamma::cuda::RansTimings;
+using digamma::cuda::RansWorkspace;
 
 std::span<const RansEncodeInput> one_input(const RansEncodeInput& input) {
     return std::span<const RansEncodeInput>(&input, 1);
@@ -119,6 +121,30 @@ double best_seconds(Function&& function, int repeats = 3) {
     return best;
 }
 
+struct Measurement {
+    double wall = 0.0;  // best wall-clock time of the call
+    RansTimings timings;
+};
+
+// Runs function(&timings) several times and keeps the fastest wall time with
+// its event timings.
+template <typename Function>
+Measurement measure(Function&& function, int repeats = 3) {
+    Measurement best;
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+        RansTimings timings;
+        const auto start = std::chrono::steady_clock::now();
+        function(&timings);
+        const auto stop = std::chrono::steady_clock::now();
+        const double wall = std::chrono::duration<double>(stop - start).count();
+        if (repeat == 0 || wall < best.wall) {
+            best.wall = wall;
+            best.timings = timings;
+        }
+    }
+    return best;
+}
+
 // Runs function(worker, index) over [0, count) split across `threads`
 // std::thread workers. The worker id lets callers use per-thread scratch.
 template <typename Function>
@@ -187,17 +213,62 @@ void benchmark_batch(std::size_t frame_count) {
     auto stream = Stream::create();
     REQUIRE(stream.ok());
 
-    const double gpu_decode = best_seconds([&]() {
+    // Before: the allocating overloads (a temporary workspace per call).
+    const double gpu_decode_before = best_seconds([&]() {
         auto stats = digamma::cuda::rans_decode_frames(table.freq.data(), lanes, views, decoded,
                                                       stream.value());
         REQUIRE(stats.ok());
         REQUIRE_EQ(stats.value().status, RansStatus::kOk);
     });
-    const double gpu_encode = best_seconds([&]() {
+    const double gpu_encode_before = best_seconds([&]() {
         auto stats = digamma::cuda::rans_encode_frames(table.freq.data(), lanes, inputs, payload,
                                                       stream.value());
         REQUIRE(stats.ok());
     });
+
+    // After: one workspace reused by every call, with event timings.
+    RansWorkspace workspace;
+    {
+        auto stats = digamma::cuda::rans_decode_frames(table.freq.data(), lanes, views, decoded,
+                                                      stream.value(), workspace);
+        REQUIRE(stats.ok());
+    }
+    {
+        auto stats = digamma::cuda::rans_encode_frames(table.freq.data(), lanes, inputs, payload,
+                                                      stream.value(), workspace);
+        REQUIRE(stats.ok());
+    }
+    const Measurement gpu_decode = measure([&](RansTimings* timings) {
+        auto stats = digamma::cuda::rans_decode_frames(table.freq.data(), lanes, views, decoded,
+                                                      stream.value(), workspace, timings);
+        REQUIRE(stats.ok());
+        REQUIRE_EQ(stats.value().status, RansStatus::kOk);
+    });
+    const Measurement gpu_encode = measure([&](RansTimings* timings) {
+        auto stats = digamma::cuda::rans_encode_frames(table.freq.data(), lanes, inputs, payload,
+                                                      stream.value(), workspace, timings);
+        REQUIRE(stats.ok());
+    });
+
+    // Block-size sweep on the same batch.
+    const std::array<int, 3> sweep_blocks{128, 256, 512};
+    std::array<Measurement, 3> sweep_decode;
+    std::array<Measurement, 3> sweep_encode;
+    for (std::size_t index = 0; index < sweep_blocks.size(); ++index) {
+        REQUIRE(workspace.set_block_size(sweep_blocks[index]));
+        sweep_decode[index] = measure([&](RansTimings* timings) {
+            auto stats = digamma::cuda::rans_decode_frames(
+                table.freq.data(), lanes, views, decoded, stream.value(), workspace, timings);
+            REQUIRE(stats.ok());
+            REQUIRE_EQ(stats.value().status, RansStatus::kOk);
+        });
+        sweep_encode[index] = measure([&](RansTimings* timings) {
+            auto stats = digamma::cuda::rans_encode_frames(
+                table.freq.data(), lanes, inputs, payload, stream.value(), workspace, timings);
+            REQUIRE(stats.ok());
+        });
+    }
+    REQUIRE(workspace.set_block_size(256));
 
     DecodeTable lut;
     REQUIRE_EQ(digamma::codec::rans::build_lut(table, digamma::codec::rans::kScale, lut),
@@ -262,16 +333,41 @@ void benchmark_batch(std::size_t frame_count) {
 
     const double total = static_cast<double>(frame_count) * frame_size;
     const auto gigabytes = [total](double seconds) { return total / seconds / 1e9; };
+    const auto kernel_gigabytes = [total](const Measurement& measurement) {
+        return measurement.timings.kernel_ms > 0.0
+                   ? total / (measurement.timings.kernel_ms / 1000.0) / 1e9
+                   : 0.0;
+    };
+    const double decode_e2e = gigabytes(gpu_decode.wall);
+    const double encode_e2e = gigabytes(gpu_encode.wall);
+
     std::printf("[ INFO ] rANS batch: %zu frames x 64 KiB = %.1f MiB, lanes=8\n", frame_count,
                 total / (1024.0 * 1024.0));
-    std::printf("[ INFO ]   GPU decode %.2f GB/s | GPU encode %.2f GB/s\n",
-                gigabytes(gpu_decode), gigabytes(gpu_encode));
-    std::printf("[ INFO ]   CPU decode 1T %.2f GB/s (x%.1f) | CPU encode 1T %.2f GB/s (x%.1f)\n",
-                gigabytes(cpu_decode_one), gpu_decode / cpu_decode_one,
-                gigabytes(cpu_encode_one), gpu_encode / cpu_encode_one);
-    std::printf("[ INFO ]   CPU decode %uT %.2f GB/s (x%.1f) | CPU encode %uT %.2f GB/s (x%.1f)\n",
-                threads, gigabytes(cpu_decode_many), gpu_decode / cpu_decode_many, threads,
-                gigabytes(cpu_encode_many), gpu_encode / cpu_encode_many);
+    std::printf("[ INFO ]   GPU decode e2e %.2f GB/s (before %.2f) | kernel-only %.2f GB/s "
+                "[h2d %.2f ms, kernel %.2f ms, d2h %.2f ms]\n",
+                decode_e2e, gigabytes(gpu_decode_before), kernel_gigabytes(gpu_decode),
+                gpu_decode.timings.h2d_ms, gpu_decode.timings.kernel_ms,
+                gpu_decode.timings.d2h_ms);
+    std::printf("[ INFO ]   GPU encode e2e %.2f GB/s (before %.2f) | kernel-only %.2f GB/s "
+                "[h2d %.2f ms, kernel %.2f ms, d2h %.2f ms]\n",
+                encode_e2e, gigabytes(gpu_encode_before), kernel_gigabytes(gpu_encode),
+                gpu_encode.timings.h2d_ms, gpu_encode.timings.kernel_ms,
+                gpu_encode.timings.d2h_ms);
+    for (std::size_t index = 0; index < sweep_blocks.size(); ++index) {
+        std::printf("[ INFO ]   block=%3d: decode e2e %.2f / kernel %.2f GB/s | "
+                    "encode e2e %.2f / kernel %.2f GB/s\n",
+                    sweep_blocks[index], gigabytes(sweep_decode[index].wall),
+                    kernel_gigabytes(sweep_decode[index]), gigabytes(sweep_encode[index].wall),
+                    kernel_gigabytes(sweep_encode[index]));
+    }
+    std::printf("[ INFO ]   CPU decode 1T %.2f GB/s (GPU x%.1f) | CPU encode 1T %.2f GB/s "
+                "(GPU x%.1f)\n",
+                gigabytes(cpu_decode_one), decode_e2e / gigabytes(cpu_decode_one),
+                gigabytes(cpu_encode_one), encode_e2e / gigabytes(cpu_encode_one));
+    std::printf("[ INFO ]   CPU decode %uT %.2f GB/s (GPU x%.1f) | CPU encode %uT %.2f GB/s "
+                "(GPU x%.1f)\n",
+                threads, gigabytes(cpu_decode_many), decode_e2e / gigabytes(cpu_decode_many),
+                threads, gigabytes(cpu_encode_many), encode_e2e / gigabytes(cpu_encode_many));
 }
 
 }  // namespace
@@ -320,6 +416,44 @@ TEST(cuda_rans_encode_deterministic) {
     const GpuEncode second = gpu_encode(table, data, 8);
     REQUIRE(first.bytes == second.bytes);
     REQUIRE_EQ(first.stats.bytes_out, second.stats.bytes_out);
+}
+
+TEST(cuda_rans_workspace_reuse) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    const FrequencyTable table = make_table(TableKind::kUniform);
+    const std::vector<std::byte> data = make_data(DataKind::kText, 4096, 3);
+    const EncodedFrame frame = encode_frame(data, table, 8);
+    const RansFrameView view = gpu_view(frame, 0);
+
+    RansWorkspace workspace;
+    REQUIRE_EQ(workspace.cached_device_bytes(), std::size_t{0});
+    REQUIRE_EQ(workspace.cached_host_bytes(), std::size_t{0});
+    REQUIRE_EQ(workspace.block_size(), 256);
+    REQUIRE(!workspace.set_block_size(64));
+    REQUIRE(workspace.set_block_size(512));
+    REQUIRE_EQ(workspace.block_size(), 512);
+    REQUIRE(workspace.set_block_size(256));
+
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+    std::vector<std::byte> output(data.size());
+    const auto run = [&]() {
+        auto stats = digamma::cuda::rans_decode_frames(table.freq.data(), 8, one_view(view),
+                                                      output, stream.value(), workspace);
+        REQUIRE(stats.ok());
+        REQUIRE_EQ(stats.value().status, RansStatus::kOk);
+        REQUIRE(output == data);
+    };
+    run();  // first call allocates
+    const std::size_t device_bytes = workspace.cached_device_bytes();
+    const std::size_t host_bytes = workspace.cached_host_bytes();
+    REQUIRE(device_bytes > 0);
+    REQUIRE(host_bytes > 0);
+    run();  // second call must reuse instead of growing
+    REQUIRE_EQ(workspace.cached_device_bytes(), device_bytes);
+    REQUIRE_EQ(workspace.cached_host_bytes(), host_bytes);
 }
 
 TEST(cuda_rans_encode_multi_frame) {

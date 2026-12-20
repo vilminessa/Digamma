@@ -19,10 +19,12 @@ constexpr std::uint32_t kLowerBound = 1u << 23;     // L
 // Smallest state that must be renormalised before a step, divided by freq:
 // (L >> scale_bits) << 8 = 2^19.
 constexpr std::uint32_t kRenormBase = (kLowerBound >> kScaleBits) << 8;
-constexpr int kThreads = 256;
-constexpr int kWarps = kThreads / 32;
-
-__global__ __launch_bounds__(kThreads) void rans_encode_kernel(
+// The second launch bound caps registers at 40 (measured, 12 bytes of spills):
+// the encoder is latency-bound, so full occupancy is worth more than the
+// spills. With only the thread count ptxas takes 48-53 registers and measured
+// slightly slower.
+template <int Threads>
+__global__ __launch_bounds__(Threads, 1536 / Threads) void rans_encode_kernel(
     const std::uint16_t* __restrict__ freq,
     const std::uint32_t* __restrict__ magic,
     std::uint32_t lanes,
@@ -37,8 +39,10 @@ __global__ __launch_bounds__(kThreads) void rans_encode_kernel(
     __shared__ std::uint16_t shared_freq[256];
     __shared__ std::uint32_t shared_magic[256];
     __shared__ std::uint32_t shared_cum[256];
-    shared_freq[threadIdx.x] = freq[threadIdx.x];
-    shared_magic[threadIdx.x] = magic[threadIdx.x];
+    for (int symbol = threadIdx.x; symbol < 256; symbol += Threads) {
+        shared_freq[symbol] = freq[symbol];
+        shared_magic[symbol] = magic[symbol];
+    }
     if (threadIdx.x == 0) {
         std::uint32_t running = 0;
         for (int symbol = 0; symbol < 256; ++symbol) {
@@ -54,7 +58,7 @@ __global__ __launch_bounds__(kThreads) void rans_encode_kernel(
     const std::uint32_t lane = warp_lane % lanes;
     const std::uint32_t slot = warp_lane / lanes;
     const std::uint32_t frames_per_warp = 32u / lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(kWarps);
+    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
     const std::uint32_t frame =
         static_cast<std::uint32_t>(blockIdx.x) * frames_per_cta + warp_id * frames_per_warp + slot;
     const bool active = slot < frames_per_warp && frame < frame_count;
@@ -143,19 +147,31 @@ __global__ __launch_bounds__(kThreads) void rans_encode_kernel(
     }
 }
 
+template <int Threads>
+cudaError_t launch_encode(const RansEncodeLaunchArgs& args) {
+    const std::uint32_t frames_per_warp = 32u / args.lanes;
+    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
+    const std::uint32_t blocks = (args.frame_count + frames_per_cta - 1u) / frames_per_cta;
+    rans_encode_kernel<Threads><<<blocks, Threads, 0, args.stream>>>(
+        args.freq, args.magic, args.lanes, args.frames, args.frame_count, args.symbols,
+        args.payload, args.states, args.lengths, args.error);
+    return cudaGetLastError();
+}
+
 }  // namespace
 
 cudaError_t rans_encode_launch(const RansEncodeLaunchArgs& args) {
     if (args.frame_count == 0) {
         return cudaSuccess;  // nothing to launch; the host already handles this
     }
-    const std::uint32_t frames_per_warp = 32u / args.lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(kWarps);
-    const std::uint32_t blocks = (args.frame_count + frames_per_cta - 1u) / frames_per_cta;
-    rans_encode_kernel<<<blocks, kThreads, 0, args.stream>>>(
-        args.freq, args.magic, args.lanes, args.frames, args.frame_count, args.symbols,
-        args.payload, args.states, args.lengths, args.error);
-    return cudaGetLastError();
+    switch (args.block_size) {
+        case 128:
+            return launch_encode<128>(args);
+        case 512:
+            return launch_encode<512>(args);
+        default:
+            return launch_encode<256>(args);
+    }
 }
 
 }  // namespace digamma::cuda::detail

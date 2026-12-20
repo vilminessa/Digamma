@@ -1,5 +1,6 @@
-// Host side of the GPU rANS decoder: validation, arena assembly, transfers and
-// status mapping. The kernel itself lives in kernels/rans_decode.cu.
+// Host side of the GPU rANS decoder and encoder: validation, arena assembly,
+// transfers, status mapping and the reusable workspace. The kernels live in
+// kernels/rans_decode.cu and kernels/rans_encode.cu.
 
 #include "digamma/cuda/rans.hpp"
 
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -44,7 +46,177 @@ void store_u32_le(std::byte* out, std::uint32_t value) noexcept {
     }
 }
 
+// Independent cached buffers inside a RansWorkspace. Decode and encode share
+// the frequency and payload slots; the others are only used by one of them.
+enum class DeviceSlot : std::size_t {
+    kFrequency,
+    kHeader,
+    kDescriptors,
+    kPayload,
+    kOutput,
+    kStatuses,
+    kMagic,
+    kSymbols,
+    kStates,
+    kLengths,
+    kError,
+    kCount,
+};
+
+enum class HostSlot : std::size_t {
+    kStatuses,
+    kStates,
+    kLengths,
+    kError,
+    kCount,
+};
+
+// Records CUDA events around the phases of one call when enabled. Timing is
+// diagnostic, so event failures only disable the measurement.
+class StreamTimer {
+public:
+    StreamTimer(cudaStream_t stream, bool enabled) : stream_(stream), enabled_(enabled) {
+        if (enabled_) {
+            for (cudaEvent_t& event : events_) {
+                if (cudaEventCreate(&event) != cudaSuccess) {
+                    enabled_ = false;
+                }
+            }
+        }
+    }
+
+    ~StreamTimer() {
+        if (enabled_) {
+            for (cudaEvent_t event : events_) {
+                cudaEventDestroy(event);
+            }
+        }
+    }
+
+    StreamTimer(const StreamTimer&) = delete;
+    StreamTimer& operator=(const StreamTimer&) = delete;
+
+    void mark(int index) {
+        if (enabled_) {
+            cudaEventRecord(events_[index], stream_);
+        }
+    }
+
+    [[nodiscard]] RansTimings elapsed() const {
+        RansTimings result;
+        if (!enabled_) {
+            return result;
+        }
+        float h2d = 0.0F;
+        float kernel = 0.0F;
+        float d2h = 0.0F;
+        cudaEventElapsedTime(&h2d, events_[0], events_[1]);
+        cudaEventElapsedTime(&kernel, events_[1], events_[2]);
+        cudaEventElapsedTime(&d2h, events_[2], events_[3]);
+        result.h2d_ms = h2d;
+        result.kernel_ms = kernel;
+        result.d2h_ms = d2h;
+        return result;
+    }
+
+private:
+    cudaStream_t stream_ = nullptr;
+    bool enabled_ = false;
+    cudaEvent_t events_[4]{};
+};
+
 }  // namespace
+
+struct RansWorkspace::Impl {
+    struct DeviceEntry {
+        DeviceBuffer buffer;
+        std::size_t capacity = 0;
+    };
+    struct HostEntry {
+        PinnedBuffer buffer;
+        std::size_t capacity = 0;
+    };
+    std::array<DeviceEntry, static_cast<std::size_t>(DeviceSlot::kCount)> device;
+    std::array<HostEntry, static_cast<std::size_t>(HostSlot::kCount)> host;
+    int block_size = 256;
+};
+
+struct RansWorkspaceAccess {
+    static void* device(RansWorkspace& workspace, DeviceSlot slot, std::size_t bytes,
+                        core::ResourceError& error) {
+        auto& entry = workspace.impl_->device[static_cast<std::size_t>(slot)];
+        if (entry.capacity < bytes) {
+            core::Result<DeviceBuffer, core::ResourceError> buffer = DeviceBuffer::allocate(bytes);
+            if (!buffer) {
+                error = buffer.error();
+                return nullptr;
+            }
+            entry.buffer = std::move(buffer).value();
+            entry.capacity = bytes;
+        }
+        error = core::ResourceError::kOk;
+        return entry.buffer.data();
+    }
+
+    static void* host(RansWorkspace& workspace, HostSlot slot, std::size_t bytes,
+                      core::ResourceError& error) {
+        auto& entry = workspace.impl_->host[static_cast<std::size_t>(slot)];
+        if (entry.capacity < bytes) {
+            core::Result<PinnedBuffer, core::ResourceError> buffer = PinnedBuffer::allocate(bytes);
+            if (!buffer) {
+                error = buffer.error();
+                return nullptr;
+            }
+            entry.buffer = std::move(buffer).value();
+            entry.capacity = bytes;
+        }
+        error = core::ResourceError::kOk;
+        return entry.buffer.data();
+    }
+
+    [[nodiscard]] static int block_size(const RansWorkspace& workspace) noexcept {
+        return workspace.impl_ != nullptr ? workspace.impl_->block_size : 256;
+    }
+};
+
+RansWorkspace::RansWorkspace() : impl_(std::make_unique<Impl>()) {}
+RansWorkspace::~RansWorkspace() = default;
+RansWorkspace::RansWorkspace(RansWorkspace&& other) noexcept = default;
+RansWorkspace& RansWorkspace::operator=(RansWorkspace&& other) noexcept = default;
+
+std::size_t RansWorkspace::cached_device_bytes() const noexcept {
+    if (impl_ == nullptr) {
+        return 0;
+    }
+    std::size_t total = 0;
+    for (const Impl::DeviceEntry& entry : impl_->device) {
+        total += entry.capacity;
+    }
+    return total;
+}
+
+std::size_t RansWorkspace::cached_host_bytes() const noexcept {
+    if (impl_ == nullptr) {
+        return 0;
+    }
+    std::size_t total = 0;
+    for (const Impl::HostEntry& entry : impl_->host) {
+        total += entry.capacity;
+    }
+    return total;
+}
+
+int RansWorkspace::block_size() const noexcept {
+    return impl_ != nullptr ? impl_->block_size : 256;
+}
+
+bool RansWorkspace::set_block_size(int threads) {
+    if (impl_ == nullptr || (threads != 128 && threads != 256 && threads != 512)) {
+        return false;
+    }
+    impl_->block_size = threads;
+    return true;
+}
 
 const char* to_string(RansStatus status) noexcept {
     switch (status) {
@@ -64,6 +236,18 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     std::span<const RansFrameView> frames,
     std::span<std::byte> output,
     Stream& stream) {
+    RansWorkspace workspace;
+    return rans_decode_frames(freq, lanes, frames, output, stream, workspace, nullptr);
+}
+
+core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
+    const std::uint16_t freq[256],
+    std::uint32_t lanes,
+    std::span<const RansFrameView> frames,
+    std::span<std::byte> output,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings) {
     // --- Validation --------------------------------------------------------
     if (freq == nullptr || lanes == 0 || lanes > kMaxLanes) {
         return core::ResourceError::kInvalidArgument;
@@ -132,7 +316,7 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
         return RansDecodeStats{};  // nothing to decode; output is empty too
     }
 
-    // --- Staging arenas ----------------------------------------------------
+    // --- Staging arenas (host) ---------------------------------------------
     std::vector<std::uint32_t> header_arena(header_bytes / 4, 0);
     std::vector<detail::RansFrameDesc> descriptors(frames.size());
     std::vector<std::uint8_t> payload_arena(total_payload);
@@ -154,99 +338,108 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
         payload_offset += static_cast<std::uint32_t>(frame.payload.size());
     }
 
-    // --- Device buffers ----------------------------------------------------
-    core::Result<DeviceBuffer, core::ResourceError> frequency_buffer =
-        DeviceBuffer::allocate(256 * sizeof(std::uint16_t));
-    if (!frequency_buffer) {
-        return frequency_buffer.error();
+    // --- Workspace buffers -------------------------------------------------
+    core::ResourceError error = core::ResourceError::kOk;
+    void* const frequency_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kFrequency,
+                                    256 * sizeof(std::uint16_t), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> header_buffer =
-        DeviceBuffer::allocate(header_bytes);
-    if (!header_buffer) {
-        return header_buffer.error();
+    void* const header_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kHeader, header_bytes, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> descriptor_buffer =
-        DeviceBuffer::allocate(descriptors.size() * sizeof(detail::RansFrameDesc));
-    if (!descriptor_buffer) {
-        return descriptor_buffer.error();
+    void* const descriptor_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kDescriptors,
+                                    descriptors.size() * sizeof(detail::RansFrameDesc), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    // At least one byte so the kernel never forms a pointer from nullptr, even
-    // when every lane region is empty.
-    core::Result<DeviceBuffer, core::ResourceError> payload_buffer =
-        DeviceBuffer::allocate(total_payload > 0 ? total_payload : 1);
-    if (!payload_buffer) {
-        return payload_buffer.error();
+    void* const payload_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kPayload,
+                                    total_payload > 0 ? total_payload : 1, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> output_buffer =
-        DeviceBuffer::allocate(output.size());
-    if (!output_buffer) {
-        return output_buffer.error();
+    void* const output_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kOutput, output.size(), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> status_buffer =
-        DeviceBuffer::allocate(frames.size());
-    if (!status_buffer) {
-        return status_buffer.error();
+    void* const status_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kStatuses, frames.size(), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<PinnedBuffer, core::ResourceError> status_host =
-        PinnedBuffer::allocate(frames.size());
-    if (!status_host) {
-        return status_host.error();
+    void* const status_host =
+        RansWorkspaceAccess::host(workspace, HostSlot::kStatuses, frames.size(), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
 
     // --- Transfers, launch, read-back --------------------------------------
+    StreamTimer timer(stream.handle(), timings != nullptr);
+    timer.mark(0);
     const auto copy_up = [&](void* destination, const void* source, std::size_t bytes) {
         return copy_h2d_async(destination, source, bytes, stream.handle());
     };
-    const std::size_t descriptor_bytes = descriptors.size() * sizeof(detail::RansFrameDesc);
     if (core::Result<void, core::ResourceError> status =
-            copy_up(frequency_buffer.value().data(), freq, 256 * sizeof(std::uint16_t));
+            copy_up(frequency_buffer, freq, 256 * sizeof(std::uint16_t));
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(header_buffer.value().data(), header_arena.data(), header_bytes);
+            copy_up(header_buffer, header_arena.data(), header_bytes);
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(descriptor_buffer.value().data(), descriptors.data(), descriptor_bytes);
+            copy_up(descriptor_buffer, descriptors.data(),
+                    descriptors.size() * sizeof(detail::RansFrameDesc));
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(payload_buffer.value().data(), payload_arena.data(), payload_arena.size());
+            copy_up(payload_buffer, payload_arena.data(), payload_arena.size());
         !status) {
         return status.error();
     }
+    timer.mark(1);
 
     detail::RansLaunchArgs args;
-    args.freq = static_cast<const std::uint16_t*>(frequency_buffer.value().data());
+    args.freq = static_cast<const std::uint16_t*>(frequency_buffer);
     args.lanes = lanes;
-    args.frames = static_cast<const detail::RansFrameDesc*>(descriptor_buffer.value().data());
+    args.frames = static_cast<const detail::RansFrameDesc*>(descriptor_buffer);
     args.frame_count = static_cast<std::uint32_t>(frames.size());
-    args.header_arena = static_cast<const std::uint32_t*>(header_buffer.value().data());
-    args.payload_arena = static_cast<const std::uint8_t*>(payload_buffer.value().data());
-    args.output = static_cast<std::uint8_t*>(output_buffer.value().data());
-    args.statuses = static_cast<std::uint8_t*>(status_buffer.value().data());
+    args.header_arena = static_cast<const std::uint32_t*>(header_buffer);
+    args.payload_arena = static_cast<const std::uint8_t*>(payload_buffer);
+    args.output = static_cast<std::uint8_t*>(output_buffer);
+    args.statuses = static_cast<std::uint8_t*>(status_buffer);
     args.stream = stream.handle();
+    args.block_size = RansWorkspaceAccess::block_size(workspace);
     if (const cudaError_t status = detail::rans_decode_launch(args); status != cudaSuccess) {
         return detail::to_resource_error(status);
     }
+    timer.mark(2);
 
     if (core::Result<void, core::ResourceError> status =
-            copy_d2h_async(status_buffer.value().data(), status_host.value().data(),
-                           frames.size(), stream.handle());
+            copy_d2h_async(status_buffer, status_host, frames.size(), stream.handle());
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_d2h_async(output_buffer.value().data(), output.data(), output.size(),
-                           stream.handle());
+            copy_d2h_async(output_buffer, output.data(), output.size(), stream.handle());
         !status) {
         return status.error();
     }
+    timer.mark(3);
     if (core::Result<void, core::ResourceError> status = stream.synchronize(); !status) {
         return status.error();
+    }
+    if (timings != nullptr) {
+        *timings = timer.elapsed();
     }
 
     // --- Status mapping ----------------------------------------------------
@@ -255,7 +448,7 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     stats.symbols = total_raw;
     bool truncated = false;
     bool corrupt = false;
-    const auto* codes = static_cast<const std::uint8_t*>(status_host.value().data());
+    const auto* codes = static_cast<const std::uint8_t*>(status_host);
     for (std::size_t index = 0; index < frames.size(); ++index) {
         if (codes[index] == 0) {
             stats.bytes_out += frames[index].raw_size;
@@ -279,6 +472,18 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     std::span<const RansEncodeInput> frames,
     std::span<std::byte> payload_out,
     Stream& stream) {
+    RansWorkspace workspace;
+    return rans_encode_frames(freq, lanes, frames, payload_out, stream, workspace, nullptr);
+}
+
+core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t freq[256],
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings) {
     // --- Validation --------------------------------------------------------
     if (freq == nullptr || lanes == 0 || lanes > kMaxLanes) {
         return core::ResourceError::kInvalidArgument;
@@ -351,128 +556,135 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
         symbol_offset += static_cast<std::uint32_t>(frame.symbols.size());
     }
 
+    // --- Workspace buffers -------------------------------------------------
     const std::size_t lane_entries = frames.size() * lanes;
     const std::size_t lane_bytes = lane_entries * sizeof(std::uint32_t);
 
-    core::Result<DeviceBuffer, core::ResourceError> frequency_buffer =
-        DeviceBuffer::allocate(256 * sizeof(std::uint16_t));
-    if (!frequency_buffer) {
-        return frequency_buffer.error();
+    core::ResourceError error = core::ResourceError::kOk;
+    void* const frequency_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kFrequency,
+                                    256 * sizeof(std::uint16_t), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> magic_buffer =
-        DeviceBuffer::allocate(magic.size() * sizeof(std::uint32_t));
-    if (!magic_buffer) {
-        return magic_buffer.error();
+    void* const magic_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kMagic,
+                                    magic.size() * sizeof(std::uint32_t), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> symbol_buffer =
-        DeviceBuffer::allocate(total_symbols);
-    if (!symbol_buffer) {
-        return symbol_buffer.error();
+    void* const symbol_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kSymbols, total_symbols, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> descriptor_buffer =
-        DeviceBuffer::allocate(descriptors.size() * sizeof(detail::RansEncodeDesc));
-    if (!descriptor_buffer) {
-        return descriptor_buffer.error();
+    void* const descriptor_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kDescriptors,
+                                    descriptors.size() * sizeof(detail::RansEncodeDesc), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> payload_buffer =
-        DeviceBuffer::allocate(payload_out.size());
-    if (!payload_buffer) {
-        return payload_buffer.error();
+    void* const payload_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kPayload, payload_out.size(), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> states_buffer =
-        DeviceBuffer::allocate(lane_bytes);
-    if (!states_buffer) {
-        return states_buffer.error();
+    void* const states_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kStates, lane_bytes, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> lengths_buffer =
-        DeviceBuffer::allocate(lane_bytes);
-    if (!lengths_buffer) {
-        return lengths_buffer.error();
+    void* const lengths_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kLengths, lane_bytes, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<DeviceBuffer, core::ResourceError> error_buffer =
-        DeviceBuffer::allocate(sizeof(std::uint32_t));
-    if (!error_buffer) {
-        return error_buffer.error();
+    void* const error_buffer =
+        RansWorkspaceAccess::device(workspace, DeviceSlot::kError, sizeof(std::uint32_t), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<PinnedBuffer, core::ResourceError> states_host =
-        PinnedBuffer::allocate(lane_bytes);
-    if (!states_host) {
-        return states_host.error();
+    void* const states_host =
+        RansWorkspaceAccess::host(workspace, HostSlot::kStates, lane_bytes, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<PinnedBuffer, core::ResourceError> lengths_host =
-        PinnedBuffer::allocate(lane_bytes);
-    if (!lengths_host) {
-        return lengths_host.error();
+    void* const lengths_host =
+        RansWorkspaceAccess::host(workspace, HostSlot::kLengths, lane_bytes, error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
-    core::Result<PinnedBuffer, core::ResourceError> error_host =
-        PinnedBuffer::allocate(sizeof(std::uint32_t));
-    if (!error_host) {
-        return error_host.error();
+    void* const error_host =
+        RansWorkspaceAccess::host(workspace, HostSlot::kError, sizeof(std::uint32_t), error);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
 
     // --- Transfers, launch, read-back --------------------------------------
+    StreamTimer timer(stream.handle(), timings != nullptr);
+    timer.mark(0);
     const auto copy_up = [&](void* destination, const void* source, std::size_t bytes) {
         return copy_h2d_async(destination, source, bytes, stream.handle());
     };
     const std::uint32_t zero = 0;
     if (core::Result<void, core::ResourceError> status =
-            copy_up(frequency_buffer.value().data(), freq, 256 * sizeof(std::uint16_t));
+            copy_up(frequency_buffer, freq, 256 * sizeof(std::uint16_t));
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(magic_buffer.value().data(), magic.data(), magic.size() * sizeof(std::uint32_t));
+            copy_up(magic_buffer, magic.data(), magic.size() * sizeof(std::uint32_t));
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(symbol_buffer.value().data(), symbol_arena.data(), symbol_arena.size());
+            copy_up(symbol_buffer, symbol_arena.data(), symbol_arena.size());
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(descriptor_buffer.value().data(), descriptors.data(),
+            copy_up(descriptor_buffer, descriptors.data(),
                     descriptors.size() * sizeof(detail::RansEncodeDesc));
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_up(error_buffer.value().data(), &zero, sizeof(zero));
+            copy_up(error_buffer, &zero, sizeof(zero));
         !status) {
         return status.error();
     }
+    timer.mark(1);
 
     detail::RansEncodeLaunchArgs args;
-    args.freq = static_cast<const std::uint16_t*>(frequency_buffer.value().data());
-    args.magic = static_cast<const std::uint32_t*>(magic_buffer.value().data());
+    args.freq = static_cast<const std::uint16_t*>(frequency_buffer);
+    args.magic = static_cast<const std::uint32_t*>(magic_buffer);
     args.lanes = lanes;
-    args.frames = static_cast<const detail::RansEncodeDesc*>(descriptor_buffer.value().data());
+    args.frames = static_cast<const detail::RansEncodeDesc*>(descriptor_buffer);
     args.frame_count = static_cast<std::uint32_t>(frames.size());
-    args.symbols = static_cast<const std::uint8_t*>(symbol_buffer.value().data());
-    args.payload = static_cast<std::uint8_t*>(payload_buffer.value().data());
-    args.states = static_cast<std::uint32_t*>(states_buffer.value().data());
-    args.lengths = static_cast<std::uint32_t*>(lengths_buffer.value().data());
-    args.error = static_cast<std::uint32_t*>(error_buffer.value().data());
+    args.symbols = static_cast<const std::uint8_t*>(symbol_buffer);
+    args.payload = static_cast<std::uint8_t*>(payload_buffer);
+    args.states = static_cast<std::uint32_t*>(states_buffer);
+    args.lengths = static_cast<std::uint32_t*>(lengths_buffer);
+    args.error = static_cast<std::uint32_t*>(error_buffer);
     args.stream = stream.handle();
+    args.block_size = RansWorkspaceAccess::block_size(workspace);
     if (const cudaError_t status = detail::rans_encode_launch(args); status != cudaSuccess) {
         return detail::to_resource_error(status);
     }
+    timer.mark(2);
 
     if (core::Result<void, core::ResourceError> status =
-            copy_d2h_async(states_buffer.value().data(), states_host.value().data(), lane_bytes,
-                           stream.handle());
+            copy_d2h_async(states_buffer, states_host, lane_bytes, stream.handle());
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_d2h_async(lengths_buffer.value().data(), lengths_host.value().data(), lane_bytes,
-                           stream.handle());
+            copy_d2h_async(lengths_buffer, lengths_host, lane_bytes, stream.handle());
         !status) {
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
-            copy_d2h_async(error_buffer.value().data(), error_host.value().data(),
-                           sizeof(std::uint32_t), stream.handle());
+            copy_d2h_async(error_buffer, error_host, sizeof(std::uint32_t), stream.handle());
         !status) {
         return status.error();
     }
@@ -480,8 +692,7 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
         return status.error();
     }
 
-    const std::uint32_t error_code =
-        *static_cast<const std::uint32_t*>(error_host.value().data());
+    const std::uint32_t error_code = *static_cast<const std::uint32_t*>(error_host);
     if (error_code != 0) {
         // Bit 1 is a symbol with a zero frequency (invalid input); the other
         // bits mean the two kernel passes disagreed (a bug).
@@ -491,7 +702,7 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
 
     // Copy only the written regions back: the lengths are known now, and the
     // rest of the caller's slots is left untouched.
-    const auto* lengths_ready = static_cast<const std::uint32_t*>(lengths_host.value().data());
+    const auto* lengths_ready = static_cast<const std::uint32_t*>(lengths_host);
     for (std::size_t index = 0; index < frames.size(); ++index) {
         std::uint64_t region_total = 0;
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
@@ -503,22 +714,25 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
         const std::size_t start =
             static_cast<std::size_t>(frames[index].out_offset) + header_stride;
         if (core::Result<void, core::ResourceError> status = copy_d2h_async(
-                static_cast<const std::uint8_t*>(payload_buffer.value().data()) + start,
+                static_cast<const std::uint8_t*>(payload_buffer) + start,
                 payload_out.data() + start, region_total, stream.handle());
             !status) {
             return status.error();
         }
     }
+    timer.mark(3);
     if (core::Result<void, core::ResourceError> status = stream.synchronize(); !status) {
         return status.error();
+    }
+    if (timings != nullptr) {
+        *timings = timer.elapsed();
     }
 
     // --- Header assembly and statistics -----------------------------------
     RansEncodeStats stats;
     stats.frames = frames.size();
     stats.symbols = total_symbols;
-    const auto* states = static_cast<const std::uint32_t*>(states_host.value().data());
-    const auto* lengths = lengths_ready;
+    const auto* states = static_cast<const std::uint32_t*>(states_host);
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const RansEncodeInput& frame = frames[index];
         std::byte* header = payload_out.data() + frame.out_offset;
@@ -527,8 +741,8 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
             const std::size_t entry = index * lanes + lane;
             store_u32_le(header + 4 + 4 * lane, states[entry]);
-            store_u32_le(header + 4 + 4 * lanes + 4 * lane, lengths[entry]);
-            region_total += lengths[entry];
+            store_u32_le(header + 4 + 4 * lanes + 4 * lane, lengths_ready[entry]);
+            region_total += lengths_ready[entry];
         }
         stats.bytes_out += header_stride + region_total;
     }

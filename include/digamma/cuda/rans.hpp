@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 
 #include "digamma/config.hpp"
@@ -46,6 +47,45 @@ enum class RansStatus : std::uint8_t {
 
 [[nodiscard]] const char* to_string(RansStatus status) noexcept;
 
+// Optional per-call breakdown measured with CUDA events on the caller's
+// stream. Only filled when a pointer to it is passed to the workspace
+// overloads; the fields are zero otherwise.
+struct RansTimings {
+    double h2d_ms = 0.0;     // host-to-device copies
+    double kernel_ms = 0.0;  // kernel execution only
+    double d2h_ms = 0.0;     // device-to-host copies
+};
+
+// Reusable device and pinned-host staging for repeated rANS calls. Buffers
+// are kept between calls and grow on demand, which removes the
+// cudaMalloc/cudaFree/cudaHostAlloc cost from the hot path. A workspace is not
+// thread-safe and belongs to one device/context; the buffers are never
+// shrunk, so cached_*_bytes() reports the high-water mark.
+class RansWorkspace {
+public:
+    RansWorkspace();
+    ~RansWorkspace();
+
+    RansWorkspace(RansWorkspace&& other) noexcept;
+    RansWorkspace& operator=(RansWorkspace&& other) noexcept;
+    RansWorkspace(const RansWorkspace&) = delete;
+    RansWorkspace& operator=(const RansWorkspace&) = delete;
+
+    [[nodiscard]] std::size_t cached_device_bytes() const noexcept;
+    [[nodiscard]] std::size_t cached_host_bytes() const noexcept;
+
+    // Threads per CTA used by the kernels: 128, 256 (default) or 512.
+    // Returns false and keeps the current value for anything else.
+    [[nodiscard]] int block_size() const noexcept;
+    bool set_block_size(int threads);
+
+private:
+    friend struct RansWorkspaceAccess;
+
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Aggregate result of one rans_decode_frames() call.
 struct RansDecodeStats {
     std::uint64_t frames = 0;       // frames in the batch
@@ -77,6 +117,18 @@ struct RansDecodeStats {
     std::span<std::byte> output,
     Stream& stream);
 
+// Same as above but reuses `workspace` for the device and pinned staging and
+// optionally reports the per-phase timings. The workspace must have been used
+// with the same device; its first call allocates, later calls reuse.
+[[nodiscard]] core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
+    const std::uint16_t freq[256],
+    std::uint32_t lanes,
+    std::span<const RansFrameView> frames,
+    std::span<std::byte> output,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings = nullptr);
+
 // One frame to encode. `out_offset` is the byte offset in the payload buffer
 // where the frame's serialised bytes are written:
 // `raw_size u32 | state[N] u32 | lane_len[N] u32 | regions`, exactly the
@@ -106,6 +158,16 @@ struct RansEncodeStats {
     std::span<const RansEncodeInput> frames,
     std::span<std::byte> payload_out,
     Stream& stream);
+
+// Workspace/timing overload of the encoder, see the decoder comment.
+[[nodiscard]] core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t freq[256],
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream,
+    RansWorkspace& workspace,
+    RansTimings* timings = nullptr);
 
 }  // namespace digamma::cuda
 

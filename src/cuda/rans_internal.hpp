@@ -27,6 +27,7 @@ struct RansLaunchArgs {
     std::uint8_t* output = nullptr;               // device
     std::uint8_t* statuses = nullptr;             // device, one byte per frame
     cudaStream_t stream = nullptr;
+    int block_size = 256;                        // threads per CTA: 128/256/512
 };
 
 // Launches the decode kernel. Returns the CUDA status of the launch.
@@ -54,6 +55,7 @@ struct RansEncodeLaunchArgs {
                                            //         bit 2 = pass mismatch,
                                            //         bit 4 = region mismatch
     cudaStream_t stream = nullptr;
+    int block_size = 256;                  // threads per CTA: 128/256/512
 };
 
 // Launches the encode kernel. Returns the CUDA status of the launch.

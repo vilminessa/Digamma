@@ -18,12 +18,10 @@ constexpr std::uint32_t kScale = 1u << kScaleBits;  // M = 4096
 constexpr std::uint32_t kScaleMask = kScale - 1;
 constexpr std::uint32_t kLowerBound = 1u << 23;  // L
 constexpr std::uint32_t kStateLimit = kLowerBound << 8;
-constexpr int kThreads = 256;
-constexpr int kWarps = kThreads / 32;
-
-// The second launch bound caps registers at 40 (measured: 40, no spills).
-// Residency is still 5 CTAs per SM because of the 17 KiB of shared memory.
-__global__ __launch_bounds__(kThreads, 6) void rans_decode_kernel(
+// The second launch bound caps registers at ~40 for full thread occupancy;
+// residency is still limited by the 17 KiB of shared memory.
+template <int Threads>
+__global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
     const std::uint16_t* __restrict__ freq,
     std::uint32_t lanes,
     const RansFrameDesc* __restrict__ frames,
@@ -43,7 +41,7 @@ __global__ __launch_bounds__(kThreads, 6) void rans_decode_kernel(
         }
     }
     __syncthreads();
-    for (int symbol = threadIdx.x; symbol < 256; symbol += kThreads) {
+    for (int symbol = threadIdx.x; symbol < 256; symbol += Threads) {
         const std::uint32_t f = freq[symbol];
         if (f == 0) {
             continue;
@@ -63,7 +61,7 @@ __global__ __launch_bounds__(kThreads, 6) void rans_decode_kernel(
     const std::uint32_t lane = warp_lane % lanes;
     const std::uint32_t slot = warp_lane / lanes;
     const std::uint32_t frames_per_warp = 32u / lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(kWarps);
+    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
     const std::uint32_t frame =
         static_cast<std::uint32_t>(blockIdx.x) * frames_per_cta + warp_id * frames_per_warp + slot;
 
@@ -152,19 +150,31 @@ __global__ __launch_bounds__(kThreads, 6) void rans_decode_kernel(
     }
 }
 
+template <int Threads>
+cudaError_t launch_decode(const RansLaunchArgs& args) {
+    const std::uint32_t frames_per_warp = 32u / args.lanes;
+    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(Threads / 32);
+    const std::uint32_t blocks = (args.frame_count + frames_per_cta - 1u) / frames_per_cta;
+    rans_decode_kernel<Threads><<<blocks, Threads, 0, args.stream>>>(
+        args.freq, args.lanes, args.frames, args.frame_count, args.header_arena,
+        args.payload_arena, args.output, args.statuses);
+    return cudaGetLastError();
+}
+
 }  // namespace
 
 cudaError_t rans_decode_launch(const RansLaunchArgs& args) {
     if (args.frame_count == 0) {
         return cudaSuccess;  // nothing to launch; the host already handles this
     }
-    const std::uint32_t frames_per_warp = 32u / args.lanes;
-    const std::uint32_t frames_per_cta = frames_per_warp * static_cast<std::uint32_t>(kWarps);
-    const std::uint32_t blocks = (args.frame_count + frames_per_cta - 1u) / frames_per_cta;
-    rans_decode_kernel<<<blocks, kThreads, 0, args.stream>>>(
-        args.freq, args.lanes, args.frames, args.frame_count, args.header_arena,
-        args.payload_arena, args.output, args.statuses);
-    return cudaGetLastError();
+    switch (args.block_size) {
+        case 128:
+            return launch_decode<128>(args);
+        case 512:
+            return launch_decode<512>(args);
+        default:
+            return launch_decode<256>(args);
+    }
 }
 
 }  // namespace digamma::cuda::detail
