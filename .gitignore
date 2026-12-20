@@ -5,6 +5,7 @@ out/
 bench/corpus/
 bench/results/
 bench/tmp/
+tests/fuzz/corpus/
 __pycache__/
 *.pyc
 CMakeUserPresets.json
