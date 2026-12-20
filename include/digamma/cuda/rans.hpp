@@ -77,6 +77,36 @@ struct RansDecodeStats {
     std::span<std::byte> output,
     Stream& stream);
 
+// One frame to encode. `out_offset` is the byte offset in the payload buffer
+// where the frame's serialised bytes are written:
+// `raw_size u32 | state[N] u32 | lane_len[N] u32 | regions`, exactly the
+// layout produced by digamma::codec::rans::write_frame.
+struct RansEncodeInput {
+    std::span<const std::byte> symbols;
+    std::uint32_t out_offset = 0;
+};
+
+struct RansEncodeStats {
+    std::uint64_t frames = 0;
+    std::uint64_t symbols = 0;   // sum of the input symbol counts
+    std::uint64_t bytes_out = 0; // serialised frame bytes (header + regions)
+};
+
+// Encodes every frame on the GPU (same lane mapping as the decoder) and writes
+// the serialised frames into `payload_out` at their `out_offset` slots.
+//
+// The frequency table must sum to M = 4096, `lanes` must be 1..32, every frame
+// must have at least one symbol and every symbol must have a non-zero
+// frequency. Each slot needs room for the worst case
+// (4 + 8*lanes + 2*symbols bytes); the slots must not overlap. The call
+// synchronizes before returning.
+[[nodiscard]] core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
+    const std::uint16_t freq[256],
+    std::uint32_t lanes,
+    std::span<const RansEncodeInput> frames,
+    std::span<std::byte> payload_out,
+    Stream& stream);
+
 }  // namespace digamma::cuda
 
 #endif  // DIGAMMA_HAS_CUDA

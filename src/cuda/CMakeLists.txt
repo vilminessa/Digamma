@@ -14,7 +14,8 @@ set(DIGAMMA_CUDA_SOURCES
     rans.cpp
     resources.cpp
     kernels/checksum.cu
-    kernels/rans_decode.cu)
+    kernels/rans_decode.cu
+    kernels/rans_encode.cu)
 
 add_library(digamma_cuda OBJECT ${DIGAMMA_CUDA_SOURCES})
 
