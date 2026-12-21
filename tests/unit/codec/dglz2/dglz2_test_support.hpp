@@ -283,4 +283,33 @@ inline std::array<std::uint64_t, 8> stream_raw_totals(std::span<const std::byte>
     return totals;
 }
 
+// Per-stream directory totals: raw is the number of symbols the stream
+// carries, comp is what its frames occupy ("cooked") after rANS.
+struct StreamTotals {
+    std::array<std::uint64_t, 8> raw{};
+    std::array<std::uint64_t, 8> comp{};
+};
+
+inline StreamTotals stream_totals(std::span<const std::byte> payload, const Layout& layout) {
+    StreamTotals totals;
+    std::size_t entry = 0;
+    for (std::size_t stream = 0; stream < 8; ++stream) {
+        if ((layout.stream_mask & (1u << stream)) == 0) {
+            continue;
+        }
+        for (std::uint32_t segment = 0; segment < layout.num_segments; ++segment) {
+            totals.raw[stream] += load_u32(payload, layout.directory_offset + entry * 8);
+            totals.comp[stream] += load_u32(payload, layout.directory_offset + entry * 8 + 4);
+            ++entry;
+        }
+    }
+    return totals;
+}
+
+// The eight DGLZ2 streams in wire order (docs/DGLZ2.md §4.1).
+inline const char* stream_name(std::size_t index) {
+    static constexpr const char* kNames[8] = {"LIT", "LL", "ML", "D0", "D1", "D2", "REP", "SLOT"};
+    return kNames[index];
+}
+
 }  // namespace dglz2_test
