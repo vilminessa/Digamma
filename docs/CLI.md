@@ -94,12 +94,18 @@ separators listed below. Long names may be written with **one or two dashes**
 | `-bd` | `-bd` | same as `--progress=none` |
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
+| `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
+| `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
+| `--cpu-fallback` | `--cpu-fallback`, `-cpu-fallback` | allow the CPU fallback (default) |
+| `--gpu-max-memory=SIZE` | `--gpu-max-memory=SIZE`, `-gpu-max-memory=SIZE` | GPU memory limit; K/M/G binary suffix, no suffix = MiB (§4.3) |
 | `--` | `--` | end of switches |
 
 Repetition rules:
 
-* Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`, `-p`)
-  keep the **last** value.
+* Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
+  `--device`, `--gpu-max-memory`, `-p`) keep the **last** value.
+* `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
+  including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
   `verbose - quiet`. Informational messages are suppressed when
   `quiet > verbose`.
@@ -142,6 +148,34 @@ anyway. It will be added together with confirmation prompts.
 | `0` | `kStore` | store blocks uncompressed |
 | `1`..`5` | `kFast` | try the fast preset, fall back to store |
 | `6`..`9` | `kMax` | try the max preset, fall back to store |
+
+### 4.3 Device and memory selection
+
+`--device=SPEC` fills `core::ResourceLimits`:
+
+| Spec | `device` | `allow_cpu_fallback` |
+|------|----------|----------------------|
+| `auto` | nullopt (auto) | unchanged |
+| `cpu` | `-1` (force CPU) | unchanged |
+| `gpu` | nullopt (auto GPU) | `false` |
+| `gpu:N` or `N` | `N` | `false` |
+
+The GPU forms clear the CPU fallback when they are parsed; a later
+`--cpu-fallback` turns it back on, and a later `--no-cpu-fallback` turns it off.
+`--device` values are case-sensitive. Negative indexes (`--device=-1`,
+`--device=gpu:-1`), an empty `gpu:` and anything that is not a non-negative
+decimal number are usage errors (exit 3).
+
+`--gpu-max-memory=SIZE` sets `vram_bytes`. `SIZE` is a decimal number with an
+optional binary suffix: `K` = KiB, `M` = MiB, `G` = GiB (case-insensitive). No
+suffix means MiB, so `--gpu-max-memory=512` is 512 MiB. A `%` suffix is rejected
+(percentage limits are not supported), and zero, an empty value or trailing
+garbage is a usage error (exit 3).
+
+Requested resources are validated and shown by `dgm i` (text and
+`dgm.info/1` JSON), and are passed to the core operation options
+(`AddOptions`, `ExtractOptions`, `TestOptions`) for the resource layer to
+resolve.
 
 ---
 
@@ -319,8 +353,13 @@ Response of `dgm i --json`. With an archive (stdout):
 Without an archive the document describes the tool:
 
 ```json
-{"schema":"dgm.info/1","command":"info","archive":null,"tool":{"name":"Digamma","version":"0.1.0","cuda":false}}
+{"schema":"dgm.info/1","command":"info","archive":null,"tool":{"name":"Digamma","version":"0.1.0","cuda":false},"resources":{"device":"auto","cpu_fallback":true,"vram_bytes":null}}
 ```
+
+The `resources` object mirrors the requested limits (§4.3): `device` is
+`auto`, `cpu`, `gpu` or `gpu:N`, `cpu_fallback` is a boolean and `vram_bytes`
+is an integer or null. The text form prints the same values as
+`resources: device auto, cpu-fallback yes, vram-limit none`.
 
 ### 9.4 `dgm.add/1`
 

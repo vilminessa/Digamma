@@ -404,6 +404,36 @@ TEST(run_cli_utf8_argument) {
     REQUIRE(contains(result.err, "кириллица"));
 }
 
+TEST(run_cli_info_default_resources) {
+    const RunResult result = run({"dgm", "i"});
+    REQUIRE_EQ(result.code, ExitCode::kOk);
+    REQUIRE(contains(result.out, "resources: device auto"));
+    REQUIRE(contains(result.out, "cpu-fallback yes"));
+    REQUIRE(contains(result.out, "vram-limit none"));
+}
+
+TEST(run_cli_info_requested_resources) {
+    const RunResult result = run({"dgm", "i", "--device=gpu:1", "--gpu-max-memory=2G"});
+    REQUIRE_EQ(result.code, ExitCode::kOk);
+    REQUIRE(contains(result.out, "device gpu:1"));
+    REQUIRE(contains(result.out, "cpu-fallback no"));
+    REQUIRE(contains(result.out, "vram-limit 2.0 GiB"));
+}
+
+TEST(run_cli_info_resources_json) {
+    const RunResult result = run({"dgm", "i", "--json", "--device=cpu", "--gpu-max-memory=512M"});
+    REQUIRE_EQ(result.code, ExitCode::kOk);
+    REQUIRE(contains(result.out, "\"device\":\"cpu\""));
+    REQUIRE(contains(result.out, "\"cpu_fallback\":true"));
+    REQUIRE(contains(result.out, "\"vram_bytes\":536870912"));
+}
+
+TEST(run_cli_invalid_device) {
+    const RunResult result = run({"dgm", "i", "--device=foo"});
+    REQUIRE_EQ(result.code, ExitCode::kUsage);
+    REQUIRE(contains(result.err, "invalid device"));
+}
+
 TEST(run_cli_add_list_test) {
     TempDir temp;
     digamma::test::write_text_file(temp.path() / "a.txt", "alpha");

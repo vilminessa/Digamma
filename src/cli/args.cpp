@@ -1,6 +1,7 @@
 #include "args.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -76,6 +77,57 @@ bool parse_count(std::string_view text, int& value) {
         }
     }
     value = static_cast<int>(result);
+    return true;
+}
+
+// SIZE for --gpu-max-memory: decimal digits plus an optional binary suffix
+// K/M/G (1024, 1024^2, 1024^3). No suffix means MiB.
+bool parse_size(std::string_view text, std::uint64_t& bytes) {
+    if (text.empty()) {
+        return false;
+    }
+
+    std::uint64_t value = 0;
+    std::size_t digits = 0;
+    while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9') {
+        const auto digit = static_cast<std::uint64_t>(text[digits] - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return false;  // overflow
+        }
+        value = value * 10 + digit;
+        ++digits;
+    }
+    if (digits == 0) {
+        return false;
+    }
+
+    std::uint64_t multiplier = 1024ull * 1024ull;  // MiB
+    if (digits < text.size()) {
+        if (digits + 1 != text.size()) {
+            return false;  // trailing garbage, including '%'
+        }
+        switch (text[digits]) {
+            case 'k':
+            case 'K':
+                multiplier = 1024ull;
+                break;
+            case 'm':
+            case 'M':
+                multiplier = 1024ull * 1024ull;
+                break;
+            case 'g':
+            case 'G':
+                multiplier = 1024ull * 1024ull * 1024ull;
+                break;
+            default:
+                return false;
+        }
+    }
+
+    if (value > UINT64_MAX / multiplier) {
+        return false;
+    }
+    bytes = value * multiplier;
     return true;
 }
 
@@ -185,6 +237,10 @@ enum class OptionId {
     kOutputDir,
     kLevel,
     kStrictChecksums,
+    kDevice,
+    kNoCpuFallback,
+    kCpuFallback,
+    kGpuMaxMemory,
 };
 
 enum class ValueKind {
@@ -224,6 +280,10 @@ constexpr OptionSpec kOptions[] = {
     {"--dry-run", OptionId::kDryRun, ValueKind::kNone, 0},
     {"--no-auto-ext", OptionId::kNoAutoExt, ValueKind::kNone, 0},
     {"--strict-checksums", OptionId::kStrictChecksums, ValueKind::kNone, 0},
+    {"--device", OptionId::kDevice, ValueKind::kRequired, kStyleEquals},
+    {"--no-cpu-fallback", OptionId::kNoCpuFallback, ValueKind::kNone, 0},
+    {"--cpu-fallback", OptionId::kCpuFallback, ValueKind::kNone, 0},
+    {"--gpu-max-memory", OptionId::kGpuMaxMemory, ValueKind::kRequired, kStyleEquals},
     {"--password", OptionId::kPassword, ValueKind::kOptional, kStyleEquals},
     {"--overwrite", OptionId::kOverwrite, ValueKind::kRequired, kStyleEquals},
     {"--progress", OptionId::kProgress, ValueKind::kRequired, kStyleEquals},
@@ -372,6 +432,54 @@ ParseResult parse(std::span<const std::string> argv) {
                     break;
                 case OptionId::kStrictChecksums:
                     options.strict_checksums = true;
+                    break;
+                case OptionId::kDevice: {
+                    core::ResourceLimits& resources = options.resources;
+                    if (value == "auto") {
+                        resources.device.reset();
+                    } else if (value == "cpu") {
+                        resources.device = -1;
+                    } else if (value == "gpu") {
+                        resources.device.reset();
+                        resources.allow_cpu_fallback = false;
+                    } else {
+                        std::string_view text = value;
+                        if (starts_with(text, "gpu:")) {
+                            text.remove_prefix(4);
+                        }
+                        int device = 0;
+                        if (!parse_count(text, device)) {
+                            return fail(result, ParseError::kInvalidValue,
+                                "invalid device '" + std::string(value) +
+                                    "' (expected auto, cpu, gpu, gpu:N or N)");
+                        }
+                        resources.device = device;
+                        resources.allow_cpu_fallback = false;
+                    }
+                    break;
+                }
+                case OptionId::kNoCpuFallback:
+                    options.resources.allow_cpu_fallback = false;
+                    break;
+                case OptionId::kCpuFallback:
+                    options.resources.allow_cpu_fallback = true;
+                    break;
+                case OptionId::kGpuMaxMemory:
+                    if (!value.empty() && value.back() == '%') {
+                        return fail(result, ParseError::kInvalidValue,
+                            "percentage memory limits are not supported, use an absolute size "
+                            "such as 4G");
+                    }
+                    {
+                        std::uint64_t bytes = 0;
+                        if (!parse_size(value, bytes) || bytes == 0) {
+                            return fail(result, ParseError::kInvalidValue,
+                                "invalid memory limit '" + std::string(value) +
+                                    "' (expected SIZE with an optional K/M/G suffix; "
+                                    "no suffix means MiB)");
+                        }
+                        options.resources.vram_bytes = bytes;
+                    }
                     break;
                 case OptionId::kStdin:
                     options.stdin_data = true;
@@ -563,6 +671,10 @@ void print_help(std::ostream& out) {
     out << "  --password[=PASS] set a password (not supported yet)\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";
     out << "  --strict-checksums  fail on checksums this build cannot verify (x, e, t)\n";
+    out << "  --device=SPEC     auto, cpu, gpu, gpu:N or N\n";
+    out << "  --cpu-fallback    allow falling back to the CPU (default)\n";
+    out << "  --no-cpu-fallback forbid the CPU fallback\n";
+    out << "  --gpu-max-memory=SIZE  GPU memory limit (K/M/G, no suffix = MiB)\n";
     out << "  --                end of switches\n";
     out << "  -h, --help        show this help\n";
     out << "  --version         show version\n\n";

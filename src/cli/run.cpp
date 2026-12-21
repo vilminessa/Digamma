@@ -430,7 +430,18 @@ void write_info_json(std::ostream& out, std::string_view archive, const core::Ar
     out << writer.str() << '\n';
 }
 
-void write_tool_info_json(std::ostream& out) {
+// Human-readable form of the requested device selection.
+std::string describe_device(const core::ResourceLimits& resources) {
+    if (!resources.device.has_value()) {
+        return resources.allow_cpu_fallback ? "auto" : "gpu";
+    }
+    if (*resources.device < 0) {
+        return "cpu";
+    }
+    return "gpu:" + std::to_string(*resources.device);
+}
+
+void write_tool_info_json(std::ostream& out, const core::ResourceLimits& resources) {
     JsonWriter writer;
     writer.begin_object();
     writer.key("schema").value(schema_id("info"));
@@ -440,6 +451,16 @@ void write_tool_info_json(std::ostream& out) {
     writer.key("name").value(kProjectName);
     writer.key("version").value(kVersion);
     writer.key("cuda").value(DIGAMMA_CUDA_ENABLED != 0);
+    writer.end_object();
+    writer.key("resources").begin_object();
+    writer.key("device").value(describe_device(resources));
+    writer.key("cpu_fallback").value(resources.allow_cpu_fallback);
+    writer.key("vram_bytes");
+    if (resources.vram_bytes.has_value()) {
+        writer.value(*resources.vram_bytes);
+    } else {
+        writer.null_value();
+    }
     writer.end_object();
     writer.end_object();
     out << writer.str() << '\n';
@@ -596,6 +617,7 @@ ExitCode run_add(const ParsedArgs& args, Session& session) {
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();
     options.cancel = session.cancel;
+    options.resources = args.options.resources;
 
     const core::Result<void> result = core::create_archive(native_path(archive), items, options);
     progress.finish();
@@ -637,6 +659,7 @@ ExitCode run_extract(const ParsedArgs& args, Session& session, bool strip_paths)
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();
     options.cancel = session.cancel;
+    options.resources = args.options.resources;
 
     const core::Result<void> result = core::extract_archive(native_path(archive), options);
     progress.finish();
@@ -699,6 +722,7 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();
     options.cancel = session.cancel;
+    options.resources = args.options.resources;
 
     const core::Result<core::TestReport> result =
         core::test_archive_report(native_path(archive), options);
@@ -732,7 +756,7 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
 ExitCode run_info(const ParsedArgs& args, Session& session) {
     if (args.operands.empty()) {
         if (session.json) {
-            write_tool_info_json(session.out);
+            write_tool_info_json(session.out, args.options.resources);
         } else {
             session.out << "dgm " << kVersion << " (" << kProjectName << ")\n";
 #ifdef NDEBUG
@@ -743,6 +767,14 @@ ExitCode run_info(const ParsedArgs& args, Session& session) {
             session.out << "CUDA support: " << (DIGAMMA_CUDA_ENABLED != 0 ? "enabled" : "disabled")
                         << '\n';
             session.out << "commands: a x e l t u d i h (run 'dgm --help' for details)\n";
+            session.out << "resources: device " << describe_device(args.options.resources)
+                        << ", cpu-fallback "
+                        << (args.options.resources.allow_cpu_fallback ? "yes" : "no")
+                        << ", vram-limit "
+                        << (args.options.resources.vram_bytes.has_value()
+                                ? format_bytes(*args.options.resources.vram_bytes)
+                                : std::string("none"))
+                        << '\n';
         }
         return ExitCode::kOk;
     }
@@ -961,6 +993,9 @@ ValidationResult validate(const ParsedArgs& args) {
         return make_validation_error(
             ParseError::kInvalidValue,
             "option '--strict-checksums' is not supported by command '" + command + "'");
+    }
+    if (core::validate(options.resources) != core::ResourceError::kOk) {
+        return make_validation_error(ParseError::kInvalidValue, "invalid resource limits");
     }
     return {};
 }

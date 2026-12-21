@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 
+#include "digamma/core/resources.hpp"
+
 namespace digamma::cli {
 
 enum class CommandKind {
@@ -77,6 +79,14 @@ struct Options {
     // An empty string means "ask for the password later".
     std::optional<std::string> password;  // -p[PASS], --password[=PASS]
     bool no_auto_extension = false;       // --no-auto-ext
+
+    // Requested compute resources: --device, --cpu-fallback/--no-cpu-fallback
+    // and --gpu-max-memory. The device forms are:
+    //   auto       -> device nullopt (leave the fallback flag unchanged)
+    //   cpu        -> device -1
+    //   gpu        -> device nullopt, allow_cpu_fallback = false
+    //   gpu:N or N -> device N, allow_cpu_fallback = false
+    core::ResourceLimits resources;
 };
 
 struct ParsedArgs {

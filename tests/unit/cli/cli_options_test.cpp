@@ -422,3 +422,109 @@ TEST(strict_checksums_flag) {
     REQUIRE(absent.ok());
     REQUIRE(!absent.args.options.strict_checksums);
 }
+
+// --- device and resource selection ------------------------------------------
+
+TEST(device_forms) {
+    const auto parse_device = [](const char* token) {
+        return parse_args({"dgm", "i", token});
+    };
+
+    const ParseResult automatic = parse_device("--device=auto");
+    REQUIRE(automatic.ok());
+    REQUIRE(!automatic.args.options.resources.device.has_value());
+
+    const ParseResult cpu = parse_device("--device=cpu");
+    REQUIRE(cpu.ok());
+    REQUIRE(cpu.args.options.resources.device.has_value());
+    REQUIRE_EQ(cpu.args.options.resources.device.value(), -1);
+
+    const ParseResult gpu = parse_device("--device=gpu");
+    REQUIRE(gpu.ok());
+    REQUIRE(!gpu.args.options.resources.device.has_value());
+    REQUIRE(!gpu.args.options.resources.allow_cpu_fallback);
+
+    const ParseResult gpu_index = parse_device("--device=gpu:2");
+    REQUIRE(gpu_index.ok());
+    REQUIRE_EQ(gpu_index.args.options.resources.device.value(), 2);
+    REQUIRE(!gpu_index.args.options.resources.allow_cpu_fallback);
+
+    const ParseResult bare_index = parse_device("--device=3");
+    REQUIRE(bare_index.ok());
+    REQUIRE_EQ(bare_index.args.options.resources.device.value(), 3);
+    REQUIRE(!bare_index.args.options.resources.allow_cpu_fallback);
+}
+
+TEST(device_invalid_forms) {
+    const char* const bad[] = {
+        "--device=foo", "--device=gpu:-1", "--device=-1", "--device=gpu:",
+        "--device=gpu:x", "--device=",
+    };
+    for (const char* token : bad) {
+        const ParseResult result = parse_args({"dgm", "i", token});
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+}
+
+TEST(cpu_fallback_last_one_wins) {
+    const auto parse_fallback = [](std::initializer_list<const char*> extra) {
+        std::vector<std::string> argv{"dgm", "i"};
+        for (const char* token : extra) {
+            argv.emplace_back(token);
+        }
+        return digamma::cli::parse(argv);
+    };
+
+    REQUIRE(!parse_fallback({"--no-cpu-fallback"}).args.options.resources.allow_cpu_fallback);
+    REQUIRE(parse_fallback({"--cpu-fallback"}).args.options.resources.allow_cpu_fallback);
+    REQUIRE(parse_fallback({"--no-cpu-fallback", "--cpu-fallback"}).args.options.resources.allow_cpu_fallback);
+    REQUIRE(!parse_fallback({"--cpu-fallback", "--no-cpu-fallback"}).args.options.resources.allow_cpu_fallback);
+    // A GPU device form clears the fallback when it is seen; later flags win.
+    REQUIRE(parse_fallback({"--device=gpu", "--cpu-fallback"}).args.options.resources.allow_cpu_fallback);
+    REQUIRE(!parse_fallback({"--cpu-fallback", "--device=gpu"}).args.options.resources.allow_cpu_fallback);
+}
+
+TEST(gpu_max_memory_forms) {
+    const auto parse_limit = [](const char* token) {
+        return parse_args({"dgm", "i", token});
+    };
+
+    const ParseResult no_suffix = parse_limit("--gpu-max-memory=512");
+    REQUIRE(no_suffix.ok());
+    REQUIRE_EQ(no_suffix.args.options.resources.vram_bytes.value(), 512ull * 1024ull * 1024ull);
+
+    const ParseResult kilobytes = parse_limit("--gpu-max-memory=64K");
+    REQUIRE(kilobytes.ok());
+    REQUIRE_EQ(kilobytes.args.options.resources.vram_bytes.value(), 64ull * 1024ull);
+
+    const ParseResult megabytes = parse_limit("--gpu-max-memory=3M");
+    REQUIRE(megabytes.ok());
+    REQUIRE_EQ(megabytes.args.options.resources.vram_bytes.value(), 3ull * 1024ull * 1024ull);
+
+    const ParseResult gigabytes = parse_limit("--gpu-max-memory=2G");
+    REQUIRE(gigabytes.ok());
+    REQUIRE_EQ(gigabytes.args.options.resources.vram_bytes.value(), 2ull * 1024ull * 1024ull * 1024ull);
+
+    const ParseResult lowercase = parse_limit("--gpu-max-memory=1g");
+    REQUIRE(lowercase.ok());
+    REQUIRE_EQ(lowercase.args.options.resources.vram_bytes.value(), 1024ull * 1024ull * 1024ull);
+
+    const ParseResult repeated =
+        parse_args({"dgm", "i", "--gpu-max-memory=1G", "--gpu-max-memory=512M"});
+    REQUIRE(repeated.ok());
+    REQUIRE_EQ(repeated.args.options.resources.vram_bytes.value(), 512ull * 1024ull * 1024ull);
+}
+
+TEST(gpu_max_memory_invalid) {
+    const char* const bad[] = {
+        "--gpu-max-memory=0", "--gpu-max-memory=abc", "--gpu-max-memory=10%",
+        "--gpu-max-memory=1T", "--gpu-max-memory=-5", "--gpu-max-memory=",
+        "--gpu-max-memory=1.5G",
+    };
+    for (const char* token : bad) {
+        const ParseResult result = parse_args({"dgm", "i", token});
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+}
