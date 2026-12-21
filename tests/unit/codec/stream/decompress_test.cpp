@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/detail/stream/block_prefix.hpp"
 #include "stream_test_support.hpp"
 
 namespace {
@@ -570,6 +571,31 @@ TEST(decompress_constructor_error_domains) {
     REQUIRE_EQ(DecompressStream(kCodecDglz2, encoded).status(), Status::kUnsupported);
 }
 
+TEST(decompress_unknown_params_version_has_one_domain) {
+    const std::vector<std::byte> data = text_bytes(3000);
+    const dglz2::Result payload = dglz2::compress(data);
+    REQUIRE_EQ(payload.status, Status::kOk);
+
+    dglz2::CodecParams params = dglz2::params_of(dglz2::Config{});
+    std::vector<std::byte> encoded;
+    REQUIRE_EQ(dglz2::encode_params(params, encoded), Status::kOk);
+    encoded[0] = std::byte{1};  // a version this build does not know
+    params.version = 1;        // the same fields as the bytes above
+
+    // The 24-byte block...
+    dglz2::CodecParams parsed;
+    REQUIRE_EQ(dglz2::decode_params(encoded, parsed), Status::kUnsupported);
+    REQUIRE_EQ(DecompressStream(kCodecDglz2, encoded).status(), Status::kUnsupported);
+    // ... and the same fields through every typed path.
+    REQUIRE_EQ(DecompressStream(params).status(), Status::kUnsupported);
+    REQUIRE_EQ(digamma::codec::detail::stream::scan_dglz2(payload.bytes, params, 16u << 20).status,
+               digamma::codec::detail::stream::PrefixStatus::kUnsupported);
+    REQUIRE_EQ(dglz2::decompress(payload.bytes, static_cast<std::uint32_t>(data.size()), params).status,
+               Status::kUnsupported);
+    std::vector<std::byte> out(data.size());
+    REQUIRE_EQ(dglz2::decompress_into(payload.bytes, out, params), Status::kUnsupported);
+}
+
 TEST(decompress_lit_ctx_params_agree) {
     const std::vector<std::byte> data = text_bytes(4000);
     dglz2::Config plain_config;
@@ -786,8 +812,12 @@ TEST(decompress_limit_boundaries_are_inclusive) {
         CompressStream compressor = make_compressor(kCodecDglz2, kBlock);
         const std::vector<CollectedBlock> blocks = compress_blocks(data, compressor);
         REQUIRE(!blocks.empty());
+        std::size_t largest_payload = 0;
+        for (const CollectedBlock& block : blocks) {
+            largest_payload = std::max(largest_payload, block.payload.size());
+        }
         StreamLimits limits;
-        limits.max_block_payload = blocks[0].payload.size();
+        limits.max_block_payload = largest_payload;  // every block fits, none is rejected by accident
         DecompressStream decoder = make_decoder(kCodecDglz2, limits);
         REQUIRE(decompress_all(stream_bytes, decoder) == data);
     }

@@ -101,9 +101,10 @@ public:
     [[nodiscard]] std::uint32_t block_size() const noexcept { return block_size_; }
 
     // Accepts input. `consumed` is the number of bytes taken from `data`; the
-    // rest belongs to the next call. A full block is encoded as soon as it is
-    // complete: kOk with consumed == 0 (or with less than data.size())
-    // means a block is ready - drain it with next() and push again.
+    // rest belongs to the next call. Whether a block is ready is reported by
+    // next(), not by `consumed`: a push that exactly fills a block returns kOk
+    // with consumed == data.size() and a pending block, while an empty push
+    // returns kOk with consumed == 0 and nothing pending.
     [[nodiscard]] Status push(std::span<const std::byte> data, std::size_t& consumed) noexcept;
 
     // Encodes the current partial block (if any). kInvalid while a block is
@@ -167,9 +168,11 @@ public:
     [[nodiscard]] std::uint64_t total_out() const noexcept { return total_out_; }
 
     // Feeds stream bytes. `consumed` is the number of bytes taken from `data`.
-    // kOk with consumed == 0 means a decoded block is pending: drain it with
-    // next() and push again. An empty span is legal (it drains nothing and
-    // never loops). Not supported for a STORE stream (use push_block).
+    // Whether a decoded block is ready is reported by has_pending()/next(),
+    // not by `consumed`: a push can take everything and still leave a block
+    // pending, and an empty span is legal (kOk, consumed == 0; it drains
+    // nothing and never loops). Not supported for a STORE stream (use
+    // push_block).
     [[nodiscard]] Status push(std::span<const std::byte> data, std::size_t& consumed) noexcept;
 
     // Feeds one already-delimited block: the payload is `payload` and it

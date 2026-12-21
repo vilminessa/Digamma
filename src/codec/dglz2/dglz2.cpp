@@ -754,6 +754,11 @@ private:
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                                  const CodecParams& params, std::uint32_t max_block_size,
                                  Backend* entropy_backend, TokenBlock& out) {
+    if (params.version != kCodecParamsVersion) {
+        // Unknown version: a feature of a later format, not corruption (the
+        // same domain as decode_params() and the DGLZ v1 decoder).
+        return Status::kUnsupported;
+    }
     if (!params.valid()) {
         return Status::kInvalid;
     }
