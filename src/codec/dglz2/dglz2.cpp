@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "byte_io.hpp"
+#include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/detail/dglz2/parser.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
@@ -79,6 +80,54 @@ struct SegmentEntry {
         default:
             return Status::kInvalid;
     }
+}
+
+// Runs the optional accelerated backend for one decode job; a backend that
+// declines or fails is replaced by the CPU reference, which is also the
+// default. Data errors are never retried on the CPU.
+[[nodiscard]] DecodeOutcome decode_with_backend(Backend* backend, const DecodeJob& job,
+                                                std::span<std::byte> out) {
+    if (backend != nullptr) {
+        DecodeOutcome outcome;
+        try {
+            outcome = backend->decode(job, out);
+        } catch (...) {
+            // The seam contract says decode() must not throw; a broken
+            // implementation is a backend failure, never an escaping exception.
+            outcome = DecodeOutcome{BackendError::kDeviceError, Status::kOk};
+        }
+        if (outcome.error == BackendError::kOk) {
+            return outcome;
+        }
+    }
+    const std::unique_ptr<Backend> cpu = make_cpu_entropy_backend();
+    const DecodeOutcome outcome = cpu->decode(job, out);
+    if (outcome.error != BackendError::kOk) {
+        return DecodeOutcome{BackendError::kOk, Status::kInvalid};
+    }
+    return outcome;
+}
+
+// Encode counterpart of decode_with_backend().
+[[nodiscard]] EncodeOutcome encode_with_backend(Backend* backend, const EncodeJob& job,
+                                                std::span<std::byte> payload_out) {
+    if (backend != nullptr) {
+        EncodeOutcome outcome;
+        try {
+            outcome = backend->encode(job, payload_out);
+        } catch (...) {
+            outcome = EncodeOutcome{BackendError::kDeviceError, Status::kOk};
+        }
+        if (outcome.error == BackendError::kOk) {
+            return outcome;
+        }
+    }
+    const std::unique_ptr<Backend> cpu = make_cpu_entropy_backend();
+    const EncodeOutcome outcome = cpu->encode(job, payload_out);
+    if (outcome.error != BackendError::kOk) {
+        return EncodeOutcome{BackendError::kOk, Status::kInvalid};
+    }
+    return outcome;
 }
 
 void append_distance(TokenStreams& streams, StreamIndex index, std::uint32_t segment,
@@ -354,7 +403,7 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
 // frames. The feature choice only affects this stage; the token streams come
 // from the LZ parse.
 [[nodiscard]] Status pack_block(const TokenStreams& streams, const BlockHeader& base, bool lit_ctx,
-                                std::uint8_t ctx_bits, std::uint32_t lanes,
+                                std::uint8_t ctx_bits, std::uint32_t lanes, Backend* entropy_backend,
                                 std::vector<std::byte>& out) {
     BlockHeader header = base;
     header.stream_mask = stream_mask_of(streams);
@@ -367,7 +416,6 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     }
     const std::uint32_t segments = header.num_segments;
 
-    const rans::CoderParams params;
     std::array<FrequencyTable, kStreamCount> tables{};
     LitModel lit_model;
     for (std::size_t index = 1; index < kStreamCount; ++index) {
@@ -431,11 +479,29 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     const std::size_t directory_offset = out.size();
     out.resize(directory_offset + entry_count * 8, std::byte{0});
 
-    // Reused across segments: the per-lane regions and the frame buffer keep
-    // their capacity instead of being reallocated for every segment.
-    EncoderOutput encoded;
-    std::vector<std::byte> frame;
-    std::size_t entry_index = 0;
+    // One backend job for the whole block: every (stream, segment) slice is a
+    // frame in a scratch payload (its slot is the worst case of the encoder),
+    // and the actual bytes are appended in directory order afterwards.
+    ContextModel context_model;
+    if (lit_ctx) {
+        context_model.ctx_bits = ctx_bits;
+        context_model.presence = lit_model.presence;
+        context_model.tables =
+            std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
+    }
+
+    struct PendingEncode {
+        std::uint32_t raw_size = 0;
+        std::uint32_t slot = 0;
+        std::size_t entry = 0;  // index of the directory record
+    };
+    std::vector<EncodeFrameJob> frame_jobs;
+    std::vector<PendingEncode> pending;
+    frame_jobs.reserve(entry_count);
+    pending.reserve(entry_count);
+    std::uint64_t slot_total = 0;
+    std::uint64_t total_symbols = 0;
+    std::size_t entry_index = 0;  // directory record of the current slice
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
@@ -445,29 +511,19 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
         std::size_t offset = 0;
         for (std::uint32_t segment = 0; segment < segments; ++segment) {
             const std::uint32_t raw_size = segment_sizes[segment];
-            std::byte* record = out.data() + directory_offset + entry_index * 8;
-            detail::store_u32_le(record, raw_size);
             if (raw_size != 0) {
                 const std::span<const std::byte> slice(stream.data() + offset, raw_size);
-                Status status = Status::kInvalid;
-                if (index == 0 && lit_ctx) {
-                    status = encode_lit(slice, lit_model, params, lanes, encoded);
-                } else {
-                    status = from_rans_status(
-                        rans::encode(slice, tables[index], params, lanes, encoded));
-                }
-                if (!ok(status)) {
-                    return status;
-                }
-                if (rans::write_frame(encoded, raw_size, frame) != rans::Status::kOk) {
-                    return Status::kInvalid;
-                }
-                if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
-                    return Status::kInvalid;
-                }
-                detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
-                // `record` is dead after this insert may reallocate `out`.
-                out.insert(out.end(), frame.begin(), frame.end());
+                EncodeFrameJob job;
+                job.table_index = static_cast<std::uint32_t>(index);
+                job.context = (index == 0 && lit_ctx) ? &context_model : nullptr;
+                job.symbols = slice;
+                job.out_offset = static_cast<std::uint32_t>(slot_total);
+                frame_jobs.push_back(job);
+                pending.push_back(PendingEncode{raw_size, job.out_offset, entry_index});
+
+                // Worst case of the encoder: header plus two payload bytes per symbol.
+                slot_total += 4 + 8ull * lanes + 2ull * raw_size;
+                total_symbols += raw_size;
             }
             ++entry_index;
             offset += raw_size;
@@ -479,10 +535,39 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     if (entry_index != entry_count) {
         return Status::kInvalid;
     }
+    if (slot_total > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;  // the seam addresses slots with u32
+    }
+    std::vector<std::byte> scratch(static_cast<std::size_t>(slot_total));
+    std::vector<std::uint32_t> written(pending.size(), 0);
+    if (!frame_jobs.empty()) {
+        const EncodeJob job{lanes, std::span<const rans::FrequencyTable>(tables), frame_jobs,
+                            total_symbols, written};
+        const EncodeOutcome outcome = encode_with_backend(entropy_backend, job, scratch);
+        if (!ok(outcome.status)) {
+            return outcome.status;
+        }
+    }
+
+    // Assemble the frames in directory order. `record` is re-fetched after
+    // every insert because it may reallocate `out`.
+    for (std::size_t index = 0; index < pending.size(); ++index) {
+        const PendingEncode& item = pending[index];
+        const std::uint32_t frame_size = written[index];
+        if (frame_size == 0) {
+            return Status::kInvalid;
+        }
+        std::byte* record = out.data() + directory_offset + item.entry * 8;
+        detail::store_u32_le(record, item.raw_size);
+        detail::store_u32_le(record + 4, frame_size);
+        out.insert(out.end(), scratch.begin() + item.slot,
+                   scratch.begin() + item.slot + frame_size);
+    }
     return Status::kOk;
 }
 
-Result compress_impl(std::span<const std::byte> data, const Config& config) {
+Result compress_impl(std::span<const std::byte> data, const Config& config,
+                     Backend* entropy_backend) {
     if (data.empty()) {
         return {Status::kInvalid, {}};
     }
@@ -553,8 +638,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         if (!ok(stream_status)) {
             return {stream_status, {}};
         }
-        const Status pack_status =
-            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes, packed);
+        const Status pack_status = pack_block(streams, base, features.lit_ctx,
+                                              config.lit_ctx_bits, config.lanes,
+                                              entropy_backend, packed);
         if (!ok(pack_status)) {
             return {pack_status, {}};
         }
@@ -635,7 +721,7 @@ private:
 
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                                  const CodecParams& params, std::uint32_t max_block_size,
-                                 TokenBlock& out) {
+                                 Backend* entropy_backend, TokenBlock& out) {
     if (!params.valid()) {
         return Status::kInvalid;
     }
@@ -673,7 +759,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kInvalid;
     }
 
-    const rans::CoderParams rans_params;
     std::size_t cursor = kHeaderSize;
 
     // LIT context presence bitmap, then the context tables.
@@ -793,9 +878,28 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         }
     }
 
-    // Second pass: parse and decode the frames in directory order.
+    // Second pass: parse every frame into one backend job. The frames are
+    // decoded into a single arena (each at its own offset) and scattered back
+    // into the streams afterwards, so a backend does one round trip per stage
+    // instead of one per frame.
+    ContextModel context_model;
+    context_model.ctx_bits = params.lit_ctx_bits;
+    context_model.presence = lit_model.presence;
+    context_model.tables =
+        std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
+
+    struct PendingFrame {
+        std::size_t stream = 0;
+        std::uint32_t segment = 0;
+        std::uint32_t raw_size = 0;
+        std::uint32_t out_offset = 0;
+    };
     FrameView frame;
-    std::vector<std::byte> segment_data;
+    std::vector<DecodeFrameJob> frame_jobs;
+    std::vector<PendingFrame> pending;
+    frame_jobs.reserve(entry_count);
+    pending.reserve(entry_count);
+    std::uint64_t total_raw = 0;
     entry_index = 0;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -817,8 +921,8 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             // check it anyway so a future rANS change cannot silently leave
             // bytes unread.
             std::size_t consumed = 0;
-            const Status frame_status =
-                from_rans_status(rans::read_frame(payload.subspan(cursor, entry.comp_size), lanes, frame, consumed));
+            const Status frame_status = from_rans_status(
+                rans::read_frame(payload.subspan(cursor, entry.comp_size), lanes, frame, consumed));
             if (!ok(frame_status)) {
                 return frame_status;
             }
@@ -828,27 +932,42 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             if (frame.raw_size != entry.raw_size) {
                 return Status::kCorrupt;
             }
+            if (total_raw > std::numeric_limits<std::uint32_t>::max()) {
+                return Status::kInvalid;  // the seam addresses the arena with u32
+            }
 
-            Status decode_status = Status::kInvalid;
-            if (index == to_index(StreamIndex::kLit) && lit_ctx) {
-                decode_status = decode_lit(frame.state, frame.lane_len, frame.payload, frame.raw_size,
-                                           expected_size, lit_model, rans_params, lanes, segment_data);
-            } else {
-                decode_status = from_rans_status(
-                    rans::decode(frame.state, frame.lane_len, frame.payload, frame.raw_size, expected_size,
-                                 luts[index], rans_params, lanes, segment_data));
-            }
-            if (!ok(decode_status)) {
-                return decode_status;
-            }
-            streams.data[index].insert(streams.data[index].end(), segment_data.begin(), segment_data.end());
-            streams.segment_sizes[index][segment] = entry.raw_size;
+            DecodeFrameJob job;
+            job.table_index = static_cast<std::uint32_t>(index);
+            job.context = (index == to_index(StreamIndex::kLit) && lit_ctx) ? &context_model
+                                                                           : nullptr;
+            job.raw_size = entry.raw_size;
+            job.out_offset = static_cast<std::uint32_t>(total_raw);
+            job.frame = payload.subspan(cursor, entry.comp_size);
+            frame_jobs.push_back(job);
+            pending.push_back(PendingFrame{index, segment, entry.raw_size, job.out_offset});
+            total_raw += entry.raw_size;
             cursor += entry.comp_size;
         }
     }
 
     if (cursor != payload.size()) {
         return Status::kCorrupt;  // bytes after the last frame
+    }
+
+    std::vector<std::byte> token_buffer(static_cast<std::size_t>(total_raw));
+    if (!frame_jobs.empty()) {
+        const DecodeJob job{lanes, std::span<const rans::FrequencyTable>(tables), frame_jobs,
+                            total_raw};
+        const DecodeOutcome outcome = decode_with_backend(entropy_backend, job, token_buffer);
+        if (!ok(outcome.status)) {
+            return outcome.status;
+        }
+    }
+    for (const PendingFrame& item : pending) {
+        std::vector<std::byte>& stream = streams.data[item.stream];
+        stream.insert(stream.end(), token_buffer.begin() + item.out_offset,
+                      token_buffer.begin() + item.out_offset + item.raw_size);
+        streams.segment_sizes[item.stream][item.segment] = item.raw_size;
     }
 
     out.header = header;
@@ -1014,9 +1133,10 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
 Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                    const CodecParams& params, std::uint32_t max_block_size,
-                   std::vector<std::byte>& out) {
+                   Backend* entropy_backend, std::vector<std::byte>& out) {
     TokenBlock block;
-    const Status status = decode_token_streams_impl(payload, expected_size, params, max_block_size, block);
+    const Status status = decode_token_streams_impl(payload, expected_size, params, max_block_size,
+                                                    entropy_backend, block);
     if (!ok(status)) {
         return status;
     }
@@ -1026,8 +1146,13 @@ Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_si
 }  // namespace
 
 Result compress(std::span<const std::byte> data, const Config& config) {
+    return compress(data, config, nullptr);
+}
+
+Result compress(std::span<const std::byte> data, const Config& config,
+                Backend* entropy_backend) {
     try {
-        return compress_impl(data, config);
+        return compress_impl(data, config, entropy_backend);
     } catch (const std::bad_alloc&) {
         return {Status::kOutOfMemory, {}};
     }
@@ -1060,9 +1185,16 @@ CodecParams params_of(const Config& config) noexcept {
 
 Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                   const CodecParams& params, std::uint32_t max_block_size) {
+    return decompress(payload, expected_size, params, max_block_size, nullptr);
+}
+
+Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                  const CodecParams& params, std::uint32_t max_block_size,
+                  Backend* entropy_backend) {
     try {
         std::vector<std::byte> out;
-        const Status status = decode_impl(payload, expected_size, params, max_block_size, out);
+        const Status status =
+            decode_impl(payload, expected_size, params, max_block_size, entropy_backend, out);
         if (!ok(status)) {
             return {status, {}};
         }
@@ -1074,8 +1206,15 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
 
 Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
                             const CodecParams& params, TokenBlock& out, std::uint32_t max_block_size) {
+    return decode_token_streams(payload, expected_size, params, out, max_block_size, nullptr);
+}
+
+Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                            const CodecParams& params, TokenBlock& out,
+                            std::uint32_t max_block_size, Backend* entropy_backend) {
     try {
-        return decode_token_streams_impl(payload, expected_size, params, max_block_size, out);
+        return decode_token_streams_impl(payload, expected_size, params, max_block_size,
+                                         entropy_backend, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }
@@ -1091,13 +1230,19 @@ Status reconstruct(const TokenBlock& block, const CodecParams& params, std::vect
 
 Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                   const Config& config) {
+    return decompress(payload, expected_size, config, nullptr);
+}
+
+Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                  const Config& config, Backend* entropy_backend) {
     const Status config_status = config.validate();
     if (!ok(config_status)) {
         return {config_status, {}};
     }
     // The Config overload is driven by the whole configuration: its block
     // limit must be honoured, not silently replaced by a default argument.
-    return decompress(payload, expected_size, params_of(config), config.max_block_size);
+    return decompress(payload, expected_size, params_of(config), config.max_block_size,
+                      entropy_backend);
 }
 
 Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
@@ -1112,7 +1257,7 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
         TokenBlock block;
         const Status status =
             decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
-                                      max_block_size, block);
+                                      max_block_size, nullptr, block);
         if (!ok(status)) {
             return status;
         }

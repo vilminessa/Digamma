@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "digamma/codec/detail/dglz2/streams.hpp"
+#include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 
 namespace digamma::codec::dglz2 {
@@ -26,6 +27,11 @@ struct TokenBlock {
 [[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
                                           const CodecParams& params, TokenBlock& out,
                                           std::uint32_t max_block_size = kMaxBlockSize);
+
+// Same, with an optional entropy backend (nullptr = the CPU reference).
+[[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                          const CodecParams& params, TokenBlock& out,
+                                          std::uint32_t max_block_size, Backend* entropy_backend);
 
 // Rebuilds the block from entropy-decoded token streams; `out` is overwritten.
 // Every failure of this stage is kCorrupt.

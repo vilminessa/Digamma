@@ -10,6 +10,7 @@ find_package(CUDAToolkit REQUIRED)
 
 set(DIGAMMA_CUDA_SOURCES
     buffer.cpp
+    dglz2_backend.cpp
     device.cpp
     rans.cpp
     rans_backend.cpp

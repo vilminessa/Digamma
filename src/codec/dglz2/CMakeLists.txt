@@ -2,6 +2,7 @@
 # context-modelled literals, assembled into the block payload defined by
 # docs/DGLZ2.md.
 set(DIGAMMA_CODEC_DGLZ2_SOURCES
+    backend.cpp
     dglz2.cpp
     match_finder.cpp
     params.cpp

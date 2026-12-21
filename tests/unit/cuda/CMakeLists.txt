@@ -40,6 +40,19 @@ digamma_set_warnings(digamma_cuda_rans_lit_test)
 
 add_test(NAME unit.cuda.rans_lit COMMAND digamma_cuda_rans_lit_test)
 
+# The DGLZ2 seam test uses the DGLZ2 codec as its reference and its corpus
+# helpers, so that test directory is on the include path too.
+add_executable(digamma_cuda_dglz2_seam_test dglz2_seam_test.cpp)
+target_include_directories(digamma_cuda_dglz2_seam_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+target_link_libraries(digamma_cuda_dglz2_seam_test PRIVATE
+    digamma_core
+    digamma_codec_dglz2
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_dglz2_seam_test)
+
+add_test(NAME unit.cuda.dglz2_seam COMMAND digamma_cuda_dglz2_seam_test)
+
 # The DGLZ adapter test uses the codec layer as its reference.
 add_executable(digamma_cuda_dglz_backend_test dglz_backend_test.cpp)
 target_link_libraries(digamma_cuda_dglz_backend_test PRIVATE

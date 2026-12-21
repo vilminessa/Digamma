@@ -1,0 +1,218 @@
+// CPU reference implementation of the DGLZ2 entropy backend seam: the same
+// rans::decode / decode_lit and rans::encode / encode_lit calls the codec made
+// directly before the seam existed. It is also the fallback of every
+// accelerated backend.
+
+#include "digamma/codec/dglz2/backend.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <span>
+#include <vector>
+
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
+#include "digamma/codec/rans/codec.hpp"
+#include "rans_ctx.hpp"
+
+namespace digamma::codec::dglz2 {
+namespace {
+
+[[nodiscard]] Status from_rans_status(rans::Status status) noexcept {
+    switch (status) {
+        case rans::Status::kOk:
+            return Status::kOk;
+        case rans::Status::kTruncated:
+            return Status::kTruncated;
+        case rans::Status::kCorrupt:
+            return Status::kCorrupt;
+        case rans::Status::kInvalid:
+            return Status::kInvalid;
+        case rans::Status::kOutOfMemory:
+            return Status::kOutOfMemory;
+        case rans::Status::kUnsupported:
+        default:
+            return Status::kInvalid;
+    }
+}
+
+// Expands the seam's context model into the CPU LitModel (tables, prefix sums
+// and the decode LUTs). The caller keeps it for the whole call: every LIT frame
+// of one block shares the model.
+[[nodiscard]] bool expand_context(const ContextModel& model, LitModel& lit) {
+    lit = LitModel{};
+    lit.ctx_bits = model.ctx_bits;
+    lit.presence = model.presence;
+    const std::size_t context_count = std::size_t{1} << model.ctx_bits;
+    if (model.tables.size() < context_count) {
+        return false;
+    }
+    for (std::size_t context = 0; context < context_count; ++context) {
+        if (((static_cast<unsigned>(model.presence) >> context) & 1u) == 0u) {
+            continue;
+        }
+        lit.tables[context] = model.tables[context];
+        rans::build_cum(lit.tables[context].freq, lit.tables[context].cum);
+        if (rans::build_lut(lit.tables[context], rans::kScale, lit.luts[context]) !=
+            rans::Status::kOk) {
+            return false;
+        }
+    }
+    return true;
+}
+
+class CpuEntropyBackend final : public Backend {
+public:
+    [[nodiscard]] const char* name() const noexcept override { return "cpu"; }
+
+    [[nodiscard]] DecodeOutcome decode(const DecodeJob& job,
+                                       std::span<std::byte> out) override {
+        ++metrics_.calls;
+        if (job.lanes == 0 || job.lanes > rans::kMaxLanes || out.size() != job.total_raw) {
+            return {BackendError::kOk, Status::kInvalid};
+        }
+        built_.fill(false);
+        LitModel lit_model;
+        bool lit_built = false;
+        const rans::CoderParams params;
+        for (const DecodeFrameJob& item : job.frames) {
+            if (item.out_offset > out.size() || item.raw_size > out.size() - item.out_offset) {
+                return {BackendError::kOk, Status::kInvalid};
+            }
+            const std::span<std::byte> slice = out.subspan(item.out_offset, item.raw_size);
+            const std::size_t max_output = out.size() - item.out_offset;
+
+            rans::FrameView frame;
+            std::size_t consumed = 0;
+            const Status frame_status = from_rans_status(
+                rans::read_frame(item.frame, job.lanes, frame, consumed));
+            if (!ok(frame_status)) {
+                return {BackendError::kOk, frame_status};
+            }
+            if (consumed != item.frame.size()) {
+                return {BackendError::kOk, Status::kInvalid};
+            }
+            if (frame.raw_size != item.raw_size) {
+                return {BackendError::kOk, Status::kCorrupt};
+            }
+
+            if (item.context != nullptr) {
+                if (!lit_built) {
+                    if (!expand_context(*item.context, lit_model)) {
+                        return {BackendError::kOk, Status::kInvalid};
+                    }
+                    lit_built = true;
+                }
+                std::vector<std::byte> decoded;
+                const Status status =
+                    decode_lit(frame.state, frame.lane_len, frame.payload, frame.raw_size,
+                               max_output, lit_model, params, job.lanes, decoded);
+                if (!ok(status)) {
+                    return {BackendError::kOk, status};
+                }
+                std::copy(decoded.begin(), decoded.end(), slice.begin());
+            } else {
+                if (item.table_index >= job.tables.size()) {
+                    return {BackendError::kOk, Status::kInvalid};
+                }
+                if (!built_[item.table_index]) {
+                    if (rans::build_lut(job.tables[item.table_index], rans::kScale,
+                                        luts_[item.table_index]) != rans::Status::kOk) {
+                        return {BackendError::kOk, Status::kInvalid};
+                    }
+                    built_[item.table_index] = true;
+                }
+                const Status status = from_rans_status(
+                    rans::decode_into(frame.state, frame.lane_len, frame.payload, frame.raw_size,
+                                      max_output, luts_[item.table_index], params, job.lanes,
+                                      slice));
+                if (!ok(status)) {
+                    return {BackendError::kOk, status};
+                }
+            }
+        }
+
+        metrics_.frames += job.frames.size();
+        metrics_.raw_bytes += job.total_raw;
+        ++metrics_.accelerated_calls;
+        return {BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] EncodeOutcome encode(const EncodeJob& job,
+                                       std::span<std::byte> payload_out) override {
+        ++metrics_.calls;
+        if (job.lanes == 0 || job.lanes > rans::kMaxLanes ||
+            job.written.size() != job.frames.size()) {
+            return {BackendError::kOk, Status::kInvalid};
+        }
+        const rans::CoderParams params;
+        LitModel lit_model;
+        bool lit_built = false;
+        rans::EncoderOutput encoded;
+        std::vector<std::byte> frame;
+        for (std::size_t index = 0; index < job.frames.size(); ++index) {
+            const EncodeFrameJob& item = job.frames[index];
+            if (item.symbols.empty() ||
+                item.symbols.size() > std::numeric_limits<std::uint32_t>::max()) {
+                return {BackendError::kOk, Status::kInvalid};
+            }
+            Status status = Status::kInvalid;
+            if (item.context != nullptr) {
+                if (!lit_built) {
+                    if (!expand_context(*item.context, lit_model)) {
+                        return {BackendError::kOk, Status::kInvalid};
+                    }
+                    lit_built = true;
+                }
+                status = encode_lit(item.symbols, lit_model, params, job.lanes, encoded);
+            } else {
+                if (item.table_index >= job.tables.size()) {
+                    return {BackendError::kOk, Status::kInvalid};
+                }
+                status = from_rans_status(rans::encode(item.symbols, job.tables[item.table_index],
+                                                       params, job.lanes, encoded));
+            }
+            if (!ok(status)) {
+                return {BackendError::kOk, status};
+            }
+            if (rans::write_frame(encoded, static_cast<std::uint32_t>(item.symbols.size()),
+                                  frame) != rans::Status::kOk) {
+                return {BackendError::kOk, Status::kInvalid};
+            }
+            if (item.out_offset > payload_out.size() ||
+                frame.size() > payload_out.size() - item.out_offset) {
+                return {BackendError::kOk, Status::kInvalid};
+            }
+            std::copy(frame.begin(), frame.end(), payload_out.begin() + item.out_offset);
+            job.written[index] = static_cast<std::uint32_t>(frame.size());
+        }
+
+        metrics_.frames += job.frames.size();
+        metrics_.raw_bytes += job.total_symbols;
+        ++metrics_.accelerated_calls;
+        return {BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] Metrics take_metrics() noexcept override {
+        const Metrics result = metrics_;
+        metrics_ = Metrics{};
+        return result;
+    }
+
+private:
+    Metrics metrics_{};
+    std::array<rans::DecodeTable, 8> luts_{};  // one per DGLZ2 stream
+    std::array<bool, 8> built_{};
+};
+
+}  // namespace
+
+std::unique_ptr<Backend> make_cpu_entropy_backend() {
+    return std::make_unique<CpuEntropyBackend>();
+}
+
+}  // namespace digamma::codec::dglz2

@@ -1,0 +1,120 @@
+#pragma once
+
+// Entropy backend seam of DGLZ2: the rANS stage of the plain streams and of
+// the context-modelled LIT stream, for decode and encode. Only codec types
+// appear here; an accelerator adapter implements it outside the codec (the CUDA
+// one lives in digamma/cuda), so this header stays free of CUDA types.
+//
+// The CPU backend is the reference: for the same job an accelerated backend
+// must produce the same bytes and the same statuses. A backend that cannot take
+// a job returns kDeclined and the codec redoes the block on the CPU.
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+
+#include "digamma/codec/dglz2/common.hpp"
+#include "digamma/codec/rans/common.hpp"
+
+namespace digamma::codec::dglz2 {
+
+// Frequency models of one LIT block: table c belongs to context c (absent
+// contexts keep a zero table), exactly like LitModel. `tables` has 2^ctx_bits
+// entries.
+struct ContextModel {
+    std::uint8_t ctx_bits = 0;
+    std::uint8_t presence = 0;
+    std::span<const rans::FrequencyTable> tables;
+};
+
+// One entropy-coded slice of one (stream, segment).
+struct DecodeFrameJob {
+    std::uint32_t table_index = 0;          // plain streams: index into DecodeJob::tables
+    const ContextModel* context = nullptr;  // LIT with contexts: overrides table_index
+    std::uint32_t raw_size = 0;
+    std::uint32_t out_offset = 0;           // first output byte inside the job buffer
+    std::span<const std::byte> frame;       // serialised frame
+};
+
+struct DecodeJob {
+    std::uint32_t lanes = 0;
+    std::span<const rans::FrequencyTable> tables;  // one per stream
+    std::span<const DecodeFrameJob> frames;
+    std::uint64_t total_raw = 0;  // sum of the frames' raw_size
+};
+
+// One segment to entropy-encode. `out_offset` is the slot of the serialised
+// frame inside the payload buffer: u32 raw_size | state[lanes] | lane_len[lanes]
+// | lane regions.
+struct EncodeFrameJob {
+    std::uint32_t table_index = 0;
+    const ContextModel* context = nullptr;
+    std::span<const std::byte> symbols;
+    std::uint32_t out_offset = 0;
+};
+
+struct EncodeJob {
+    std::uint32_t lanes = 0;
+    std::span<const rans::FrequencyTable> tables;
+    std::span<const EncodeFrameJob> frames;
+    std::uint64_t total_symbols = 0;
+    // Filled by encode(): the serialised size of every frame.
+    std::span<std::uint32_t> written;
+};
+
+enum class BackendError : std::uint8_t {
+    kOk = 0,
+    kDeclined = 1,     // the backend does not take this job
+    kDeviceError = 2,  // a device-side failure
+    kOutOfMemory = 3,  // a device or staging allocation failed
+};
+
+// Result of one decode()/encode() call. `status` carries the data status when
+// `error == kOk`; any other error lets the codec fall back to the CPU backend.
+struct DecodeOutcome {
+    BackendError error = BackendError::kOk;
+    Status status = Status::kOk;
+};
+
+struct EncodeOutcome {
+    BackendError error = BackendError::kOk;
+    Status status = Status::kOk;
+};
+
+// Counters of one backend; take_metrics() returns them and resets them.
+struct Metrics {
+    std::uint64_t calls = 0;
+    std::uint64_t accelerated_calls = 0;
+    std::uint64_t frames = 0;
+    std::uint64_t raw_bytes = 0;
+};
+
+class Backend {
+public:
+    Backend() = default;
+    Backend(const Backend&) = delete;
+    Backend& operator=(const Backend&) = delete;
+    virtual ~Backend() = default;
+
+    [[nodiscard]] virtual const char* name() const noexcept = 0;
+
+    // Decodes every frame of the job into `out`, which has exactly
+    // job.total_raw bytes. Never writes outside it. Implementations must not
+    // throw.
+    [[nodiscard]] virtual DecodeOutcome decode(const DecodeJob& job,
+                                              std::span<std::byte> out) = 0;
+
+    // Encodes every frame into its slot of `payload_out` and fills
+    // EncodeJob::written. Implementations must not throw.
+    [[nodiscard]] virtual EncodeOutcome encode(const EncodeJob& job,
+                                              std::span<std::byte> payload_out) = 0;
+
+    [[nodiscard]] virtual Metrics take_metrics() noexcept = 0;
+};
+
+// The reference backend: rans::decode / decode_lit and rans::encode /
+// encode_lit, exactly the direct path the codec used before the seam.
+[[nodiscard]] std::unique_ptr<Backend> make_cpu_entropy_backend();
+
+}  // namespace digamma::codec::dglz2
