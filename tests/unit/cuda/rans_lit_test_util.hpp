@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "digamma/codec/dglz2/common.hpp"
+#include "digamma/codec/detail/rans/encode_model.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/common.hpp"
@@ -100,11 +101,29 @@ inline std::vector<std::byte> make_context_data(std::uint8_t ctx_bits,
     return data;
 }
 
+// Precomputed encoder model per present LIT context: the `encode_models`
+// argument of encode_lit. Contexts without a table are left default-built;
+// encode_lit never selects them because it checks the presence bitmap first.
+inline std::array<digamma::codec::rans::EncodeModel, kMaxContexts> encode_models_of(
+    const LitModel& model) {
+    std::array<digamma::codec::rans::EncodeModel, kMaxContexts> encode_models{};
+    for (std::size_t context = 0; context < kMaxContexts; ++context) {
+        if (((static_cast<unsigned>(model.presence) >> context) & 1u) == 0u) {
+            continue;
+        }
+        REQUIRE_EQ(digamma::codec::rans::build_encode_model(model.tables[context], kDefaultParams,
+                                                           encode_models[context]),
+                   Status::kOk);
+    }
+    return encode_models;
+}
+
 // The CPU reference: encode_lit + write_frame.
 inline EncodedFrame encode_frame_lit(std::span<const std::byte> data, const LitModel& model,
                                      std::uint32_t lanes) {
     EncoderOutput encoded;
-    REQUIRE_EQ(digamma::codec::dglz2::encode_lit(data, model, kDefaultParams, lanes, encoded),
+    REQUIRE_EQ(digamma::codec::dglz2::encode_lit(data, model, encode_models_of(model),
+                                                 kDefaultParams, lanes, encoded),
                Status::kOk);
     EncodedFrame frame;
     frame.lanes = lanes;
