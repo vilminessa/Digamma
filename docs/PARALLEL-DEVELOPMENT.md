@@ -20,7 +20,7 @@ normative format rules stay in [FORMAT.md](FORMAT.md), [DGLZ.md](DGLZ.md) and
 | `include/digamma/codec/dglz2/backend.hpp` (the seam interface) | A |
 | `src/core/accel.cpp`, `cmake/DigammaCudaSupport.cmake`, `src/cuda/CMakeLists.txt` | A |
 | `src/codec/{lz,rans,dglz,dglz2}/`, matching `include/digamma/codec/...` | B |
-| CPU (and future HIP) adapters behind the seam, `src/hip/`, `cmake/DigammaHipSupport.cmake` | B |
+| CPU adapters behind the seam; future (planned, not in the tree): HIP adapters, `src/hip/`, `cmake/DigammaHipSupport.cmake` | B |
 | `tests/unit/codec/`, `tests/roundtrip/`, `bench/`, algorithm sections of the codec docs | B |
 | Wire format, public API, root build files, `README.md`, `CHANGELOG.md`, `docs/EMBEDDING.md`, `tests/consumer/` | shared, frozen |
 
@@ -28,6 +28,8 @@ normative format rules stay in [FORMAT.md](FORMAT.md), [DGLZ.md](DGLZ.md) and
 
 - **One zone, one owner at a time.** A file listed under a zone is changed by
   that zone's owner; the other branch treats it as read-only.
+- **Default: shared and read-only.** Anything not explicitly listed in a zone
+  (§2/§3) is shared: change it only through the shared/frozen process of §4.
 - **Contested files change only through an agreed PR.** Anything outside your
   zone - and everything in §4 - is changed by an explicit, reviewed pull
   request, never by a drive-by edit inside an unrelated PR.
@@ -49,8 +51,9 @@ Owner: the CUDA branch. Goal: DGLZ2 fully accelerated on NVIDIA GPUs.
   GPU adapter that implements it. A owns the signatures.
 - `src/core/accel.cpp` (backend selection) and the CUDA-specific build parts:
   `cmake/DigammaCudaSupport.cmake`, `src/cuda/CMakeLists.txt`.
-- CUDA documentation: the GPU/architecture sections and CUDA entries in
-  `CHANGELOG.md`.
+- CUDA documentation: A prepares the GPU/architecture sections and the CUDA
+  entries of `CHANGELOG.md`; the actual edit of `CHANGELOG.md` is a shared-file
+  change (§4), so it lands with a single named owner.
 
 ## 3. Zone B: CPU/AMD and compression optimisation (other machine)
 
@@ -62,8 +65,8 @@ better ratio per data type.
   §2, which is A's.
 - The CPU backend behind A's seam, and future HIP adapters: B implements the
   interface without changing it (see §5, "Seam contract").
-- `src/hip/**` (once it exists), `cmake/DigammaHipSupport.cmake`, the
-  `DIGAMMA_WITH_HIP` option.
+- `src/hip/**` (planned, not in the tree), `cmake/DigammaHipSupport.cmake`
+  (planned), the `DIGAMMA_WITH_HIP` option (planned).
 - `tests/unit/codec/**`, `tests/roundtrip/**` (CPU test sets).
 - `bench/**`, `docs/DATA-TYPES.md`, and the algorithmic sections of
   `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/LZ.md`, `docs/RANS.md`.
@@ -88,7 +91,9 @@ Change these only by agreement, with a single owner named for the PR:
   in §2/§3), `tests/CMakeLists.txt`, `tests/unit/CMakeLists.txt`,
   `src/codec/CMakeLists.txt`.
 - **Global docs and consumers**: `docs/EMBEDDING.md`, `README.md`,
-  `CHANGELOG.md`, `CONTRIBUTING.md`, `tests/consumer/**`.
+  `CHANGELOG.md`, `CONTRIBUTING.md`, `tests/consumer/**`. A zone may prepare
+  content for these files (§2/§3), but the edit itself is a shared change with
+  one owner per PR.
 
 For each shared change, the PR names its temporary owner. Once merged, the file
 is frozen again.
@@ -106,10 +111,12 @@ is frozen again.
   statuses, and a backend that cannot take a job returns `kDeclined` so the
   codec redoes the block on the CPU. A breaking seam change needs an ADR and a
   `CHANGELOG.md` entry.
-- **Build isolation.** CUDA and HIP are optional and independent (both may be
-  OFF); a CPU build depends on neither.
-- **Tests.** A is responsible for the CUDA test set, B for the CPU test set;
-  the CI matrix is split accordingly.
+- **Build isolation.** CUDA is optional; a future HIP backend (planned) would
+  be optional and independent of it (both may be OFF). A CPU build depends on
+  neither.
+- **Tests.** A is responsible for the CUDA test set, B for the CPU test set.
+  CI does not split them into an A/B matrix: the three jobs (Windows/MSVC,
+  CUDA compile-only, best-effort Linux) each run the same CTest suite.
 - **Merge order.** Land shared/frozen changes first, then the zone changes that
   build on them.
 - **Frozen-file conflicts** are resolved by whoever made the shared change,
@@ -117,9 +124,9 @@ is frozen again.
 
 ## 6. Current baseline
 
-At the time of writing, `origin/master` is `4603666`. Both branches start from
-it. Re-check the hash when merging - this document does not track later
-commits.
+At the time of writing, `origin/master` is `ee4065b`. Both branches start from
+it. The hash drifts with every merge: re-check it (`git rev-parse origin/master`)
+when merging - this document does not track later commits.
 
 ## 7. Checklist before a PR
 

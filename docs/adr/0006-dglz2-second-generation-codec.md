@@ -85,3 +85,7 @@ normative bitstream is `docs/DGLZ2.md`.
 - 2026-12-21: The version 2 parameter block header is
   `include/digamma/codec/dglz2/params.hpp` (its implementation is
   `src/codec/dglz2/params.cpp`), not `src/codec/dglz2/params.hpp`.
+- 2026-12-21: The GPU LIT kernel is no longer future work: it exists in
+  `src/cuda/kernels/rans_decode_lit.cu` / `rans_encode_lit.cu` with the host
+  side in `src/cuda/rans_lit.cpp` and `src/cuda/dglz2_backend.cpp`. SLOT
+  distances and per-segment tables remain future work.

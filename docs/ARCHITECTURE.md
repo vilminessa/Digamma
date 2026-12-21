@@ -168,10 +168,16 @@ with a one-block cache and verified as they are extracted.
 3. **CUDA branch.** `DIGAMMA_WITH_CUDA` adds `src/cuda` to the build and defines
    `DIGAMMA_HAS_CUDA` / `DIGAMMA_HAS_NVML` in the generated `digamma/config.hpp`
    (the CLI gets `DIGAMMA_CUDA_ENABLED`). `src/cuda` contains device/buffer
-   helpers, rANS encode/decode kernels, a checksum kernel and the resource
-   backend. The GPU rANS backend is exercised by the unit tests; the CLI still
-   decodes on the CPU, and NVML/power limits are not implemented. The CPU build
-   is complete without it.
+   helpers, rANS/LIT/LZ kernels, the resource backend and the GPU adapters of
+   the codec seams (`make_cuda_rans_backend`, `make_cuda_block_backend`). The
+   backends are selected per `--device` in `src/core/accel.cpp`: when the
+   resource snapshot resolves to a GPU, `make_rans_backend` /
+   `make_dglz2_backend` return the CUDA adapters (a VRAM budget from
+   `--gpu-max-memory`), otherwise the CPU backends; `--cpu-fallback` /
+   `--no-cpu-fallback` control the fallback, and `src/core/archive_extract.cpp`
+   passes the backends to the codec registry through `CodecContext`.
+   NVML/power limits are still not implemented, and the writer still writes
+   DGLZ v1. The CPU build is complete without CUDA.
 
 ## Platform notes
 

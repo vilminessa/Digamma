@@ -143,11 +143,14 @@ APIs that cannot return a status:
   `std::vector<std::byte>&`);
 - `make_cpu_rans_backend()` can throw `std::bad_alloc` when its backend
   instance cannot be allocated;
-- the lower-level rANS and LZ building blocks (`rans::encode`,
-  `rans::write_frame`, `rans::read_frame`, `rans::build_lut`, `lz::encode`,
-  `lz::decode_from_streams`) can throw `std::bad_alloc` from their internal
-  buffers, even where they return a `Status`; the LZ encoder also rejects a bad
-  configuration with `std::invalid_argument` (see `docs/LZ.md`);
+- the lower-level rANS and LZ building blocks do not catch their own
+  exceptions: `rans::encode`, `rans::write_frame`, `rans::read_frame`,
+  `rans::build_lut`, `lz::encode` and `lz::decode_from_streams` can throw
+  `std::bad_alloc` from their internal buffers, even where they return a
+  `Status`; `lz::decode_from_streams` also throws `LzException` on a malformed
+  stream, and `lz::encode` throws `std::invalid_argument` for a bad
+  configuration and `std::length_error` for a block that does not fit the
+  32-bit size field (see `docs/LZ.md`);
 - `message(status)` returns a `std::string`, so building the text can
   allocate as well.
 
@@ -184,10 +187,10 @@ For untrusted payloads:
   it;
 - prefer `decompress_into` with a buffer of the expected size when you already
   own the memory;
-- treat a fatal non-`kOk` status as a hard failure and discard the block or
-  stream. The one non-fatal case is `DecompressStream::next` with a too small
-  buffer (`kInvalid`, `written` = required size): retry with a larger buffer,
-  the stream is intact.
+- treat a sticky non-`kOk` status as a hard failure and discard the block or
+  stream. Misuse rejections are not sticky (see "Streaming and batch"): for
+  example `DecompressStream::next` with a too small buffer returns `kInvalid`
+  with `written` = required size, and a retry with a larger buffer succeeds.
 
 The codec payload carries no checksum of its own. If you need integrity
 against accidental or malicious modification, keep the container's CRC32C (as
@@ -213,9 +216,11 @@ bounded by one block, not by the stream length.
 - Constructors: `(block_size = 4 MiB, limits = {})`, `(const dglz::Config&,
   block_size, limits)` or `(const dglz2::Config&, block_size, limits)`; the
   first uses DGLZ v1.
-- `push(data, consumed)` accepts input. A full block is encoded as soon as it
-  is complete: `kOk` with `consumed == 0` (or less than `data.size()`) means a
-  block is ready - drain it with `next()` and push again.
+- `push(data, consumed)` accepts input; a full block is encoded as soon as it
+  is complete. Do not infer readiness from `consumed`: drain with `next()`
+  after every push. `consumed` can equal `data.size()` while a block is
+  already pending, and an empty push (with nothing pending) returns `kOk`
+  with `consumed == 0` and no block.
 - `flush()` encodes the current partial block; it is `kInvalid` while a block
   is still pending.
 - `finish()` is `flush()` plus "no more input": later `push()`/`flush()` calls
@@ -233,9 +238,11 @@ bounded by one block, not by the stream length.
   `(const dglz::CodecParams&, limits)` /
   `(const dglz2::CodecParams&, limits)`.
 - `push(data, consumed)` feeds stream bytes; block boundaries come from the
-  payload prefix. `kOk` with `consumed == 0` means a decoded block is pending -
-  drain it with `next()` and push again. An empty span is legal. Not supported
-  for STORE (use `push_block`).
+  payload prefix. Drain with `next()` (or check `pending_size()`) after every
+  push instead of inferring readiness from `consumed`: a block can be pending
+  even when `consumed == data.size()`, and an empty span (with nothing
+  pending) returns `kOk` with `consumed == 0`. Not supported for STORE (use
+  `push_block`).
 - `push_block(payload, uncompressed_size)` feeds one already-delimited block.
   It is required for STORE and also accepted for DGLZ/DGLZ2; it is `kInvalid`
   while another block is pending.
@@ -251,9 +258,14 @@ bounded by one block, not by the stream length.
   a partial trailing block), no pending block (`kInvalid`) and
   `expected_total_out` reached, if set.
 
-Fatal errors are sticky: once one is returned, every later call returns it
-too. The only exception is the `next()` retry with a larger buffer, which
-leaves the stream intact.
+Failures that latch are sticky: codec errors, limit violations and allocation
+failures. Once one is returned, every later call returns it too. Misuse
+rejections are not sticky and leave the state unchanged: `next()` with a too
+small buffer (`kInvalid`, `written` = required size, retry with a larger
+buffer), `push` on a STORE stream (`kUnsupported`), `push_block` while a block
+is pending or while a partial inline block is buffered, `push`/`push_block`
+after `finish()`, and the matching `CompressStream` rejections (`push`/`flush`
+after `finish()`, `flush` while a block is pending).
 
 ### Limits
 
@@ -275,11 +287,12 @@ be safe on untrusted input.
 
 `decode_batch(blocks, outputs, results, limits = {})` decodes many blocks in
 one call; `BatchDecoder` is the persistent form (its limits are fixed at
-construction, the codec scratch is reused across calls).
+construction).
 
 - `BatchBlock { codec_id; params; payload; expected_size; }`: `params` is the
-  24-byte parameter block (empty means the codec defaults) and `expected_size`
-  is exact, required for every codec, STORE included.
+  24-byte parameter block (empty means the codec defaults; for STORE it must be
+  empty, `kInvalid` otherwise) and `expected_size` is exact, required for every
+  codec, STORE included.
 - `BatchItemResult { status; written; }`: on success `written` is the number
   of bytes written, when the output span was too small it is the required
   size.
@@ -290,6 +303,9 @@ construction, the codec scratch is reused across calls).
   `blocks[i].expected_size` bytes; with fewer result slots than blocks the call
   returns `kInvalid`, and a block without a matching output span is reported as
   `kInvalid` for that item.
+- `BatchDecoder` keeps no per-block heap state: the codec scratch of one
+  `decompress_into()` call is the only allocation. Whether the allocator reuses
+  it across blocks is an allocator behaviour, not a contract.
 
 ### Example
 
@@ -431,17 +447,21 @@ to set `CMAKE_CXX_STANDARD` themselves.
 
 ## Checking an integration
 
-`tests/consumer/` contains two miniature projects built by CTest:
+`tests/consumer/` contains three miniature projects built by CTest:
 
 - `find_package`: installs the build tree into a temporary prefix and builds
   the shared `main.cpp` against `find_package(Digamma)`.
 - `add_subdirectory`: embeds the source tree with the archiver, CLI, tests and
-  install rules disabled.
+  install rules disabled (the embedding defaults).
+- `add_subdirectory_overrides`: embeds the source tree while the host project
+  sets `DIGAMMA_BUILD_ARCHIVER=ON` and `DIGAMMA_INSTALL=ON` before
+  `add_subdirectory()`, and verifies that the overrides win (CMP0077) and that
+  the archiver target and package config really appear.
 
-Both compile the same program (DGLZ and DGLZ2 round trips, parameter
-encode/decode, a truncated payload rejection and the version header) and run
-it. They are the reference for a working integration; when changing the
-package, run:
+All three compile the same program (DGLZ and DGLZ2 round trips, parameter
+encode/decode, a truncated payload rejection, a streaming round trip, a batch
+decode and the version header) and run it. They are the reference for a
+working integration; when changing the package, run:
 
 ```powershell
 ctest --test-dir build -R consumer --output-on-failure
