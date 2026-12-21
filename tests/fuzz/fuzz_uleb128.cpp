@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 
+#include "digamma/codec/detail/lz/varint.hpp"
 #include "digamma/codec/lz/common.hpp"
 #include "digamma/util/varint.hpp"
 #include "fuzz_entry.hpp"

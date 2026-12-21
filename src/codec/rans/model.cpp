@@ -1,4 +1,4 @@
-#include "digamma/codec/rans/model.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 
 #include <array>
 #include <bit>

@@ -12,13 +12,14 @@
 #include <utility>
 #include <vector>
 
-#include "digamma/codec/byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
+#include "digamma/codec/detail/dglz/token_block.hpp"
 #include "digamma/codec/dglz/backend.hpp"
-#include "digamma/codec/lz/decoder.hpp"
-#include "digamma/codec/lz/encoder.hpp"
+#include "digamma/codec/detail/lz/decoder.hpp"
+#include "digamma/codec/detail/lz/encoder.hpp"
 #include "digamma/codec/rans/codec.hpp"
-#include "digamma/codec/rans/model.hpp"
-#include "digamma/codec/rans/serialize.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 
 namespace digamma::codec::dglz {
 namespace {
@@ -69,7 +70,7 @@ struct SegmentEntry {
     return mask;
 }
 
-[[nodiscard]] Status build_models(const LzStreams& streams, std::uint8_t mask, const rans::Params& params,
+[[nodiscard]] Status build_models(const LzStreams& streams, std::uint8_t mask, const rans::CoderParams& params,
                                   std::array<rans::FrequencyTable, kStreamCount>& tables) noexcept {
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((mask & stream_bit(index)) == 0) {
@@ -131,14 +132,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
     if (config.max_block_size == 0 || data.size() > config.max_block_size) {
         return {Status::kInvalid, {}};
     }
-    if (config.lanes == 0 || config.lanes > rans::kMaxLanes) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.segment_shift != 0 && config.segment_shift != kDefaultSegmentShift) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
-        return {Status::kInvalid, {}};
+    const Status config_status = config.validate();
+    if (!ok(config_status)) {
+        return {config_status, {}};
     }
 
     lz::Config lz_config = config.max ? lz::max_config() : lz::fast_config();
@@ -149,7 +145,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
     const LzStreams streams = lz::encode(data, lz_config);
     header.stream_mask = stream_mask_of(streams);
 
-    const rans::Params params;
+    const rans::CoderParams params;
     std::array<rans::FrequencyTable, kStreamCount> tables{};
     const Status model_status = build_models(streams, header.stream_mask, params, tables);
     if (!ok(model_status)) {
@@ -247,7 +243,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kUnsupported;
     }
 
-    const rans::Params params;
+    const rans::CoderParams params;
     std::size_t cursor = lz::kLzHeaderSize;
 
     std::array<rans::FrequencyTable, kStreamCount> tables{};
@@ -413,10 +409,11 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 }
 
 Result decompress_impl(std::span<const std::byte> payload, std::uint32_t expected_size, const Config& config) {
-    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
-        return {Status::kInvalid, {}};
+    const Status config_status = config.validate();
+    if (!ok(config_status)) {
+        return {config_status, {}};
     }
-    if (config.max_block_size == 0 || expected_size > config.max_block_size) {
+    if (expected_size > config.max_block_size) {
         return {Status::kInvalid, {}};
     }
 
@@ -502,6 +499,44 @@ Result decompress_with(std::uint8_t codec_id, std::span<const std::byte> payload
         }
     } catch (const std::bad_alloc&) {
         return {Status::kOutOfMemory, {}};
+    }
+}
+
+Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                       const Config& config) noexcept {
+    if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;
+    }
+    try {
+        const Result result = decompress(payload, static_cast<std::uint32_t>(out.size()), config);
+        if (!result.ok()) {
+            return result.status;
+        }
+        if (result.bytes.size() != out.size()) {
+            return Status::kCorrupt;
+        }
+        std::copy(result.bytes.begin(), result.bytes.end(), out.begin());
+        return Status::kOk;
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status compress_into(std::span<const std::byte> data, std::span<std::byte> out, std::size_t& written,
+                     const Config& config) noexcept {
+    try {
+        const Result result = compress(data, config);
+        if (!result.ok()) {
+            return result.status;
+        }
+        written = result.bytes.size();
+        if (written > out.size()) {
+            return Status::kInvalid;  // caller retries with a larger buffer
+        }
+        std::copy(result.bytes.begin(), result.bytes.end(), out.begin());
+        return Status::kOk;
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
     }
 }
 

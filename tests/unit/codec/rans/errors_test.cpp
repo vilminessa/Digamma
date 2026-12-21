@@ -17,7 +17,7 @@ using digamma::codec::rans::kDefaultParams;
 using digamma::codec::rans::kDescriptorSize;
 using digamma::codec::rans::kLowerBound;
 using digamma::codec::rans::kScale;
-using digamma::codec::rans::Params;
+using digamma::codec::rans::CoderParams;
 using digamma::codec::rans::read_descriptor;
 using digamma::codec::rans::read_frame;
 using digamma::codec::rans::Status;
@@ -233,7 +233,7 @@ TEST(rans_encode_rejects_bad_table) {
 TEST(rans_encode_rejects_bad_params) {
     const auto table = rans_test::uniform_table(8);
     EncoderOutput encoded;
-    const Params params{3, 8, 100};  // L is not a multiple of M
+    const CoderParams params{3, 8, 100};  // L is not a multiple of M
     REQUIRE_EQ(encode(rans_test::bytes_of("abc"), table, params, 1, encoded), Status::kInvalid);
 }
 

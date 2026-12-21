@@ -20,7 +20,7 @@
 
 #include "digamma/codec/dglz/common.hpp"
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/rans/model.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 
 namespace digamma::codec::dglz {
 

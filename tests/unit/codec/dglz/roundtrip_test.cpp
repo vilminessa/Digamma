@@ -7,7 +7,7 @@
 
 #include "dglz_test_support.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
-#include "digamma/codec/lz/header.hpp"
+#include "digamma/codec/detail/lz/header.hpp"
 
 namespace {
 
@@ -36,6 +36,35 @@ void roundtrip(const std::vector<std::byte>& data, const Config& config) {
 }
 
 }  // namespace
+
+TEST(config_validate_matrix) {
+    Config config;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.lanes = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.lanes = 33;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.lanes = 32;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.segment_shift = 8;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.segment_shift = 0;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.max_window = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.max_window = digamma::codec::lz::kMaxWindow + 1;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+
+    config = Config{};
+    config.max_block_size = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+}
 
 TEST(roundtrip_corpora_fast) {
     Config config;

@@ -9,6 +9,8 @@
 
 #include <cstdint>
 
+#include "digamma/codec/status.hpp"
+
 namespace digamma::codec::dglz2 {
 
 // Codec ids as registered in the .v6 codec table.
@@ -21,20 +23,8 @@ inline constexpr std::uint8_t kCodecDglz2 = 0x11;
 // the u32 limit of the block header, through Config::max_block_size.
 inline constexpr std::uint32_t kMaxBlockSize = 1u << 30;
 
-// Error status of every entry point. No exceptions cross the API boundary:
-// errors inside the LZ/rANS layers are translated into these values and an
-// allocation failure is reported as kOutOfMemory.
-enum class Status : std::uint8_t {
-    kOk = 0,
-    kInvalid = 1,      // inconsistent parameters, header, table or size field
-    kTruncated = 2,    // a read ran past the end of the payload
-    kCorrupt = 3,      // the payload decodes but does not reconstruct the block
-    kUnsupported = 4,  // unknown codec id, codec version, flag or parameter set
-    kOutOfMemory = 5,  // an allocation failed
-};
-
-[[nodiscard]] constexpr bool ok(Status status) noexcept {
-    return status == Status::kOk;
-}
+// The codec-wide error domain (digamma/codec/status.hpp).
+using Status = codec::Status;
+using codec::ok;
 
 }  // namespace digamma::codec::dglz2

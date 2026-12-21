@@ -13,8 +13,8 @@
 #include <span>
 #include <vector>
 
-#include "digamma/codec/lz/header.hpp"
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/header.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 #include "fuzz_entry.hpp"
 
 extern "C" int FUZZ_ENTRY(const std::uint8_t* data, std::size_t size) {

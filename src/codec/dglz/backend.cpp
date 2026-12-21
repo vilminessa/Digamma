@@ -8,9 +8,9 @@
 #include <span>
 #include <vector>
 
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/codec/rans/codec.hpp"
-#include "digamma/codec/rans/serialize.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 
 namespace digamma::codec::dglz {
 namespace {
@@ -47,12 +47,12 @@ public:
         }
 
         // Streams without symbols keep a zero table and no frame uses them, so
-        // the LUTs are built lazily, on the first frame of each stream.
-        std::array<rans::DecodeTable, lz::kStreamCount> luts;
-        std::array<bool, lz::kStreamCount> built{};
+        // the LUTs are built lazily, on the first frame of each stream. Both
+        // the tables and the flags are members: a block reuses their capacity
+        // instead of allocating again.
+        built_.fill(false);
 
-        const rans::Params params;
-        std::vector<std::byte> decoded;
+        const rans::CoderParams params;
         for (const RansFrameJob& item : job.frames) {
             if (item.stream >= lz::kStreamCount) {
                 return {RansBackendError::kOk, Status::kInvalid};
@@ -60,12 +60,12 @@ public:
             if (item.out_offset > out.size() || item.raw_size > out.size() - item.out_offset) {
                 return {RansBackendError::kOk, Status::kInvalid};
             }
-            if (!built[item.stream]) {
-                if (rans::build_lut(job.tables[item.stream], rans::kScale, luts[item.stream]) !=
+            if (!built_[item.stream]) {
+                if (rans::build_lut(job.tables[item.stream], rans::kScale, luts_[item.stream]) !=
                     rans::Status::kOk) {
                     return {RansBackendError::kOk, Status::kInvalid};
                 }
-                built[item.stream] = true;
+                built_[item.stream] = true;
             }
 
             rans::FrameView frame;
@@ -79,13 +79,14 @@ public:
                 return {RansBackendError::kOk, Status::kCorrupt};
             }
 
+            // Decode straight into the block buffer: no per-frame scratch.
             const Status decode_status = from_rans_status(
-                rans::decode(frame.state, frame.lane_len, frame.payload, frame.raw_size,
-                             out.size() - item.out_offset, luts[item.stream], params, job.lanes, decoded));
+                rans::decode_into(frame.state, frame.lane_len, frame.payload, frame.raw_size,
+                                  out.size() - item.out_offset, luts_[item.stream], params, job.lanes,
+                                  out.subspan(item.out_offset, item.raw_size)));
             if (!ok(decode_status)) {
                 return {RansBackendError::kOk, decode_status};
             }
-            std::copy(decoded.begin(), decoded.end(), out.begin() + item.out_offset);
         }
 
         metrics_.frames += job.frames.size();
@@ -102,6 +103,8 @@ public:
 
 private:
     RansBackendMetrics metrics_{};
+    std::array<rans::DecodeTable, lz::kStreamCount> luts_{};
+    std::array<bool, lz::kStreamCount> built_{};
 };
 
 }  // namespace

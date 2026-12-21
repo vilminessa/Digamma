@@ -1,6 +1,7 @@
-#include "digamma/codec/lz/header.hpp"
+#include "digamma/codec/detail/lz/header.hpp"
 
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
 
 namespace digamma::codec::lz {
 

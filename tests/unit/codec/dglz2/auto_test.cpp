@@ -9,7 +9,8 @@
 
 #include "dglz2_test_support.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
-#include "digamma/codec/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/token_block.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
 
 namespace {
 

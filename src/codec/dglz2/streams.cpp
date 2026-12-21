@@ -1,4 +1,4 @@
-#include "digamma/codec/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
 
 #include "byte_io.hpp"
 

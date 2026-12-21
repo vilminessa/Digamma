@@ -21,8 +21,8 @@
 
 #include "digamma/codec/dglz/common.hpp"
 #include "digamma/codec/dglz/params.hpp"
-#include "digamma/codec/lz/header.hpp"
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/header.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/codec/rans/common.hpp"
 
 namespace digamma::codec::dglz {
@@ -52,16 +52,29 @@ struct Config {
     RansBackend* rans_backend = nullptr;
     std::uint32_t min_accel_payload = 512u << 10;
     std::uint64_t min_accel_raw = 1u << 20;
-};
 
-struct Result {
-    Status status = Status::kOk;
-    std::vector<std::byte> bytes;
-
-    [[nodiscard]] bool ok() const noexcept {
-        return status == Status::kOk;
+    // Checks every field this version defines. compress() and decompress()
+    // reject an invalid configuration with kInvalid.
+    [[nodiscard]] Status validate() const noexcept {
+        if (lanes == 0 || lanes > rans::kMaxLanes) {
+            return Status::kInvalid;
+        }
+        if (segment_shift != 0 && segment_shift != kDefaultSegmentShift) {
+            return Status::kInvalid;
+        }
+        if (max_window == 0 || max_window > lz::kMaxWindow) {
+            return Status::kInvalid;
+        }
+        if (max_block_size == 0) {
+            return Status::kInvalid;
+        }
+        return Status::kOk;
     }
 };
+
+// Common shape of a codec call that returns a byte buffer
+// (digamma/codec/status.hpp).
+using Result = codec::Result;
 
 // Compresses a non-empty block. An empty input is rejected (kInvalid): the
 // container stores empty blocks with the STORE codec.
@@ -72,25 +85,16 @@ struct Result {
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                                 const Config& config = {});
 
-// The entropy layer alone: parses the payload and rebuilds the six token
-// streams without running the LZ reconstruction. Used by decompress() and by
-// the tests that check the LZ/rANS seam.
-struct TokenBlock {
-    lz::LzHeader header;
-    lz::LzStreams streams;
-};
+// Noexcept path: decompresses into `out`, whose size is the expected block
+// size. No codec exception crosses the boundary (allocation failures become
+// kOutOfMemory).
+[[nodiscard]] Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                                     const Config& config = {}) noexcept;
 
-[[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
-                                         std::uint32_t lanes, TokenBlock& out,
-                                         std::uint32_t max_block_size = kMaxBlockSize);
-[[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
-                                         const Config& config, TokenBlock& out);
-
-// Codec registry dispatch. STORE passes bytes through unchanged; DGLZ calls
-// compress()/decompress(). Unknown ids return kUnsupported.
-[[nodiscard]] Result compress_with(std::uint8_t codec_id, std::span<const std::byte> data,
-                                  const Config& config = {});
-[[nodiscard]] Result decompress_with(std::uint8_t codec_id, std::span<const std::byte> payload,
-                                    std::uint32_t expected_size, const Config& config = {});
+// Noexcept path: compresses into `out`. On success `written` is the payload
+// size. When `out` is too small, `written` is the required size and the status
+// is kInvalid.
+[[nodiscard]] Status compress_into(std::span<const std::byte> data, std::span<std::byte> out,
+                                   std::size_t& written, const Config& config = {}) noexcept;
 
 }  // namespace digamma::codec::dglz

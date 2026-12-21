@@ -19,8 +19,8 @@
 #include "cuda_test_util.hpp"
 #include "digamma/codec/dglz/backend.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
-#include "digamma/codec/lz/header.hpp"
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/header.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/cuda/rans_backend.hpp"
 #include "test.hpp"
 

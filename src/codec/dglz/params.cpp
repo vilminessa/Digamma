@@ -1,8 +1,33 @@
 #include "digamma/codec/dglz/params.hpp"
 
-#include "digamma/codec/byte_io.hpp"
+#include <cstddef>
+#include <new>
+
+#include "digamma/codec/detail/byte_io.hpp"
 
 namespace digamma::codec::dglz {
+namespace {
+
+// Writes the 24-byte block into `out`; no allocation, no bounds checks beyond
+// the caller's guarantee that `out` points at kCodecParamsSize bytes.
+void write_params(const CodecParams& params, std::byte* out) noexcept {
+    for (std::size_t index = 0; index < kCodecParamsSize; ++index) {
+        out[index] = std::byte{0};
+    }
+    out[0] = static_cast<std::byte>(params.version);
+    out[1] = static_cast<std::byte>(params.lanes);
+    out[2] = static_cast<std::byte>(params.rans_scale_bits);
+    out[3] = static_cast<std::byte>(params.flags);
+    out[4] = static_cast<std::byte>(params.segment_shift);
+    out[5] = static_cast<std::byte>(params.min_match);
+    // out[6..7] reserved0
+    digamma::codec::store_u32_le(out + 8, params.substream_size);
+    digamma::codec::store_u32_le(out + 12, params.max_match);
+    digamma::codec::store_u32_le(out + 16, params.window);
+    // out[20..23] reserved1
+}
+
+}  // namespace
 
 bool CodecParams::valid() const noexcept {
     if (version != kCodecParamsVersion) {
@@ -32,22 +57,25 @@ bool CodecParams::valid() const noexcept {
     if (window > lz::kMaxWindow) {
         return false;
     }
+    if (reserved != 0) {
+        return false;
+    }
     return true;
 }
 
+Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noexcept {
+    try {
+        out.assign(kCodecParamsSize, std::byte{0});
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+    write_params(params, out.data());
+    return Status::kOk;
+}
+
 std::vector<std::byte> encode_params(const CodecParams& params) {
-    std::vector<std::byte> out(kCodecParamsSize, std::byte{0});
-    out[0] = static_cast<std::byte>(params.version);
-    out[1] = static_cast<std::byte>(params.lanes);
-    out[2] = static_cast<std::byte>(params.rans_scale_bits);
-    out[3] = static_cast<std::byte>(params.flags);
-    out[4] = static_cast<std::byte>(params.segment_shift);
-    out[5] = static_cast<std::byte>(params.min_match);
-    // out[6..7] reserved0
-    store_u32_le(out.data() + 8, params.substream_size);
-    store_u32_le(out.data() + 12, params.max_match);
-    store_u32_le(out.data() + 16, params.window);
-    // out[20..23] reserved1
+    std::vector<std::byte> out(kCodecParamsSize);
+    write_params(params, out.data());
     return out;
 }
 
@@ -68,13 +96,14 @@ Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept
     parsed.flags = std::to_integer<std::uint8_t>(data[3]);
     parsed.segment_shift = std::to_integer<std::uint8_t>(data[4]);
     parsed.min_match = std::to_integer<std::uint8_t>(data[5]);
-    if (load_u16_le(data.data() + 6) != 0) {
+    if (digamma::codec::load_u16_le(data.data() + 6) != 0) {
         return Status::kInvalid;
     }
-    parsed.substream_size = load_u32_le(data.data() + 8);
-    parsed.max_match = load_u32_le(data.data() + 12);
-    parsed.window = load_u32_le(data.data() + 16);
-    if (load_u32_le(data.data() + 20) != 0) {
+    parsed.substream_size = digamma::codec::load_u32_le(data.data() + 8);
+    parsed.max_match = digamma::codec::load_u32_le(data.data() + 12);
+    parsed.window = digamma::codec::load_u32_le(data.data() + 16);
+    parsed.reserved = digamma::codec::load_u32_le(data.data() + 20);
+    if (parsed.reserved != 0) {
         return Status::kInvalid;
     }
 

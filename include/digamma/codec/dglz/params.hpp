@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "digamma/codec/dglz/common.hpp"
@@ -53,14 +54,22 @@ struct CodecParams {
     std::uint32_t substream_size = kDefaultSubstreamSize;
     std::uint32_t max_match = kDefaultMaxMatch;
     std::uint32_t window = 0;
+    std::uint32_t reserved = 0;  // on-disk bytes 20..23, always zero
 
     // Checks every field against the values DGLZ v1 defines.
     [[nodiscard]] bool valid() const noexcept;
 };
 
-// Serialises the 24-byte parameter block. This is the only DGLZ entry point
-// that returns a bare vector: a failed allocation surfaces as std::bad_alloc.
-// Every Result/Status entry point reports it as Status::kOutOfMemory.
+static_assert(sizeof(CodecParams) == kCodecParamsSize, "CodecParams mirrors the 24-byte on-disk block");
+static_assert(std::is_trivially_copyable_v<CodecParams>);
+static_assert(std::is_standard_layout_v<CodecParams>);
+
+// Serialises the 24-byte parameter block into `out` without throwing:
+// allocation failure is reported as kOutOfMemory.
+[[nodiscard]] Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noexcept;
+
+// Legacy convenience wrapper; prefer the noexcept overload above. It returns a
+// bare vector and can throw std::bad_alloc.
 [[nodiscard]] std::vector<std::byte> encode_params(const CodecParams& params);
 
 // Parses and validates a parameter block. Returns kTruncated for a short

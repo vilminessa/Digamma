@@ -11,7 +11,7 @@
 #include <span>
 #include <vector>
 
-#include "digamma/codec/lz/decoder.hpp"
+#include "digamma/codec/detail/lz/decoder.hpp"
 #include "fuzz_entry.hpp"
 #include "fuzz_inputs.hpp"
 

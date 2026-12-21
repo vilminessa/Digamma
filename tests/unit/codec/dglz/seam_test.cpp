@@ -7,8 +7,9 @@
 
 #include "dglz_test_support.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
-#include "digamma/codec/lz/decoder.hpp"
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/dglz/token_block.hpp"
+#include "digamma/codec/detail/lz/decoder.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 
 namespace {
 

@@ -4,15 +4,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <vector>
 
-#include "digamma/codec/rans/reciprocal.hpp"
+#include "digamma/codec/detail/rans/reciprocal.hpp"
 
 namespace digamma::codec::rans {
 namespace {
 
-[[nodiscard]] bool table_matches(const FrequencyTable& table, const Params& params) {
+[[nodiscard]] bool table_matches(const FrequencyTable& table, const CoderParams& params) {
     if (total(table.freq) != params.scale) {
         return false;
     }
@@ -25,7 +26,7 @@ namespace {
 
 Status encode(std::span<const std::byte> symbols,
               const FrequencyTable& table,
-              const Params& params,
+              const CoderParams& params,
               std::uint32_t lanes,
               EncoderOutput& out) {
     if (!params.valid()) {
@@ -91,9 +92,29 @@ Status decode(std::span<const std::uint32_t> state,
               std::uint32_t raw_size,
               std::size_t max_output,
               const DecodeTable& lut,
-              const Params& params,
+              const CoderParams& params,
               std::uint32_t lanes,
               std::vector<std::byte>& out) {
+    if (raw_size == 0 || static_cast<std::size_t>(raw_size) > max_output) {
+        return Status::kInvalid;
+    }
+    try {
+        out.resize(raw_size);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+    return decode_into(state, lane_len, payload, raw_size, max_output, lut, params, lanes, out);
+}
+
+Status decode_into(std::span<const std::uint32_t> state,
+                   std::span<const std::uint32_t> lane_len,
+                   std::span<const std::byte> payload,
+                   std::uint32_t raw_size,
+                   std::size_t max_output,
+                   const DecodeTable& lut,
+                   const CoderParams& params,
+                   std::uint32_t lanes,
+                   std::span<std::byte> out) noexcept {
     if (!params.valid()) {
         return Status::kInvalid;
     }
@@ -103,7 +124,7 @@ Status decode(std::span<const std::uint32_t> state,
     if (state.size() != lanes || lane_len.size() != lanes) {
         return Status::kInvalid;
     }
-    if (raw_size == 0 || static_cast<std::size_t>(raw_size) > max_output) {
+    if (raw_size == 0 || static_cast<std::size_t>(raw_size) > max_output || out.size() != raw_size) {
         return Status::kInvalid;
     }
     if (lut.entries.size() != params.scale) {
@@ -134,8 +155,6 @@ Status decode(std::span<const std::uint32_t> state,
         running += lane_len[lane];
     }
 
-    std::vector<std::byte> result(raw_size);
-
     const std::uint32_t scale_bits = params.scale_bits;
     const std::uint32_t scale_mask = params.scale - 1;
     std::size_t lane = 0;
@@ -143,7 +162,7 @@ Status decode(std::span<const std::uint32_t> state,
         const std::uint32_t slot = x[lane] & scale_mask;
         const std::uint32_t entry = lut.entries[slot];
 
-        result[index] = static_cast<std::byte>(lut_symbol(entry));
+        out[index] = static_cast<std::byte>(lut_symbol(entry));
         x[lane] = lut_freq(entry, scale_bits, scale_mask) * (x[lane] >> scale_bits) + slot -
                   lut_cum(entry, scale_mask);
 
@@ -169,8 +188,6 @@ Status decode(std::span<const std::uint32_t> state,
             return Status::kCorrupt;
         }
     }
-
-    out = std::move(result);
     return Status::kOk;
 }
 
@@ -179,7 +196,7 @@ Status decode(std::span<const std::uint32_t> state,
               std::span<const std::byte> payload,
               std::uint32_t raw_size,
               const DecodeTable& lut,
-              const Params& params,
+              const CoderParams& params,
               std::uint32_t lanes,
               std::vector<std::byte>& out) {
     return decode(state, lane_len, payload, raw_size, static_cast<std::size_t>(raw_size), lut,

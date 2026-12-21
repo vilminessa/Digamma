@@ -19,7 +19,7 @@ namespace {
 
 }  // namespace
 
-Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, const rans::Params& params,
+Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, const rans::CoderParams& params,
                   std::uint32_t lanes, rans::EncoderOutput& out) {
     if (!params.valid()) {
         return Status::kInvalid;
@@ -79,7 +79,7 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, con
 
 Status decode_lit(std::span<const std::uint32_t> state, std::span<const std::uint32_t> lane_len,
                   std::span<const std::byte> payload, std::uint32_t raw_size, std::size_t max_output,
-                  const LitModel& model, const rans::Params& params, std::uint32_t lanes,
+                  const LitModel& model, const rans::CoderParams& params, std::uint32_t lanes,
                   std::vector<std::byte>& out) {
     if (!params.valid()) {
         return Status::kInvalid;

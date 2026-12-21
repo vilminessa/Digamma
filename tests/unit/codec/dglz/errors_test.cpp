@@ -7,6 +7,7 @@
 
 #include "dglz_test_support.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
+#include "digamma/codec/detail/dglz/token_block.hpp"
 
 namespace {
 

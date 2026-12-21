@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "digamma/codec/status.hpp"
+
 namespace digamma::codec::rans {
 
 inline constexpr std::size_t kSymbols = 256;
@@ -23,22 +25,13 @@ inline constexpr std::uint32_t kLowerBound = std::uint32_t{1} << kLowerBoundBits
 inline constexpr std::uint32_t kMaxLanes = 32;
 inline constexpr std::uint32_t kDefaultLanes = 8;
 
-// Error status of every codec entry point. There are no exceptions; the
-// values map to the format-level errors codec_invalid, codec_truncated and
-// codec_corrupt.
-enum class Status : std::uint8_t {
-    kOk = 0,
-    kInvalid = 1,    // inconsistent header, table or parameters
-    kTruncated = 2,  // a read ran past the end of a region
-    kCorrupt = 3,    // final state or byte position does not match
-};
-
-[[nodiscard]] constexpr bool ok(Status status) noexcept {
-    return status == Status::kOk;
-}
+// The codec-wide error domain (digamma/codec/status.hpp): rANS only uses
+// kOk, kInvalid, kTruncated and kCorrupt.
+using Status = codec::Status;
+using codec::ok;
 
 // Runtime codec parameters. The defaults are the production values.
-struct Params {
+struct CoderParams {
     std::uint32_t scale_bits = kScaleBits;
     std::uint32_t scale = kScale;
     std::uint32_t lower_bound = kLowerBound;
@@ -62,7 +55,7 @@ struct Params {
     }
 };
 
-inline constexpr Params kDefaultParams{};
+inline constexpr CoderParams kDefaultParams{};
 
 // A complete frequency model for one block: the per-symbol frequencies and
 // their prefix sums (cum[s] = sum of freq[t] for t < s).

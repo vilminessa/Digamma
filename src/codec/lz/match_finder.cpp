@@ -1,4 +1,5 @@
-#include "digamma/codec/lz/match_finder.hpp"
+#include "digamma/codec/detail/lz/match_finder.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
 
 #include <algorithm>
 #include <bit>

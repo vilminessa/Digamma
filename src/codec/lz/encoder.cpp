@@ -1,8 +1,9 @@
-#include "digamma/codec/lz/encoder.hpp"
+#include "digamma/codec/detail/lz/encoder.hpp"
 
 #include <stdexcept>
 
-#include "digamma/codec/lz/parser.hpp"
+#include "digamma/codec/detail/lz/parser.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
 
 namespace digamma::codec::lz {
 namespace {

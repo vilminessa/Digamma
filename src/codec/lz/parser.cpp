@@ -1,4 +1,4 @@
-#include "digamma/codec/lz/parser.hpp"
+#include "digamma/codec/detail/lz/parser.hpp"
 
 #include <optional>
 

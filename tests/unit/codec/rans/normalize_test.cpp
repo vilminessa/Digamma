@@ -3,7 +3,7 @@
 #include <array>
 #include <cstdint>
 
-#include "digamma/codec/rans/model.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 #include "test_util.hpp"
 
 using digamma::codec::rans::build_cum;

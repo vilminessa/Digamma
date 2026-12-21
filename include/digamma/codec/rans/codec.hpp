@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/rans/model.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 
 namespace digamma::codec::rans {
 
@@ -25,7 +25,7 @@ struct EncoderOutput {
 // frequency. Returns kInvalid on bad parameters, lane count or table.
 [[nodiscard]] Status encode(std::span<const std::byte> symbols,
                            const FrequencyTable& table,
-                           const Params& params,
+                           const CoderParams& params,
                            std::uint32_t lanes,
                            EncoderOutput& out);
 
@@ -45,9 +45,21 @@ struct EncoderOutput {
                            std::uint32_t raw_size,
                            std::size_t max_output,
                            const DecodeTable& lut,
-                           const Params& params,
+                           const CoderParams& params,
                            std::uint32_t lanes,
                            std::vector<std::byte>& out);
+
+// Allocation-free variant: writes exactly raw_size symbols into `out` (which
+// must be that large). Never throws.
+[[nodiscard]] Status decode_into(std::span<const std::uint32_t> state,
+                                std::span<const std::uint32_t> lane_len,
+                                std::span<const std::byte> payload,
+                                std::uint32_t raw_size,
+                                std::size_t max_output,
+                                const DecodeTable& lut,
+                                const CoderParams& params,
+                                std::uint32_t lanes,
+                                std::span<std::byte> out) noexcept;
 
 // Compatibility overload for callers that do not pass an output budget yet.
 // It forwards with max_output = raw_size, which preserves the old behaviour
@@ -58,7 +70,7 @@ struct EncoderOutput {
                            std::span<const std::byte> payload,
                            std::uint32_t raw_size,
                            const DecodeTable& lut,
-                           const Params& params,
+                           const CoderParams& params,
                            std::uint32_t lanes,
                            std::vector<std::byte>& out);
 

@@ -10,7 +10,8 @@
 #include <string_view>
 #include <vector>
 
-#include "digamma/codec/lz/lz.hpp"
+#include "digamma/codec/detail/lz/lz.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
 #include "test.hpp"
 
 namespace lz_test {

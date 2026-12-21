@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "digamma/codec/rans/codec.hpp"
-#include "digamma/codec/rans/model.hpp"
-#include "digamma/codec/rans/serialize.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 #include "test.hpp"
 
 namespace rans_test {
@@ -21,7 +21,7 @@ using digamma::codec::rans::DecodeTable;
 using digamma::codec::rans::Descriptor;
 using digamma::codec::rans::EncoderOutput;
 using digamma::codec::rans::FrequencyTable;
-using digamma::codec::rans::Params;
+using digamma::codec::rans::CoderParams;
 using digamma::codec::rans::Status;
 
 inline std::vector<std::byte> bytes_of(std::string_view text) {
@@ -50,8 +50,8 @@ inline FrequencyTable uniform_table(std::uint32_t scale = digamma::codec::rans::
     return table;
 }
 
-inline Params params_of(std::uint32_t scale_bits, std::uint32_t lower_bound) {
-    return Params{scale_bits, std::uint32_t{1} << scale_bits, lower_bound};
+inline CoderParams params_of(std::uint32_t scale_bits, std::uint32_t lower_bound) {
+    return CoderParams{scale_bits, std::uint32_t{1} << scale_bits, lower_bound};
 }
 
 inline DecodeTable lut_of(const FrequencyTable& table, std::uint32_t scale) {
@@ -83,7 +83,7 @@ inline std::vector<std::byte> decode_all(const std::vector<std::uint32_t>& state
                                         std::uint32_t raw_size,
                                         std::size_t max_output,
                                         const DecodeTable& lut,
-                                        const Params& params) {
+                                        const CoderParams& params) {
     std::vector<std::byte> out;
     const std::uint32_t lanes = static_cast<std::uint32_t>(state.size());
     const Status status = digamma::codec::rans::decode(state, lane_len, payload, raw_size,

@@ -1,4 +1,4 @@
-#include "digamma/codec/dglz2/parser.hpp"
+#include "digamma/codec/detail/dglz2/parser.hpp"
 
 #include <algorithm>
 #include <array>

@@ -3,6 +3,30 @@
 #include "byte_io.hpp"
 
 namespace digamma::codec::dglz2 {
+namespace {
+
+// Writes the 24-byte block into `out`; no allocation.
+void write_params(const CodecParams& params, std::byte* out) noexcept {
+    for (std::size_t index = 0; index < kCodecParamsSize; ++index) {
+        out[index] = std::byte{0};
+    }
+    out[0] = static_cast<std::byte>(params.version);
+    out[1] = static_cast<std::byte>(params.lanes);
+    out[2] = static_cast<std::byte>(params.rans_scale_bits);
+    out[3] = static_cast<std::byte>(params.flags);
+    out[4] = static_cast<std::byte>(params.segment_shift);
+    out[5] = static_cast<std::byte>(params.min_match);
+    out[6] = static_cast<std::byte>(params.lit_ctx_bits);
+    out[7] = static_cast<std::byte>(params.rep_count);
+    detail::store_u32_le(out + 8, params.substream_size);
+    detail::store_u32_le(out + 12, params.max_match);
+    detail::store_u32_le(out + 16, params.window);
+    out[20] = static_cast<std::byte>(params.parse_mode);
+    out[21] = static_cast<std::byte>(params.dist_mode);
+    // out[22..23] reserved
+}
+
+}  // namespace
 
 bool CodecParams::valid() const noexcept {
     if (version != kCodecParamsVersion) {
@@ -48,22 +72,19 @@ bool CodecParams::valid() const noexcept {
     return true;
 }
 
+Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noexcept {
+    try {
+        out.assign(kCodecParamsSize, std::byte{0});
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+    write_params(params, out.data());
+    return Status::kOk;
+}
+
 std::vector<std::byte> encode_params(const CodecParams& params) {
-    std::vector<std::byte> out(kCodecParamsSize, std::byte{0});
-    out[0] = static_cast<std::byte>(params.version);
-    out[1] = static_cast<std::byte>(params.lanes);
-    out[2] = static_cast<std::byte>(params.rans_scale_bits);
-    out[3] = static_cast<std::byte>(params.flags);
-    out[4] = static_cast<std::byte>(params.segment_shift);
-    out[5] = static_cast<std::byte>(params.min_match);
-    out[6] = static_cast<std::byte>(params.lit_ctx_bits);
-    out[7] = static_cast<std::byte>(params.rep_count);
-    detail::store_u32_le(out.data() + 8, params.substream_size);
-    detail::store_u32_le(out.data() + 12, params.max_match);
-    detail::store_u32_le(out.data() + 16, params.window);
-    out[20] = static_cast<std::byte>(params.parse_mode);
-    out[21] = static_cast<std::byte>(params.dist_mode);
-    // out[22..23] reserved
+    std::vector<std::byte> out(kCodecParamsSize);
+    write_params(params, out.data());
     return out;
 }
 

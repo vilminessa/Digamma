@@ -1,10 +1,11 @@
-#include "digamma/codec/lz/decoder.hpp"
+#include "digamma/codec/detail/lz/decoder.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <span>
 #include <stdexcept>
 
+#include "digamma/codec/detail/lz/varint.hpp"
 #include "digamma/codec/lz/common.hpp"
 
 namespace digamma::codec::lz {

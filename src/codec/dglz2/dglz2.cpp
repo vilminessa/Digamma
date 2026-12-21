@@ -14,12 +14,14 @@
 #include <vector>
 
 #include "byte_io.hpp"
-#include "digamma/codec/dglz2/match_finder.hpp"
-#include "digamma/codec/dglz2/parser.hpp"
-#include "digamma/codec/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
+#include "digamma/codec/detail/dglz2/parser.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/token_block.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
 #include "digamma/codec/rans/codec.hpp"
-#include "digamma/codec/rans/model.hpp"
-#include "digamma/codec/rans/serialize.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 #include "rans_ctx.hpp"
 
 namespace digamma::codec::dglz2 {
@@ -361,7 +363,7 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     }
     const std::uint32_t segments = header.num_segments;
 
-    const rans::Params params;
+    const rans::CoderParams params;
     std::array<FrequencyTable, kStreamCount> tables{};
     LitModel lit_model;
     for (std::size_t index = 1; index < kStreamCount; ++index) {
@@ -483,19 +485,11 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
     if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
         return {Status::kInvalid, {}};
     }
-    if (config.max_block_size == 0 || data.size() > config.max_block_size) {
-        return {Status::kInvalid, {}};
+    const Status config_status = config.validate();
+    if (!ok(config_status)) {
+        return {config_status, {}};
     }
-    if (config.lanes == 0 || config.lanes > rans::kMaxLanes) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.segment_shift != 0 && config.segment_shift != kDefaultSegmentShift) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.max_window == 0 || config.max_window > lz::kMaxWindow) {
-        return {Status::kInvalid, {}};
-    }
-    if (config.lit_ctx_bits > kMaxLitCtxBits) {
+    if (data.size() > config.max_block_size) {
         return {Status::kInvalid, {}};
     }
 
@@ -675,7 +669,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kInvalid;
     }
 
-    const rans::Params rans_params;
+    const rans::CoderParams rans_params;
     std::size_t cursor = kHeaderSize;
 
     // LIT context presence bitmap, then the context tables.
@@ -1009,8 +1003,14 @@ Result compress(std::span<const std::byte> data, const Config& config) {
 
 CodecParams params_of(const Config& config) {
     CodecParams params;
+    if (!ok(config.validate())) {
+        // No silent narrowing: an invalid configuration maps to a parameter
+        // block that decode_params() rejects (lanes 0 is never valid).
+        params.lanes = 0;
+        return params;
+    }
     params.version = kCodecParamsVersion;
-    params.lanes = static_cast<std::uint8_t>(config.lanes);
+    params.lanes = static_cast<std::uint8_t>(config.lanes);  // validated 1..32
     params.flags = kFlagLz;
     if (config.rep) {
         params.flags = static_cast<std::uint8_t>(params.flags | kFlagRep);
@@ -1052,6 +1052,53 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
 Status reconstruct(const TokenBlock& block, const CodecParams& params, std::vector<std::byte>& out) {
     try {
         return reconstruct_impl(block, params, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                  const Config& config, std::uint32_t max_block_size) {
+    const Status config_status = config.validate();
+    if (!ok(config_status)) {
+        return {config_status, {}};
+    }
+    return decompress(payload, expected_size, params_of(config), max_block_size);
+}
+
+Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                       const CodecParams& params, std::uint32_t max_block_size) noexcept {
+    if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;
+    }
+    try {
+        const Result result = decompress(payload, static_cast<std::uint32_t>(out.size()), params, max_block_size);
+        if (!result.ok()) {
+            return result.status;
+        }
+        if (result.bytes.size() != out.size()) {
+            return Status::kCorrupt;
+        }
+        std::copy(result.bytes.begin(), result.bytes.end(), out.begin());
+        return Status::kOk;
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status compress_into(std::span<const std::byte> data, std::span<std::byte> out, std::size_t& written,
+                     const Config& config) noexcept {
+    try {
+        const Result result = compress(data, config);
+        if (!result.ok()) {
+            return result.status;
+        }
+        written = result.bytes.size();
+        if (written > out.size()) {
+            return Status::kInvalid;  // caller retries with a larger buffer
+        }
+        std::copy(result.bytes.begin(), result.bytes.end(), out.begin());
+        return Status::kOk;
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }

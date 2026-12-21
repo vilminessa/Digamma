@@ -1,4 +1,4 @@
-#include "digamma/codec/rans/serialize.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 
 #include <array>
 #include <cstddef>
@@ -7,7 +7,7 @@
 #include <span>
 #include <vector>
 
-#include "digamma/codec/byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 
 namespace digamma::codec::rans {
 namespace {

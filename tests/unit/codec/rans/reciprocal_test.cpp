@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <random>
 
-#include "digamma/codec/rans/reciprocal.hpp"
+#include "digamma/codec/detail/rans/reciprocal.hpp"
 #include "test.hpp"
 
 using digamma::codec::rans::divide;

@@ -8,7 +8,7 @@
 #include <span>
 #include <vector>
 
-#include "digamma/codec/lz/match_finder.hpp"
+#include "digamma/codec/detail/lz/match_finder.hpp"
 
 namespace digamma::codec::lz {
 

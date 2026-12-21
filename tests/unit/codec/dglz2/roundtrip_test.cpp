@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "dglz2_test_support.hpp"
-#include "digamma/codec/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
 
 namespace {
 
@@ -135,6 +135,50 @@ TEST(empty_input_is_rejected) {
     const auto result = compress({}, config);
     REQUIRE_EQ(result.status, Status::kInvalid);
     REQUIRE(result.bytes.empty());
+}
+
+TEST(config_validate_matrix) {
+    Config config;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.lanes = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.lanes = 33;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.lanes = 32;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.segment_shift = 8;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.segment_shift = 0;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.max_window = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.max_window = digamma::codec::lz::kMaxWindow + 1;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+
+    config = Config{};
+    config.lit_ctx_bits = 4;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.lit_ctx_bits = 3;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.max_block_size = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+
+    // params_of never narrows silently: an invalid config yields invalid params.
+    Config invalid;
+    invalid.lanes = 1000;
+    const auto params = params_of(invalid);
+    REQUIRE_EQ(params.lanes, std::uint8_t{0});
+    digamma::codec::dglz2::CodecParams parsed;
+    REQUIRE_EQ(digamma::codec::dglz2::decode_params(digamma::codec::dglz2::encode_params(params), parsed),
+               Status::kInvalid);
 }
 
 TEST(compress_rejects_bad_config) {

@@ -1,7 +1,7 @@
 #pragma once
 
 // rANS variants of DGLZ2 with a per-symbol table selector, used for the
-// context-modelled LIT stream. They reuse the rANS primitives (Params, LUT,
+// context-modelled LIT stream. They reuse the rANS primitives (CoderParams, LUT,
 // frame format) but keep the DGLZ2 context rule local, so the rANS v1 API is
 // untouched.
 
@@ -14,7 +14,7 @@
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/rans/model.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 
 namespace digamma::codec::dglz2 {
 
@@ -33,7 +33,7 @@ struct LitModel {
 // of symbol i-1 (0 for the first symbol of the segment). The encoder walks
 // backwards and reads the previous byte from the input, so no state is needed.
 [[nodiscard]] Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
-                               const rans::Params& params, std::uint32_t lanes,
+                               const rans::CoderParams& params, std::uint32_t lanes,
                                rans::EncoderOutput& out);
 
 // Decodes one LIT segment. The context is taken from the previously decoded
@@ -43,7 +43,7 @@ struct LitModel {
                                std::span<const std::uint32_t> lane_len,
                                std::span<const std::byte> payload, std::uint32_t raw_size,
                                std::size_t max_output, const LitModel& model,
-                               const rans::Params& params, std::uint32_t lanes,
+                               const rans::CoderParams& params, std::uint32_t lanes,
                                std::vector<std::byte>& out);
 
 }  // namespace digamma::codec::dglz2

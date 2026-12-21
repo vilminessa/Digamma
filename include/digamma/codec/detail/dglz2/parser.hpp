@@ -19,7 +19,7 @@
 #include <span>
 #include <vector>
 
-#include "digamma/codec/dglz2/match_finder.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/lz/common.hpp"
 
 namespace digamma::codec::dglz2 {

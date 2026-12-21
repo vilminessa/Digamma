@@ -25,13 +25,13 @@
 #include <vector>
 
 #include "digamma/codec/dglz/dglz.hpp"
-#include "digamma/codec/lz/encoder.hpp"
-#include "digamma/codec/lz/header.hpp"
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/encoder.hpp"
+#include "digamma/codec/detail/lz/header.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/rans/model.hpp"
-#include "digamma/codec/rans/serialize.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/format/errors.hpp"
 #include "digamma/format/toc.hpp"
 #include "digamma/format/writer.hpp"

@@ -1,4 +1,4 @@
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
 
 namespace digamma::codec::lz {
 

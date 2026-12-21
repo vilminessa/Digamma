@@ -45,6 +45,9 @@ inline Status codec_status(codec::dglz::Status status, std::string_view what = {
         case codec::dglz::Status::kUnsupported:
             message.append("codec: unsupported codec");
             break;
+        case codec::dglz::Status::kOutOfMemory:
+            message.append("codec: out of memory");
+            break;
     }
     return Status(CoreError::kCodecError, std::move(message));
 }

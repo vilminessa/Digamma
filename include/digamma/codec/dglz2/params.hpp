@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "digamma/codec/dglz2/common.hpp"
@@ -74,8 +75,16 @@ struct CodecParams {
     [[nodiscard]] bool valid() const noexcept;
 };
 
-// Serialises the 24-byte parameter block. A failed allocation surfaces as
-// std::bad_alloc; every Result/Status entry point reports kOutOfMemory.
+static_assert(sizeof(CodecParams) == kCodecParamsSize, "CodecParams mirrors the 24-byte on-disk block");
+static_assert(std::is_trivially_copyable_v<CodecParams>);
+static_assert(std::is_standard_layout_v<CodecParams>);
+
+// Serialises the 24-byte parameter block into `out` without throwing:
+// allocation failure is reported as kOutOfMemory.
+[[nodiscard]] Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noexcept;
+
+// Legacy convenience wrapper; prefer the noexcept overload above. It returns a
+// bare vector and can throw std::bad_alloc.
 [[nodiscard]] std::vector<std::byte> encode_params(const CodecParams& params);
 
 // Parses and validates a parameter block. Returns kTruncated for a short

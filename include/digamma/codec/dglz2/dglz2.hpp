@@ -23,7 +23,7 @@
 
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/dglz2/params.hpp"
-#include "digamma/codec/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
 #include "digamma/codec/lz/common.hpp"
 #include "digamma/codec/rans/common.hpp"
 
@@ -48,20 +48,36 @@ struct Config {
     bool rep = true;
     std::uint8_t lit_ctx_bits = 3;
     bool adaptive = true;
+
+    // Checks every field this version defines. compress(), decompress() and
+    // params_of() reject an invalid configuration.
+    [[nodiscard]] Status validate() const noexcept {
+        if (lanes == 0 || lanes > rans::kMaxLanes) {
+            return Status::kInvalid;
+        }
+        if (segment_shift != 0 && segment_shift != kDefaultSegmentShift) {
+            return Status::kInvalid;
+        }
+        if (max_window == 0 || max_window > lz::kMaxWindow) {
+            return Status::kInvalid;
+        }
+        if (max_block_size == 0) {
+            return Status::kInvalid;
+        }
+        if (lit_ctx_bits > kMaxLitCtxBits) {
+            return Status::kInvalid;
+        }
+        return Status::kOk;
+    }
 };
 
 // Blocks up to this size are packed twice (all requested features and none)
 // and the smaller payload wins; larger blocks use the heuristic only.
 inline constexpr std::uint32_t kAutoTrialLimit = 512u * 1024u;
 
-struct Result {
-    Status status = Status::kOk;
-    std::vector<std::byte> bytes;
-
-    [[nodiscard]] bool ok() const noexcept {
-        return status == Status::kOk;
-    }
-};
+// Common shape of a codec call that returns a byte buffer
+// (digamma/codec/status.hpp).
+using Result = codec::Result;
 
 // The parameter block describing a block encoded with `config`.
 [[nodiscard]] CodecParams params_of(const Config& config);
@@ -76,25 +92,22 @@ struct Result {
                                 const CodecParams& params,
                                 std::uint32_t max_block_size = kMaxBlockSize);
 
-// The entropy layer alone: parses the payload and rebuilds the eight token
-// streams without running the LZ reconstruction. Used by decompress() and by
-// the tests that check the LZ/rANS seam.
-struct TokenBlock {
-    BlockHeader header;
-    TokenStreams streams;
-};
+// Convenience overload driven by a Config (validated first).
+[[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                const Config& config,
+                                std::uint32_t max_block_size = kMaxBlockSize);
 
-[[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
-                                          const CodecParams& params, TokenBlock& out,
-                                          std::uint32_t max_block_size = kMaxBlockSize);
+// Noexcept path: decompresses into `out`, whose size is the expected block
+// size. No codec exception crosses the boundary (allocation failures become
+// kOutOfMemory).
+[[nodiscard]] Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                                     const CodecParams& params,
+                                     std::uint32_t max_block_size = kMaxBlockSize) noexcept;
 
-// Rebuilds the block from entropy-decoded token streams; decompress() runs it
-// after decode_token_streams(). Exposed so tests can feed hand-built streams
-// (REP codes, out-of-range distances) that a valid payload would not contain.
-// `out` is overwritten. Every failure of this stage is kCorrupt: the entropy
-// layer already succeeded, so the streams are inconsistent data, not a
-// truncated payload.
-[[nodiscard]] Status reconstruct(const TokenBlock& block, const CodecParams& params,
-                                 std::vector<std::byte>& out);
+// Noexcept path: compresses into `out`. On success `written` is the payload
+// size. When `out` is too small, `written` is the required size and the status
+// is kInvalid.
+[[nodiscard]] Status compress_into(std::span<const std::byte> data, std::span<std::byte> out,
+                                   std::size_t& written, const Config& config = {}) noexcept;
 
 }  // namespace digamma::codec::dglz2
