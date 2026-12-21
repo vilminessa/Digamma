@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dglz2_test_support.hpp"
+#include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 
 namespace {
@@ -29,6 +30,22 @@ TEST(hash_bits_scale_with_block_size) {
     REQUIRE_EQ(hash_bits_for_size(1u << 22), 21u);
     REQUIRE_EQ(hash_bits_for_size(1u << 23), 22u);
     REQUIRE_EQ(hash_bits_for_size(std::size_t{1} << 30), 22u);
+}
+
+TEST(parse_options_size_the_hash_table_by_block) {
+    using digamma::codec::dglz2::Config;
+    using digamma::codec::dglz2::parse_options_for;
+    Config config;
+    config.max = true;
+    // The max preset alone carries 18 bits; for 1 MiB the block size wins
+    // (19). A probe that copies the preset by hand used to miss exactly this.
+    REQUIRE_EQ(parse_options_for(config, 1u << 20).match_finder.hash_bits, 19u);
+    REQUIRE_EQ(parse_options_for(config, 1u << 20).match_finder.hash_bits,
+               hash_bits_for_size(1u << 20));
+    REQUIRE(parse_options_for(config, 1u << 20).search_all_reps);
+    config.max = false;
+    REQUIRE(!parse_options_for(config, 1u << 20).search_all_reps);
+    REQUIRE_EQ(parse_options_for(config, 64 * 1024).match_finder.hash_bits, 16u);
 }
 
 TEST(match_length_returns_exact_length) {

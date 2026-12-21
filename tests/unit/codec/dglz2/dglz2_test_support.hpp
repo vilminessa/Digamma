@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/detail/dglz2/streams.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
@@ -25,6 +26,7 @@ using digamma::codec::dglz2::CodecParams;
 using digamma::codec::dglz2::compress;
 using digamma::codec::dglz2::Config;
 using digamma::codec::dglz2::decompress;
+using digamma::codec::dglz2::kMaxLitCtxBits;
 using digamma::codec::dglz2::kStreamCount;
 using digamma::codec::dglz2::params_of;
 using digamma::codec::dglz2::Result;
@@ -230,7 +232,7 @@ struct Layout {
     std::size_t frames_offset = 0;
 };
 
-inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx_bits = 3) {
+inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx_bits = kMaxLitCtxBits) {
     REQUIRE(payload.size() >= 16);
     Layout out;
     out.header_flags = std::to_integer<std::uint8_t>(payload[1]);

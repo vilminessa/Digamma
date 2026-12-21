@@ -35,6 +35,7 @@
 // Every header dglz2.cpp includes is pre-included first, so the rename macros
 // only rewrite names inside that file's own body.
 #include "byte_io.hpp"
+#include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/detail/dglz2/parser.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
@@ -91,12 +92,9 @@ struct EncodePhases {
 EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& config) {
     EncodePhases phases;
 
-    ParseOptions parse_options;
-    parse_options.match_finder = config.max ? kMaxParams : kFastParams;
-    parse_options.max_window = config.max_window;
-    parse_options.max_match = lz::kMaxMatchEnc;
-    parse_options.rep = config.rep;
-    parse_options.search_all_reps = config.max;
+    // The production option assembly, shared with compress_impl: the probe
+    // cannot drift from the codec's parse settings (hash table included).
+    const ParseOptions parse_options = parse_options_for(config, data.size());
 
     Clock::time_point start = Clock::now();
     const std::vector<Token> tokens = parse(data, parse_options);
@@ -116,8 +114,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, data, config, config.rep, streams)));
     phases.streams_ms = ms_since(start);
 
-    // The same model build pack_block performs, timed on its own so the table
-    // cost can be split out of the pack total.
+    // The same model build pack_block performs, timed on its own.
     const std::uint8_t mask = stream_mask_of(streams);
     std::array<rans::FrequencyTable, dglz2::kStreamCount> tables{};
     LitModel lit_model;
@@ -189,6 +186,8 @@ using dglz2_test::Config;
 using dglz2_test::Corpus;
 using dglz2_test::decompress_ok;
 using dglz2_test::params_of;
+using digamma::codec::dglz2::kMaxLitCtxBits;
+using digamma::codec::dglz2::kStreamCount;
 
 std::string fixed(double value, int precision) {
     std::ostringstream stream;
@@ -406,7 +405,7 @@ TEST(phase_timing_report) {
     config.max = true;
     config.adaptive = false;
     config.rep = true;
-    config.lit_ctx_bits = 3;
+    config.lit_ctx_bits = kMaxLitCtxBits;
 
     const std::vector<Corpus> corpora{
         {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
@@ -444,14 +443,11 @@ TEST(phase_timing_report) {
             decompress_ms.push_back(decode.total_ms);
         }
 
-        const double tables = median(tables_ms);
-        const double pack = median(pack_ms);
         std::cout << "[timing] " << corpus.name << " (" << corpus.data.size() << " B)\n";
         timing_row("parse", median(parse_ms), corpus.data.size());
         timing_row("build_streams", median(streams_ms), corpus.data.size());
-        timing_row("tables", tables, corpus.data.size());
-        timing_row("pack", pack, corpus.data.size());
-        timing_row("pack frames", std::max(pack - tables, 0.0), corpus.data.size());
+        timing_row("tables", median(tables_ms), corpus.data.size());
+        timing_row("pack", median(pack_ms), corpus.data.size());
         timing_row("compress total", median(compress_ms), corpus.data.size());
         timing_row("entropy decode", median(entropy_ms), corpus.data.size());
         timing_row("reconstruct", median(rebuild_ms), corpus.data.size());
