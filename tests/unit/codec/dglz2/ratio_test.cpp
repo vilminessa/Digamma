@@ -76,19 +76,23 @@ std::vector<Corpus> report_corpora() {
 }  // namespace
 
 TEST(ratio_report) {
-    std::cout << "\n[ratio] corpus        v1 max    v2 max   v2 auto  auto gain\n";
+    std::cout << "\n[ratio] corpus        v1 max    v2 max   v2 auto  auto gain    v2 cost  cost gain\n";
     for (const Corpus& corpus : report_corpora()) {
         Config forced;
         forced.max = true;
         forced.adaptive = false;
         Config automatic;
         automatic.max = true;  // adaptive is the default
+        Config cost = automatic;
+        cost.cost_parse = true;
         const std::size_t v1 = v1_max_size(corpus.data);
         const std::size_t v2_forced = compress_ok(corpus.data, forced).size();
         const std::size_t v2_auto = compress_ok(corpus.data, automatic).size();
+        const std::size_t v2_cost = compress_ok(corpus.data, cost).size();
         std::cout << "[ratio] " << std::left << std::setw(14) << corpus.name << std::right << std::setw(9)
                   << v1 << std::setw(9) << v2_forced << std::setw(10) << v2_auto << std::setw(9)
-                  << fixed(gain(v1, v2_auto), 1) << "%\n";
+                  << fixed(gain(v1, v2_auto), 1) << "%" << std::setw(10) << v2_cost << std::setw(9)
+                  << fixed(gain(v2_auto, v2_cost), 1) << "%\n";
 
         // The codec's own rule: auto is never worse than v1 max by more than 2%.
         REQUIRE(v2_auto * 100 <= v1 * 102);
@@ -96,6 +100,24 @@ TEST(ratio_report) {
         if (corpus.name == "prose_1m") {
             REQUIRE(v2_auto * 100 <= v1 * 95);
         }
+    }
+}
+
+TEST(compress_speed_report) {
+    std::cout << "\n[speed] compress 1 MiB:          auto      cost   cost/auto\n";
+    for (const Corpus& corpus : report_corpora()) {
+        if (corpus.name != "prose_1m" && corpus.name != "json_1m" && corpus.name != "mixed_1m") {
+            continue;
+        }
+        Config automatic;
+        automatic.max = true;
+        Config cost = automatic;
+        cost.cost_parse = true;
+        const double auto_ms = best_ms([&] { (void)compress_ok(corpus.data, automatic); }, 3);
+        const double cost_ms = best_ms([&] { (void)compress_ok(corpus.data, cost); }, 3);
+        std::cout << "[speed] " << std::left << std::setw(18) << corpus.name << std::right
+                  << std::setw(8) << fixed(auto_ms, 1) << std::setw(10) << fixed(cost_ms, 1)
+                  << std::setw(9) << fixed(cost_ms / auto_ms, 2) << "x\n";
     }
 }
 
@@ -144,3 +166,5 @@ TEST(decode_speed_report) {
         }
     }
 }
+
+
