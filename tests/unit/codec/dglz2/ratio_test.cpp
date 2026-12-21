@@ -1,10 +1,16 @@
-// Ratio and decode-speed report: DGLZ2 against DGLZ v1 on the same corpora.
-// The numbers are informational (printed, not asserted); the only hard checks
-// are that every payload round-trips.
+// Ratio, stream-distribution and phase-timing report: DGLZ2 against DGLZ v1
+// on the same corpora. The numbers are informational (printed, not asserted);
+// the only hard checks are that every payload round-trips and that the timing
+// probe reproduces compress() byte for byte.
+//
+// Timing runs are configurable through DIGAMMA_TIMING_RUNS (default 5).
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -14,6 +20,167 @@
 #include "dglz2_test_support.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
 #include "digamma/codec/dglz/params.hpp"
+
+// --- Phase-timing probe -----------------------------------------------------
+//
+// The phases of DGLZ2 compression (parse, stream split, table build, rANS
+// pack) are anonymous-namespace helpers of src/codec/dglz2/dglz2.cpp: no
+// public symbol exposes them, and the codec must not grow timing hooks. This
+// TU therefore includes that translation unit a second time with its public
+// entry points renamed: the helpers become local to this TU and the probe
+// below calls the very same functions the codec runs, in the same order. The
+// production copy stays linked, and the probe checks that both copies produce
+// identical payloads and decoded bytes.
+//
+// Every header dglz2.cpp includes is pre-included first, so the rename macros
+// only rewrite names inside that file's own body.
+#include "byte_io.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
+#include "digamma/codec/detail/dglz2/parser.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
+#include "digamma/codec/detail/dglz2/token_block.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
+#include "digamma/codec/rans/codec.hpp"
+#include "rans_ctx.hpp"
+
+// decode_impl() calls reconstruct() before its definition, relying on the
+// declaration in token_block.hpp. That declaration keeps the real name (it was
+// included above), so the renamed copy gets an equivalent one.
+namespace digamma::codec::dglz2 {
+[[nodiscard]] Status dglz2_probe_reconstruct(const TokenBlock& block, const CodecParams& params,
+                                            std::vector<std::byte>& out);
+}  // namespace digamma::codec::dglz2
+
+#define compress dglz2_probe_compress
+#define compress_into dglz2_probe_compress_into
+#define decode_token_streams dglz2_probe_decode_token_streams
+#define decompress dglz2_probe_decompress
+#define decompress_into dglz2_probe_decompress_into
+#define params_of dglz2_probe_params_of
+#define reconstruct dglz2_probe_reconstruct
+#include "dglz2.cpp"
+#undef compress
+#undef compress_into
+#undef decode_token_streams
+#undef decompress
+#undef decompress_into
+#undef params_of
+#undef reconstruct
+
+namespace digamma::codec::dglz2 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+struct EncodePhases {
+    double parse_ms = 0;
+    double streams_ms = 0;
+    double tables_ms = 0;
+    double pack_ms = 0;   // pack_block as a whole (includes the tables)
+    double total_ms = 0;  // the codec's compress()
+};
+
+// Mirrors the single-candidate path of compress_impl (adaptive off) and times
+// each stage. The packed bytes are compared with compress() at the end.
+EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& config) {
+    EncodePhases phases;
+
+    ParseOptions parse_options;
+    parse_options.match_finder = config.max ? kMaxParams : kFastParams;
+    parse_options.max_window = config.max_window;
+    parse_options.max_match = lz::kMaxMatchEnc;
+    parse_options.rep = config.rep;
+    parse_options.search_all_reps = config.max;
+
+    Clock::time_point start = Clock::now();
+    const std::vector<Token> tokens = parse(data, parse_options);
+    phases.parse_ms = ms_since(start);
+
+    BlockHeader base;
+    base.version = kFormatVersion;
+    base.flags = kHdrFlagWindowBlock;
+    base.uncompressed_size = static_cast<std::uint32_t>(data.size());
+    base.segment_shift = config.segment_shift;
+    base.num_segments = num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
+
+    start = Clock::now();
+    const std::vector<Token> expanded = expand_short_matches(tokens);
+    const bool use_expanded = !config.rep && expanded.size() != tokens.size();
+    TokenStreams streams;
+    REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, data, config, config.rep, streams)));
+    phases.streams_ms = ms_since(start);
+
+    // The same model build pack_block performs, timed on its own so the table
+    // cost can be split out of the pack total.
+    const std::uint8_t mask = stream_mask_of(streams);
+    std::array<rans::FrequencyTable, dglz2::kStreamCount> tables{};
+    LitModel lit_model;
+    start = Clock::now();
+    for (std::size_t index = 1; index < dglz2::kStreamCount; ++index) {
+        if ((mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        REQUIRE(ok(build_table(streams.data[index], tables[index])));
+    }
+    if ((mask & stream_bit(0)) != 0) {
+        if (config.lit_ctx_bits > 0) {
+            REQUIRE(ok(build_lit_model(streams, config.lit_ctx_bits, lit_model)));
+        } else {
+            REQUIRE(ok(build_table(streams.data[0], tables[0])));
+        }
+    }
+    phases.tables_ms = ms_since(start);
+
+    std::vector<std::byte> packed;
+    start = Clock::now();
+    REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits, config.lanes, packed)));
+    phases.pack_ms = ms_since(start);
+
+    start = Clock::now();
+    const Result real = compress(data, config);
+    phases.total_ms = ms_since(start);
+    REQUIRE_EQ(real.status, Status::kOk);
+    REQUIRE(packed == real.bytes);
+    return phases;
+}
+
+struct DecodePhases {
+    double entropy_ms = 0;  // header, tables, LUTs, frames, rANS decode
+    double rebuild_ms = 0;  // LZ reconstruction
+    double total_ms = 0;    // the codec's decompress()
+};
+
+// The decoder keeps its stages as public internal seams (token_block.hpp), so
+// these are the codec's own functions with no probe copy involved.
+DecodePhases decode_phases_once(std::span<const std::byte> payload, std::uint32_t size,
+                                const CodecParams& params) {
+    DecodePhases phases;
+    TokenBlock block;
+    Clock::time_point start = Clock::now();
+    REQUIRE(ok(decode_token_streams(payload, size, params, block)));
+    phases.entropy_ms = ms_since(start);
+
+    std::vector<std::byte> out;
+    start = Clock::now();
+    REQUIRE(ok(reconstruct(block, params, out)));
+    phases.rebuild_ms = ms_since(start);
+
+    start = Clock::now();
+    const Result real = decompress(payload, size, params);
+    phases.total_ms = ms_since(start);
+    REQUIRE_EQ(real.status, Status::kOk);
+    REQUIRE(out == real.bytes);
+    return phases;
+}
+
+}  // namespace
+}  // namespace digamma::codec::dglz2
 
 namespace {
 
@@ -57,6 +224,71 @@ double best_ms(Decode&& decode, int rounds) {
         best = elapsed < best ? elapsed : best;
     }
     return best;
+}
+
+double median(std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    const std::size_t count = values.size();
+    if (count == 0) {
+        return 0.0;
+    }
+    if (count % 2 != 0) {
+        return values[count / 2];
+    }
+    return 0.5 * (values[count / 2 - 1] + values[count / 2]);
+}
+
+// DIGAMMA_TIMING_RUNS, default 5. A non-positive or unparsable value keeps the
+// default; the upper bound only guards against absurd runtimes.
+int timing_runs() {
+    constexpr int kDefault = 5;
+    long parsed = 0;
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "DIGAMMA_TIMING_RUNS") == 0 && value != nullptr) {
+        parsed = std::strtol(value, nullptr, 10);
+    }
+    std::free(value);
+#else
+    if (const char* value = std::getenv("DIGAMMA_TIMING_RUNS"); value != nullptr) {
+        parsed = std::strtol(value, nullptr, 10);
+    }
+#endif
+    if (parsed <= 0) {
+        return kDefault;
+    }
+    return static_cast<int>(std::min<long>(parsed, 1000));
+}
+
+void timing_row(const char* label, double ms, std::size_t bytes) {
+    const double seconds = ms / 1000.0;
+    const double mb_per_s = seconds > 0.0 ? static_cast<double>(bytes) / 1e6 / seconds : 0.0;
+    std::cout << "[timing]   " << std::left << std::setw(16) << label << std::right << std::fixed
+              << std::setprecision(3) << std::setw(9) << ms << " ms" << std::setprecision(1)
+              << std::setw(9) << mb_per_s << " MB/s\n";
+}
+
+void stream_distribution(const std::string& name, const std::vector<std::byte>& payload) {
+    const auto layout = dglz2_test::layout_of(payload);
+    const auto totals = dglz2_test::stream_totals(payload, layout);
+    std::uint64_t raw_sum = 0;
+    std::uint64_t comp_sum = 0;
+    for (std::size_t stream = 0; stream < 8; ++stream) {
+        raw_sum += totals.raw[stream];
+        comp_sum += totals.comp[stream];
+    }
+    std::cout << "[streams] " << name << ": raw " << raw_sum << " symbols, cooked " << comp_sum << " B\n";
+    std::cout << "[streams]   stream       raw    raw%    cooked  cooked%\n";
+    for (std::size_t stream = 0; stream < 8; ++stream) {
+        const double raw_share =
+            raw_sum == 0 ? 0.0 : 100.0 * static_cast<double>(totals.raw[stream]) / static_cast<double>(raw_sum);
+        const double comp_share =
+            comp_sum == 0 ? 0.0 : 100.0 * static_cast<double>(totals.comp[stream]) / static_cast<double>(comp_sum);
+        std::cout << "[streams]   " << std::left << std::setw(8) << dglz2_test::stream_name(stream) << std::right
+                  << std::setw(9) << totals.raw[stream] << std::setw(7) << fixed(raw_share, 1) << "%"
+                  << std::setw(9) << totals.comp[stream] << std::setw(8) << fixed(comp_share, 1) << "%\n";
+    }
 }
 
 std::vector<Corpus> report_corpora() {
@@ -142,5 +374,70 @@ TEST(decode_speed_report) {
                 "v2 ctx=" + std::to_string(ctx) + " rep=" + std::to_string(rep ? 1 : 0);
             measure(label.c_str(), config);
         }
+    }
+}
+
+// Phase split and stream distribution on the three 1 MiB shape corpora:
+// natural text (prose), structured records (json) and text followed by noise
+// (mixed). Forced max preset with REP and LIT contexts so every stream and
+// every model-building branch is exercised.
+TEST(phase_timing_report) {
+    const int runs = timing_runs();
+    Config config;
+    config.max = true;
+    config.adaptive = false;
+    config.rep = true;
+    config.lit_ctx_bits = 3;
+
+    const std::vector<Corpus> corpora{
+        {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
+        {"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)},
+        {"mixed_1m", dglz2_test::repeat_to(dglz2_test::mixed_bytes(), 1u << 20)},
+    };
+    const auto params = params_of(config);
+
+    std::cout << "\n[timing] DGLZ2 phase report, median of N=" << runs
+              << " (DIGAMMA_TIMING_RUNS), max preset, forced REP+LIT_CTX\n"
+              << "[timing] phases are independent medians: sub-millisecond rows carry clock/cache noise\n";
+    for (const Corpus& corpus : corpora) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        const std::vector<std::byte> payload = compress_ok(corpus.data, config);
+
+        std::vector<double> parse_ms;
+        std::vector<double> streams_ms;
+        std::vector<double> tables_ms;
+        std::vector<double> pack_ms;
+        std::vector<double> compress_ms;
+        std::vector<double> entropy_ms;
+        std::vector<double> rebuild_ms;
+        std::vector<double> decompress_ms;
+        for (int run = 0; run < runs; ++run) {
+            const auto encode = digamma::codec::dglz2::encode_phases_once(corpus.data, config);
+            parse_ms.push_back(encode.parse_ms);
+            streams_ms.push_back(encode.streams_ms);
+            tables_ms.push_back(encode.tables_ms);
+            pack_ms.push_back(encode.pack_ms);
+            compress_ms.push_back(encode.total_ms);
+
+            const auto decode = digamma::codec::dglz2::decode_phases_once(payload, size, params);
+            entropy_ms.push_back(decode.entropy_ms);
+            rebuild_ms.push_back(decode.rebuild_ms);
+            decompress_ms.push_back(decode.total_ms);
+        }
+
+        const double tables = median(tables_ms);
+        const double pack = median(pack_ms);
+        std::cout << "[timing] " << corpus.name << " (" << corpus.data.size() << " B)\n";
+        timing_row("parse", median(parse_ms), corpus.data.size());
+        timing_row("build_streams", median(streams_ms), corpus.data.size());
+        timing_row("tables", tables, corpus.data.size());
+        timing_row("pack", pack, corpus.data.size());
+        timing_row("pack frames", std::max(pack - tables, 0.0), corpus.data.size());
+        timing_row("compress total", median(compress_ms), corpus.data.size());
+        timing_row("entropy decode", median(entropy_ms), corpus.data.size());
+        timing_row("reconstruct", median(rebuild_ms), corpus.data.size());
+        timing_row("decompress total", median(decompress_ms), corpus.data.size());
+
+        stream_distribution(corpus.name, payload);
     }
 }
