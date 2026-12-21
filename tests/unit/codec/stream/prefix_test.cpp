@@ -128,6 +128,10 @@ TEST(prefix_dglz_matches_the_decoder) {
                 }
             }
         }
+        // A tightened match window is part of the parameter block too.
+        dglz::Config windowed;
+        windowed.max_window = 1u << 16;
+        check_payload_v1(data, windowed);
     }
 }
 
@@ -155,6 +159,16 @@ TEST(prefix_dglz2_matches_the_decoder) {
             config.lanes = variant.lanes;
             check_payload_v2(data, config);
         }
+        // Segment layouts and the max preset are encoded in the payload too.
+        for (const std::uint8_t segment_shift : {std::uint8_t{0}, std::uint8_t{16}}) {
+            dglz2::Config config;
+            config.segment_shift = segment_shift;
+            config.adaptive = false;
+            check_payload_v2(data, config);
+        }
+        dglz2::Config max_config;
+        max_config.max = true;
+        check_payload_v2(data, max_config);
     }
 }
 
@@ -186,16 +200,84 @@ TEST(prefix_rejects_bad_params) {
     dglz2::CodecParams slot_mode = dglz2::params_of(dglz2::Config{});
     slot_mode.dist_mode = 1;
     REQUIRE_EQ(scan_dglz2(v2.bytes, slot_mode, kMaxBlock).status, PrefixStatus::kUnsupported);
+
+    // An unknown parameter version is a feature of a later format, not
+    // corruption (the same domain as decode_params()).
+    dglz2::CodecParams bad_version = dglz2::params_of(dglz2::Config{});
+    bad_version.version = 1;
+    REQUIRE_EQ(scan_dglz2(v2.bytes, bad_version, kMaxBlock).status, PrefixStatus::kUnsupported);
+}
+
+TEST(prefix_error_branches) {
+    using digamma::codec::dglz2::BlockHeader;
+    using digamma::codec::lz::LzHeader;
+    // DGLZ v1: TABLE_PER_SEGMENT is a later feature.
+    LzHeader v1;
+    v1.uncompressed_size = 100;
+    v1.segment_shift = 16;
+    v1.num_segments = digamma::codec::lz::num_segments(100, 16);
+    v1.stream_mask = digamma::codec::lz::kAllStreamsMask;
+    v1.table_per_segment = true;
+    REQUIRE_EQ(scan_dglz(digamma::codec::lz::encode_header(v1), dglz::CodecParams{}, kMaxBlock).status,
+               PrefixStatus::kUnsupported);
+
+    BlockHeader v2;
+    v2.uncompressed_size = 100;
+    v2.segment_shift = 16;
+    v2.num_segments = digamma::codec::dglz2::num_segments(100, 16);
+    v2.stream_mask = 0x3F;
+
+    // DGLZ2: TABLE_PER_SEGMENT...
+    BlockHeader per_segment = v2;
+    per_segment.flags = static_cast<std::uint8_t>(digamma::codec::dglz2::kHdrFlagWindowBlock |
+                                                  digamma::codec::dglz2::kHdrFlagTablePerSegment);
+    REQUIRE_EQ(scan_dglz2(digamma::codec::dglz2::encode_block_header(per_segment),
+                          digamma::codec::dglz2::CodecParams{}, kMaxBlock)
+                   .status,
+               PrefixStatus::kUnsupported);
+    // ... the reserved SLOT stream ...
+    BlockHeader slot = v2;
+    slot.flags = digamma::codec::dglz2::kHdrFlagWindowBlock;
+    slot.stream_mask = static_cast<std::uint8_t>(1u << 7);
+    REQUIRE_EQ(scan_dglz2(digamma::codec::dglz2::encode_block_header(slot),
+                          digamma::codec::dglz2::CodecParams{}, kMaxBlock)
+                   .status,
+               PrefixStatus::kUnsupported);
+    // ... a REP stream while REP is off ...
+    BlockHeader rep = v2;
+    rep.flags = digamma::codec::dglz2::kHdrFlagWindowBlock;
+    rep.stream_mask = static_cast<std::uint8_t>(1u << 6);
+    digamma::codec::dglz2::CodecParams no_rep = digamma::codec::dglz2::params_of(digamma::codec::dglz2::Config{});
+    no_rep.flags = static_cast<std::uint8_t>(no_rep.flags & ~digamma::codec::dglz2::kFlagRep);
+    REQUIRE_EQ(scan_dglz2(digamma::codec::dglz2::encode_block_header(rep), no_rep, kMaxBlock).status,
+               PrefixStatus::kInvalid);
+    // ... and reserved bits of the LIT presence bitmap.
+    BlockHeader lit = v2;
+    lit.flags = static_cast<std::uint8_t>(digamma::codec::dglz2::kHdrFlagWindowBlock |
+                                          digamma::codec::dglz2::kHdrFlagLitCtx);
+    lit.stream_mask = 1;  // LIT only
+    std::vector<std::byte> bitmap_payload = digamma::codec::dglz2::encode_block_header(lit);
+    bitmap_payload.push_back(std::byte{0x04});  // context 2 is reserved for lit_ctx_bits = 1
+    digamma::codec::dglz2::CodecParams one_bit = digamma::codec::dglz2::params_of(digamma::codec::dglz2::Config{});
+    one_bit.lit_ctx_bits = 1;
+    REQUIRE_EQ(scan_dglz2(bitmap_payload, one_bit, kMaxBlock).status, PrefixStatus::kInvalid);
 }
 
 TEST(prefix_never_reads_past_the_end) {
-    // Arbitrary prefixes of an arbitrary byte soup: the scanner may reject them,
-    // but it must always stay inside the span (checked by the address sanitizer
-    // in fuzz builds; here the contract is simply "returns").
+    // Arbitrary prefixes of an arbitrary byte soup: the scanner may reject
+    // them, but it must never ask for less than it has already seen (which
+    // would make a stream loop forever) and must stay inside the span.
     const std::vector<std::byte> soup = random_bytes(300, 5);
     for (std::size_t cut = 0; cut <= soup.size(); ++cut) {
         const std::span<const std::byte> prefix(soup.data(), cut);
-        (void)scan_dglz(prefix, dglz::CodecParams{}, kMaxBlock);
-        (void)scan_dglz2(prefix, dglz2::params_of(dglz2::Config{}), kMaxBlock);
+        const BlockPrefix results[] = {
+            scan_dglz(prefix, dglz::CodecParams{}, kMaxBlock),
+            scan_dglz2(prefix, dglz2::params_of(dglz2::Config{}), kMaxBlock),
+        };
+        for (const BlockPrefix& result : results) {
+            if (result.status == PrefixStatus::kNeedMore) {
+                REQUIRE(result.needed_total > cut);
+            }
+        }
     }
 }

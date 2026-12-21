@@ -1,6 +1,8 @@
 // The stream and batch constructors must not allocate: they run here while the
-// global allocation functions fail every request. A constructor that allocates
-// would throw inside noexcept and terminate the test binary.
+// global allocation functions fail every request of 64 bytes or more. A
+// constructor that allocates would throw inside noexcept and terminate the
+// test binary. A positive control proves the replacement is active, and the
+// threshold is restored by RAII.
 
 #include <cstddef>
 #include <cstdlib>
@@ -14,6 +16,23 @@ namespace {
 
 constexpr std::size_t kNeverFail = static_cast<std::size_t>(-1);
 std::size_t g_fail_threshold = kNeverFail;
+
+// Fails every allocation of at least `threshold` bytes while it lives and
+// restores the previous threshold on destruction (also when a REQUIRE throws).
+class FailWindow {
+public:
+    explicit FailWindow(std::size_t threshold) noexcept : previous_(g_fail_threshold) {
+        g_fail_threshold = threshold;
+    }
+    ~FailWindow() {
+        g_fail_threshold = previous_;
+    }
+    FailWindow(const FailWindow&) = delete;
+    FailWindow& operator=(const FailWindow&) = delete;
+
+private:
+    std::size_t previous_;
+};
 
 }  // namespace
 
@@ -56,25 +75,42 @@ using namespace stream_test;
 
 TEST(stream_constructors_do_not_allocate) {
     const std::vector<std::byte> params = dglz2::encode_params(dglz2::params_of(dglz2::Config{}));
-    // The MSVC debug STL allocates small internal container proxies while a
-    // container is constructed, so only real (>= 64 byte) allocations fail
-    // here: a block buffer of any codec is far above that.
-    g_fail_threshold = 64;
+    bool no_block = false;
+    bool empty_store = false;
+    bool canary_threw = false;
     {
-        CompressStream v1;
-        CompressStream v1_config(dglz::Config{}, 4096);
-        CompressStream v2_config(dglz2::Config{}, 4096);
-        DecompressStream by_id(kCodecDglz2, params);
-        DecompressStream by_v1(dglz::CodecParams{});
-        DecompressStream by_v2(dglz2::CodecParams{});
-        DecompressStream store(kCodecStore, {});
-        BatchDecoder batch;
-        StreamLimits limits;
-        limits.max_block_size = 1024;
-        BatchDecoder tight(limits);
-        StreamBlock block;
-        REQUIRE(!v1.next(block));
-        REQUIRE_EQ(store.pending_size(), std::uint32_t{0});
+        // The MSVC debug STL allocates small internal container proxies while a
+        // container is constructed, so only real (>= 64 byte) allocations fail
+        // here: a block buffer of any codec is far above that.
+        FailWindow window(64);
+        {
+            CompressStream v1;
+            CompressStream v1_config(dglz::Config{}, 4096);
+            CompressStream v2_config(dglz2::Config{}, 4096);
+            DecompressStream by_id(kCodecDglz2, params);
+            DecompressStream by_v1(dglz::CodecParams{});
+            DecompressStream by_v2(dglz2::CodecParams{});
+            DecompressStream store(kCodecStore, {});
+            BatchDecoder batch;
+            StreamLimits limits;
+            limits.max_block_size = 1024;
+            BatchDecoder tight(limits);
+            StreamBlock block;
+            no_block = !v1.next(block);
+            empty_store = store.pending_size() == 0 && !store.has_pending();
+        }
+        // Positive control: the failing allocator is actually in effect.
+        try {
+            void* pointer = ::operator new(128);
+            ::operator delete(pointer);
+        } catch (const std::bad_alloc&) {
+            canary_threw = true;
+        }
     }
-    g_fail_threshold = kNeverFail;
+    REQUIRE(no_block);
+    REQUIRE(empty_store);
+    REQUIRE(canary_threw);
+    // The threshold is back to normal.
+    void* pointer = ::operator new(128);
+    ::operator delete(pointer);
 }

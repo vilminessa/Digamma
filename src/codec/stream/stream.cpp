@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
@@ -42,8 +41,6 @@ inline constexpr std::uint8_t kDglz2Id = dglz2::kCodecDglz2;
 
 CompressStream::CompressStream(std::uint32_t block_size, StreamLimits limits) noexcept
     : limits_(limits), block_size_(block_size) {
-    codec_id_ = kDglzId;
-    v1_config_ = dglz::Config{};
     if (block_size == 0 || block_size > limits.max_block_size ||
         block_size > v1_config_.max_block_size || !ok(v1_config_.validate())) {
         status_ = Status::kInvalid;
@@ -66,6 +63,53 @@ CompressStream::CompressStream(const dglz2::Config& config, std::uint32_t block_
         !ok(config.validate())) {
         status_ = Status::kInvalid;
     }
+}
+
+CompressStream::CompressStream(CompressStream&& other) noexcept
+    : codec_id_(other.codec_id_),
+      limits_(other.limits_),
+      v1_config_(other.v1_config_),
+      v2_config_(other.v2_config_),
+      status_(other.status_),
+      block_size_(other.block_size_),
+      in_(std::move(other.in_)),
+      out_(std::move(other.out_)),
+      pending_uncompressed_(other.pending_uncompressed_),
+      have_pending_(other.have_pending_),
+      finished_(other.finished_),
+      total_in_(other.total_in_),
+      total_out_(other.total_out_) {
+    other.reset_state();
+}
+
+CompressStream& CompressStream::operator=(CompressStream&& other) noexcept {
+    if (this != &other) {
+        codec_id_ = other.codec_id_;
+        limits_ = other.limits_;
+        v1_config_ = other.v1_config_;
+        v2_config_ = other.v2_config_;
+        status_ = other.status_;
+        block_size_ = other.block_size_;
+        in_ = std::move(other.in_);
+        out_ = std::move(other.out_);
+        pending_uncompressed_ = other.pending_uncompressed_;
+        have_pending_ = other.have_pending_;
+        finished_ = other.finished_;
+        total_in_ = other.total_in_;
+        total_out_ = other.total_out_;
+        other.reset_state();
+    }
+    return *this;
+}
+
+void CompressStream::reset_state() noexcept {
+    in_.clear();
+    out_.clear();
+    pending_uncompressed_ = 0;
+    have_pending_ = false;
+    finished_ = false;
+    total_in_ = 0;
+    total_out_ = 0;
 }
 
 Status CompressStream::fail(Status status) noexcept {
@@ -126,11 +170,13 @@ Status CompressStream::push(std::span<const std::byte> data, std::size_t& consum
         const std::size_t room = block_size_ - in_.size();
         const std::size_t take = std::min(room, data.size() - offset);
         if (limits_.max_total_in != kNoLimit && take > limits_.max_total_in - total_in_) {
+            consumed = offset;
             return fail(Status::kInvalid);
         }
         try {
             in_.insert(in_.end(), data.data() + offset, data.data() + offset + take);
         } catch (...) {
+            consumed = offset;
             return fail(Status::kOutOfMemory);
         }
         total_in_ += take;
@@ -138,6 +184,7 @@ Status CompressStream::push(std::span<const std::byte> data, std::size_t& consum
         if (in_.size() == block_size_) {
             const Status encoded = encode_pending();
             if (!ok(encoded)) {
+                consumed = offset;
                 return encoded;
             }
             break;
@@ -245,6 +292,51 @@ DecompressStream::DecompressStream(const dglz2::CodecParams& params, StreamLimit
     }
 }
 
+DecompressStream::DecompressStream(DecompressStream&& other) noexcept
+    : codec_id_(other.codec_id_),
+      limits_(other.limits_),
+      v1_params_(other.v1_params_),
+      v2_params_(other.v2_params_),
+      status_(other.status_),
+      in_(std::move(other.in_)),
+      needed_total_(other.needed_total_),
+      pending_size_(other.pending_size_),
+      have_pending_(other.have_pending_),
+      finished_(other.finished_),
+      total_in_(other.total_in_),
+      total_out_(other.total_out_) {
+    other.reset_state();
+}
+
+DecompressStream& DecompressStream::operator=(DecompressStream&& other) noexcept {
+    if (this != &other) {
+        codec_id_ = other.codec_id_;
+        limits_ = other.limits_;
+        v1_params_ = other.v1_params_;
+        v2_params_ = other.v2_params_;
+        status_ = other.status_;
+        in_ = std::move(other.in_);
+        needed_total_ = other.needed_total_;
+        pending_size_ = other.pending_size_;
+        have_pending_ = other.have_pending_;
+        finished_ = other.finished_;
+        total_in_ = other.total_in_;
+        total_out_ = other.total_out_;
+        other.reset_state();
+    }
+    return *this;
+}
+
+void DecompressStream::reset_state() noexcept {
+    in_.clear();
+    needed_total_ = 0;
+    pending_size_ = 0;
+    have_pending_ = false;
+    finished_ = false;
+    total_in_ = 0;
+    total_out_ = 0;
+}
+
 Status DecompressStream::fail(Status status) noexcept {
     if (status_ == Status::kOk) {
         status_ = status;
@@ -316,6 +408,7 @@ Status DecompressStream::push(std::span<const std::byte> data, std::size_t& cons
         if (needed_total_ <= in_.size()) {
             const Status scanned = scan_prefix();
             if (!ok(scanned)) {
+                consumed = offset;
                 return scanned;
             }
             if (have_pending_) {
@@ -329,11 +422,13 @@ Status DecompressStream::push(std::span<const std::byte> data, std::size_t& cons
         const std::size_t take = static_cast<std::size_t>(
             std::min<std::uint64_t>(missing, data.size() - offset));
         if (limits_.max_total_in != kNoLimit && take > limits_.max_total_in - total_in_) {
+            consumed = offset;
             return fail(Status::kInvalid);
         }
         try {
             in_.insert(in_.end(), data.data() + offset, data.data() + offset + take);
         } catch (...) {
+            consumed = offset;
             return fail(Status::kOutOfMemory);
         }
         total_in_ += take;
@@ -352,6 +447,11 @@ Status DecompressStream::push_block(std::span<const std::byte> payload,
         return Status::kInvalid;
     }
     if (have_pending_) {
+        return Status::kInvalid;
+    }
+    if (!in_.empty()) {
+        // A partial inline block is buffered: mixing it with a declared block
+        // would silently drop those bytes.
         return Status::kInvalid;
     }
     if (uncompressed_size > limits_.max_block_size) {
@@ -465,11 +565,17 @@ BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std:
     if (expected > limits_.max_block_size) {
         return {Status::kInvalid, 0};
     }
+    if (limits_.max_block_payload != kNoLimit && block.payload.size() > limits_.max_block_payload) {
+        return {Status::kInvalid, 0};
+    }
     if (out.size() < expected) {
         return {Status::kInvalid, expected};
     }
     switch (block.codec_id) {
         case kStoreId: {
+            if (!block.params.empty()) {
+                return {Status::kInvalid, 0};  // STORE carries no parameters
+            }
             if (block.payload.size() != expected) {
                 return {Status::kInvalid, 0};
             }

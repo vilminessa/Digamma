@@ -22,6 +22,9 @@ using namespace digamma::codec;
 
 inline constexpr std::size_t kAll = static_cast<std::size_t>(-1);
 
+// Both stream codecs, for loops over "the codec".
+inline constexpr std::uint8_t kCodecs[] = {kCodecDglz, kCodecDglz2};
+
 inline std::vector<std::byte> bytes_from(std::string_view text) {
     std::vector<std::byte> out;
     out.reserve(text.size());
@@ -96,6 +99,11 @@ inline DecompressStream make_decoder(std::uint8_t codec_id, StreamLimits limits 
     if (codec_id == kCodecDglz2) {
         dglz2::CodecParams params;
         params.lit_ctx_bits = lit_ctx ? dglz2::kMaxLitCtxBits : std::uint8_t{0};
+        if (!lit_ctx) {
+            // The flag and the bit count go together: the decoder rejects a
+            // payload that uses LIT contexts when the flag says they are off.
+            params.flags = static_cast<std::uint8_t>(params.flags & ~dglz2::kFlagLitCtx);
+        }
         return DecompressStream(params, limits);
     }
     if (codec_id == kCodecDglz) {
@@ -115,12 +123,15 @@ struct CollectedBlock {
 inline std::vector<CollectedBlock> compress_blocks(std::span<const std::byte> data, CompressStream& stream,
                                                    std::size_t chunk = kAll) {
     std::vector<CollectedBlock> out;
-    const auto drain = [&stream, &out] {
+    const auto drain = [&stream, &out]() -> bool {
+        bool delivered = false;
         StreamBlock block;
         while (stream.next(block)) {
             out.push_back({std::vector<std::byte>(block.payload.begin(), block.payload.end()),
                            block.uncompressed_size});
+            delivered = true;
         }
+        return delivered;
     };
     std::size_t offset = 0;
     while (offset < data.size()) {
@@ -128,7 +139,8 @@ inline std::vector<CollectedBlock> compress_blocks(std::span<const std::byte> da
         std::size_t consumed = 0;
         REQUIRE_EQ(stream.push(data.subspan(offset, want), consumed), Status::kOk);
         offset += consumed;
-        drain();
+        const bool delivered = drain();
+        REQUIRE(consumed != 0 || delivered);  // else this loop would never end
     }
     REQUIRE_EQ(stream.finish(), Status::kOk);
     drain();
@@ -150,19 +162,19 @@ inline std::vector<std::byte> compress_all(std::span<const std::byte> data, Comp
 inline std::vector<std::byte> decompress_all(std::span<const std::byte> bytes, DecompressStream& stream,
                                             std::size_t chunk = kAll) {
     std::vector<std::byte> out;
-    const auto drain = [&stream, &out]() -> Status {
+    const auto drain = [&stream, &out]() -> bool {
+        bool delivered = false;
         for (;;) {
             const std::uint32_t size = stream.pending_size();
             std::vector<std::byte> buffer(size);
             std::size_t written = 0;
             const Status status = stream.next(buffer, written);
-            if (status != Status::kOk) {
-                return status;
-            }
+            REQUIRE_EQ(status, Status::kOk);
             if (written == 0) {
-                return Status::kOk;  // nothing (more) pending
+                return delivered;
             }
             out.insert(out.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(written));
+            delivered = true;
         }
     };
     std::size_t offset = 0;
@@ -171,7 +183,8 @@ inline std::vector<std::byte> decompress_all(std::span<const std::byte> bytes, D
         std::size_t consumed = 0;
         REQUIRE_EQ(stream.push(bytes.subspan(offset, want), consumed), Status::kOk);
         offset += consumed;
-        REQUIRE_EQ(drain(), Status::kOk);
+        const bool delivered = drain();
+        REQUIRE(consumed != 0 || delivered);  // else this loop would never end
     }
     REQUIRE_EQ(stream.finish(), Status::kOk);
     return out;

@@ -99,12 +99,15 @@ inline constexpr std::size_t kRansTableBytes = 512;
 //
 // `raw_symbol_bound` is the global raw-symbol budget of the block
 // (max_raw_symbols of the decoder), `frame_header` the fixed size of a rANS
-// frame header (4 + 8 * lanes).
+// frame header (4 + 8 * lanes) and `max_total_raw` the u32 offset limit of the
+// decode seam (DGLZ v1 checks it; the DGLZ2 decoder has no such check, so it
+// passes the u64 maximum).
 [[nodiscard]] inline BlockPrefix scan_directory(std::span<const std::byte> data, std::size_t cursor,
                                                std::uint8_t stream_mask, std::size_t stream_count,
                                                std::uint32_t num_segments, std::uint32_t expected_size,
                                                std::uint64_t raw_symbol_bound,
-                                               std::size_t frame_header) noexcept {
+                                               std::size_t frame_header,
+                                               std::uint64_t max_total_raw) noexcept {
     const std::uint64_t entry_count =
         static_cast<std::uint64_t>(popcount(stream_mask)) * static_cast<std::uint64_t>(num_segments);
     if (entry_count > (data.size() - cursor) / 8) {
@@ -141,8 +144,8 @@ inline constexpr std::size_t kRansTableBytes = 512;
                 if (comp < frame_header) {
                     return failure(PrefixStatus::kInvalid);
                 }
-                if (total_raw + raw > std::numeric_limits<std::uint32_t>::max()) {
-                    // Mirrors the u32 offset limit of the decode seam.
+                if (raw > max_total_raw - total_raw) {
+                    // Mirrors the u32 offset limit of the decode seam (v1).
                     return failure(PrefixStatus::kInvalid);
                 }
                 total_raw += raw;
@@ -159,6 +162,9 @@ inline constexpr std::size_t kRansTableBytes = 512;
     }
 
     const std::uint64_t payload_size = static_cast<std::uint64_t>(cursor) + total_comp;
+    if (total_comp > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(cursor)) {
+        return failure(PrefixStatus::kInvalid);  // u64 overflow, unreachable in practice
+    }
     if (data.size() < payload_size) {
         return need_more(payload_size);
     }
@@ -214,7 +220,8 @@ inline constexpr std::size_t kRansTableBytes = 512;
     constexpr std::uint64_t kRawSymbolsPerByte = 3;  // see max_raw_symbols in dglz.cpp
     return scan_directory(data, cursor, header.stream_mask, lz::kStreamCount, header.num_segments,
                           expected, kRawSymbolsPerByte * expected,
-                          4 + 8 * static_cast<std::size_t>(params.lanes));
+                          4 + 8 * static_cast<std::size_t>(params.lanes),
+                          std::numeric_limits<std::uint32_t>::max());
 }
 
 // DGLZ2 prefix: v2 header -> optional LIT bitmap -> tables -> directory.
@@ -223,6 +230,10 @@ inline constexpr std::size_t kRansTableBytes = 512;
                                            const dglz2::CodecParams& params,
                                            std::uint32_t max_block_size) noexcept {
     using namespace prefix_detail;
+    if (params.version != dglz2::kCodecParamsVersion) {
+        // Version first, like decode_params() and scan_dglz().
+        return failure(PrefixStatus::kUnsupported);
+    }
     if (!params.valid()) {
         return failure(PrefixStatus::kInvalid);
     }
@@ -317,7 +328,8 @@ inline constexpr std::size_t kRansTableBytes = 512;
     constexpr std::uint64_t kRawSymbolsPerByte = 4;  // see max_raw_symbols in dglz2.cpp
     return scan_directory(data, cursor, header.stream_mask, dglz2::kStreamCount, header.num_segments,
                           expected, kRawSymbolsPerByte * expected,
-                          4 + 8 * static_cast<std::size_t>(params.lanes));
+                          4 + 8 * static_cast<std::size_t>(params.lanes),
+                          std::numeric_limits<std::uint64_t>::max());
 }
 
 }  // namespace digamma::codec::detail::stream

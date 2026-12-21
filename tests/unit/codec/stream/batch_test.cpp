@@ -86,7 +86,31 @@ TEST(batch_mixed_codecs) {
     for (std::size_t index = 0; index < run.cases.size(); ++index) {
         REQUIRE_EQ(run.results[index].status, Status::kOk);
         REQUIRE_EQ(run.results[index].written, run.cases[index].expected.size());
-        REQUIRE(run.buffers[index] == run.cases[index].expected);
+        REQUIRE(std::equal(run.cases[index].expected.begin(), run.cases[index].expected.end(),
+                           run.buffers[index].begin()));
+    }
+}
+
+TEST(batch_outputs_with_slack) {
+    const std::vector<std::byte> data = text_bytes(300);
+    BatchRun run;
+    run.cases.push_back(make_codec_block(data, kCodecDglz2));
+    run.cases.push_back(make_codec_block(data, kCodecDglz));
+    run.build();
+    for (std::size_t index = 0; index < run.buffers.size(); ++index) {
+        run.buffers[index].resize(run.cases[index].expected.size() + 7, std::byte{0xEE});
+        run.outputs[index] = run.buffers[index];
+    }
+    BatchDecoder decoder;
+    REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kOk);
+    for (std::size_t index = 0; index < run.cases.size(); ++index) {
+        REQUIRE_EQ(run.results[index].written, run.cases[index].expected.size());
+        REQUIRE(std::equal(run.cases[index].expected.begin(), run.cases[index].expected.end(),
+                           run.buffers[index].begin()));
+        // The slack after the block stays untouched.
+        for (std::size_t tail = run.cases[index].expected.size(); tail < run.buffers[index].size(); ++tail) {
+            REQUIRE_EQ(run.buffers[index][tail], std::byte{0xEE});
+        }
     }
 }
 
@@ -110,12 +134,11 @@ TEST(batch_one_error_does_not_stop_the_others) {
     const Status overall = decoder.decode(run.blocks, run.outputs, run.results);
     REQUIRE(overall != Status::kOk);
     REQUIRE_EQ(run.results[2].status, overall);
-    REQUIRE_EQ(run.results[0].status, Status::kOk);
-    REQUIRE_EQ(run.results[1].status, Status::kOk);
-    REQUIRE_EQ(run.results[3].status, Status::kOk);
-    REQUIRE(run.buffers[0] == run.cases[0].expected);
-    REQUIRE(run.buffers[1] == run.cases[1].expected);
-    REQUIRE(run.buffers[3] == run.cases[3].expected);
+    for (const std::size_t index : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+        REQUIRE_EQ(run.results[index].status, Status::kOk);
+        REQUIRE_EQ(run.results[index].written, run.cases[index].expected.size());
+        REQUIRE(run.buffers[index] == run.cases[index].expected);
+    }
 }
 
 TEST(batch_expected_size_mismatches) {
@@ -247,10 +270,120 @@ TEST(batch_limits) {
     BatchRun run;
     run.cases.push_back(make_codec_block(data, kCodecDglz));
     run.build();
-    StreamLimits limits;
-    limits.max_block_size = static_cast<std::uint32_t>(data.size()) - 1;
-    BatchDecoder decoder(limits);
+    // max_block_size bounds the expected size...
+    {
+        StreamLimits limits;
+        limits.max_block_size = static_cast<std::uint32_t>(data.size()) - 1;
+        BatchDecoder decoder(limits);
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kInvalid);
+    }
+    // ... and max_block_payload the payload of one block.
+    {
+        StreamLimits limits;
+        limits.max_block_payload = run.cases[0].payload.size() - 1;
+        BatchDecoder decoder(limits);
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kInvalid);
+    }
+    // The aggregate stream limits do not apply to a batch (see stream.hpp).
+    {
+        StreamLimits limits;
+        limits.max_total_in = 0;
+        limits.max_total_out = 0;
+        limits.expected_total_out = 0;
+        BatchDecoder decoder(limits);
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kOk);
+        REQUIRE_EQ(run.results[0].status, Status::kOk);
+    }
+}
+
+TEST(batch_expected_size_shorter_than_the_block) {
+    const std::vector<std::byte> data = text_bytes(400);
+    BatchRun run;
+    run.cases.push_back(make_codec_block(data, kCodecDglz));
+    run.build();
+    run.blocks[0].expected_size -= 1;  // the header records the real size
+    run.buffers[0].resize(run.blocks[0].expected_size);
+    run.outputs[0] = run.buffers[0];
+    BatchDecoder decoder;
     REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kInvalid);
+}
+
+TEST(batch_two_failures_report_the_first) {
+    const std::vector<std::byte> data = text_bytes(200);
+    BatchRun run;
+    run.cases.push_back(make_codec_block(data, kCodecDglz));
+    run.cases.push_back(BatchCase{0x12, {}, data, data});            // unsupported codec
+    run.cases.push_back(make_codec_block(data, kCodecDglz2));        // invalid header
+    run.cases[2].payload[0] = std::byte{0xFF};
+    run.build();
+    BatchDecoder decoder;
+    REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kUnsupported);
+    REQUIRE_EQ(run.results[0].status, Status::kOk);
+    REQUIRE_EQ(run.results[1].status, Status::kUnsupported);
+    REQUIRE_EQ(run.results[2].status, Status::kInvalid);
+}
+
+TEST(batch_error_in_first_and_last_block) {
+    const std::vector<std::byte> data = text_bytes(150);
+    for (const std::size_t bad : {std::size_t{0}, std::size_t{2}}) {
+        BatchRun run;
+        run.cases.push_back(make_codec_block(data, kCodecDglz));
+        run.cases.push_back(make_codec_block(data, kCodecDglz2));
+        run.cases.push_back(make_codec_block(data, kCodecStore));
+        run.cases[bad].codec_id = 0x12;  // unknown codec
+        run.build();
+        BatchDecoder decoder;
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kUnsupported);
+        for (std::size_t index = 0; index < run.cases.size(); ++index) {
+            if (index == bad) {
+                REQUIRE_EQ(run.results[index].status, Status::kUnsupported);
+            } else {
+                REQUIRE_EQ(run.results[index].status, Status::kOk);
+                REQUIRE(run.buffers[index] == run.cases[index].expected);
+            }
+        }
+    }
+}
+
+TEST(batch_extra_outputs_and_results_are_ignored) {
+    const std::vector<std::byte> data = text_bytes(100);
+    BatchRun run;
+    run.cases.push_back(make_codec_block(data, kCodecDglz));
+    run.build();
+    run.outputs.push_back({});
+    run.results.push_back(BatchItemResult{Status::kCorrupt, 99});
+    BatchDecoder decoder;
+    REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kOk);
+    REQUIRE_EQ(run.results[0].status, Status::kOk);
+    REQUIRE_EQ(run.results[1].status, Status::kCorrupt);  // untouched
+    REQUIRE_EQ(run.results[1].written, std::size_t{99});
+}
+
+TEST(batch_store_edge_cases) {
+    BatchDecoder decoder;
+    // expected_size is mandatory for STORE: 0 with a non-empty payload fails.
+    {
+        BatchRun run;
+        run.cases.push_back(BatchCase{kCodecStore, {}, text_bytes(10), {}});
+        run.build();
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kInvalid);
+    }
+    // STORE carries no parameters (same rule as DecompressStream).
+    {
+        BatchRun run;
+        run.cases.push_back(BatchCase{kCodecStore, {}, text_bytes(10), text_bytes(10)});
+        run.cases[0].params = dglz::encode_params(dglz::params_of(dglz::Config{}));
+        run.build();
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kInvalid);
+    }
+    // An empty STORE block is fine.
+    {
+        BatchRun run;
+        run.cases.push_back(BatchCase{kCodecStore, {}, {}, {}});
+        run.build();
+        REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kOk);
+        REQUIRE_EQ(run.results[0].written, std::size_t{0});
+    }
 }
 
 TEST(batch_free_function) {
