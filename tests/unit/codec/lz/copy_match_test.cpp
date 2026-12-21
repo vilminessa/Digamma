@@ -140,6 +140,13 @@ TEST(copy_match_long_matches) {
                                         256u, 257u, 4096u, 99999u}) {
         check_case(block, kPosition, distance, kSize - kPosition);
     }
+    // Lengths around the switch between the 16-byte wild copy and the
+    // doubling memcpy (kLongMatchLength).
+    for (const std::uint32_t distance : {8u, 16u, 100u, 256u}) {
+        for (const std::uint32_t length : {120u, 127u, 128u, 129u, 136u, 1000u}) {
+            check_case(block, kPosition, distance, length);
+        }
+    }
 }
 
 TEST(copy_match_source_at_block_start) {
