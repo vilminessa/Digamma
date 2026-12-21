@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/detail/rans/encode_model.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/reciprocal.hpp"
 
@@ -212,52 +213,89 @@ Status encode(std::span<const std::byte> symbols,
     if (lanes == 0 || lanes > kMaxLanes) {
         return Status::kInvalid;
     }
+    EncodeModel model;
+    const Status status = build_encode_model(table, params, model);
+    if (status != Status::kOk) {
+        return status;
+    }
+    return encode_with_model(symbols, model, lanes, out);
+}
+
+Status build_encode_model(const FrequencyTable& table, const CoderParams& params,
+                          EncodeModel& model) noexcept {
+    if (!params.valid()) {
+        return Status::kInvalid;
+    }
     if (!table_matches(table, params)) {
         return Status::kInvalid;
     }
-
-    out.state.assign(lanes, params.lower_bound);
-    out.regions.assign(lanes, {});
-
-    // Exact division by the per-symbol frequency without a hardware divide.
-    std::array<Reciprocal, kSymbols> reciprocals{};
-    for (std::size_t symbol = 0; symbol < kSymbols; ++symbol) {
-        if (table.freq[symbol] != 0) {
-            reciprocals[symbol] = make_reciprocal(table.freq[symbol]);
-        }
-    }
-
-    // xm = ((L >> scale_bits) << 8) * f, the smallest state that must be
-    // renormalised before the step.
     const std::uint64_t renorm_base =
         static_cast<std::uint64_t>(params.lower_bound >> params.scale_bits) << 8;
+    model.scale = params.scale;
+    model.lower_bound = params.lower_bound;
+    model.cum = table.cum;
+    for (std::size_t symbol = 0; symbol < kSymbols; ++symbol) {
+        const std::uint32_t freq = table.freq[symbol];
+        model.reciprocals[symbol] = freq == 0 ? Reciprocal{} : make_reciprocal(freq);
+        model.limits[symbol] = renorm_base * freq;
+    }
+    return Status::kOk;
+}
+
+Status encode_with_model(std::span<const std::byte> symbols, const EncodeModel& model,
+                         std::uint32_t lanes, EncoderOutput& out) {
+    if (lanes == 0 || lanes > kMaxLanes) {
+        return Status::kInvalid;
+    }
+
+    out.state.assign(lanes, model.lower_bound);
+    out.regions.assign(lanes, {});
+
+    // Worst case per lane is two renormalisation bytes per symbol
+    // (docs/RANS.md §5.5: scale_bits <= 12), so the regions are reserved once
+    // and written through raw pointers; they are trimmed at the end.
+    const std::size_t count = symbols.size();
+    std::array<std::byte*, kMaxLanes> cursor{};
+    for (std::uint32_t index = 0; index < lanes; ++index) {
+        const std::size_t lane_symbols = count / lanes + ((count % lanes) > index ? 1 : 0);
+        out.regions[index].resize(lane_symbols * 2);
+        cursor[index] = out.regions[index].data();
+    }
 
     // Symbol i belongs to lane i mod N; walking backwards the lane counter
     // just decrements with wrap-around.
     std::size_t lane = symbols.empty() ? 0 : (symbols.size() - 1) % lanes;
     for (std::size_t index = symbols.size(); index-- > 0;) {
         const std::uint8_t symbol = std::to_integer<std::uint8_t>(symbols[index]);
-        const std::uint32_t freq = table.freq[symbol];
-        const std::uint32_t cum = table.cum[symbol];
-        if (freq == 0) {
-            return Status::kInvalid;
+        const std::uint64_t limit = model.limits[symbol];
+        if (limit == 0) {
+            return Status::kInvalid;  // zero frequency
         }
 
         std::uint32_t state = out.state[lane];
-        const std::uint64_t limit = renorm_base * freq;
-        while (static_cast<std::uint64_t>(state) >= limit) {
-            out.regions[lane].push_back(static_cast<std::byte>(state & 0xFFu));
+        if (static_cast<std::uint64_t>(state) >= limit) {
+            *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
             state >>= 8;
+            if (static_cast<std::uint64_t>(state) >= limit) {
+                *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
+                state >>= 8;
+            }
         }
-        const Division division = divide(state, reciprocals[symbol]);
-        state = division.quotient * params.scale + division.remainder + cum;
+        const Division division = divide(state, model.reciprocals[symbol]);
+        state = division.quotient * model.scale + division.remainder + model.cum[symbol];
         out.state[lane] = state;
 
         lane = lane == 0 ? lanes - 1 : lane - 1;
     }
 
     // Bytes were emitted last-to-first, so each region is reversed at the end.
-    for (std::vector<std::byte>& region : out.regions) {
+    for (std::uint32_t index = 0; index < lanes; ++index) {
+        std::vector<std::byte>& region = out.regions[index];
+        // cursor is null only for a lane that never allocated (and got no
+        // symbols); subtracting two null pointers would be undefined.
+        const std::size_t written =
+            cursor[index] == nullptr ? 0 : static_cast<std::size_t>(cursor[index] - region.data());
+        region.resize(written);
         std::reverse(region.begin(), region.end());
     }
     return Status::kOk;
