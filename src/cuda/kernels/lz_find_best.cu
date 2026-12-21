@@ -38,10 +38,22 @@ __global__ void find_best_kernel(const LzFindBest* __restrict__ blocks) {
                 break;  // older candidates are even farther
             }
             ++depth;
+            // Exact early reject: a candidate only wins with a strictly longer
+            // match, so comparing best_length + 1 bytes is enough. A mismatch
+            // inside that prefix means length <= best_length (on equality the
+            // nearer current best stays); a full prefix means strictly longer,
+            // and only then is the rest measured.
+            const std::uint32_t probe = min(max_length, best_length + 1);
             std::uint32_t length = 0;
-            while (length < max_length &&
+            while (length < probe &&
                    block.data[candidate + length] == block.data[position + length]) {
                 ++length;
+            }
+            if (length == probe && probe == best_length + 1 && probe < max_length) {
+                while (length < max_length &&
+                       block.data[candidate + length] == block.data[position + length]) {
+                    ++length;
+                }
             }
             if (length > best_length) {
                 best_length = length;

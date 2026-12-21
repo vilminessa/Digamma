@@ -391,6 +391,11 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
     for (std::size_t index = 0; index < frames.size(); ++index) {
         const RansDecodeLitInput& frame = frames[index];
         const std::size_t payload_size = frame.frame.size() - header_stride;
+        // The frame descriptors address the arenas with u32 offsets.
+        if (header_offset > std::numeric_limits<std::uint32_t>::max() - header_stride ||
+            payload_offset > std::numeric_limits<std::uint32_t>::max() - payload_size) {
+            return core::ResourceError::kInvalidArgument;
+        }
         std::memcpy(reinterpret_cast<std::byte*>(header_arena.data()) + header_offset,
                     frame.frame.data(), header_stride);
         if (payload_size > 0) {
@@ -428,8 +433,10 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
     if (!header_buffer) {
         return header_buffer.error();
     }
+    // At least one byte: an all-zero-length payload would hand a null pointer
+    // to the kernel (the same convention as the generic decode path).
     core::Result<DeviceBuffer, core::ResourceError> payload_buffer =
-        DeviceBuffer::allocate(payload_arena.size());
+        DeviceBuffer::allocate(std::max<std::size_t>(payload_arena.size(), 1));
     if (!payload_buffer) {
         return payload_buffer.error();
     }

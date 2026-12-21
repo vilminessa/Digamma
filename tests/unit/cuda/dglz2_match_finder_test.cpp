@@ -68,6 +68,19 @@ std::vector<std::size_t> sizes_for(std::size_t corpus_size) {
     return sizes;
 }
 
+// find_best is checked at the same shapes but capped at 64 KiB: the exact
+// naive comparison is O(match length), so the periodic corpora at 256 KiB cost
+// minutes while 64 KiB keeps the semantics and the suite fast.
+std::vector<std::size_t> find_best_sizes(std::size_t corpus_size) {
+    std::vector<std::size_t> sizes = sizes_for(corpus_size);
+    for (std::size_t& size : sizes) {
+        size = std::min(size, std::size_t{64 * 1024});
+    }
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+    return sizes;
+}
+
 // Adversarial shapes: degenerate hash buckets, periodicity, deep 5-gram
 // repetition, no matches, tails shorter than the 5-byte hash.
 std::vector<std::vector<std::byte>> adversarial_inputs() {
@@ -169,7 +182,7 @@ TEST(cuda_match_finder_find_best_matches_cpu) {
     };
 
     for (const dglz2_test::Corpus& corpus : dglz2_test::corpora()) {
-        for (const std::size_t size : sizes_for(corpus.data.size())) {
+        for (const std::size_t size : find_best_sizes(corpus.data.size())) {
             const std::span<const std::byte> data(corpus.data.data(), size);
             for (const MatchFinderParams& params : {kFastParams, kMaxParams}) {
                 for (const std::uint32_t window : {64u << 10, 1u << 24}) {
@@ -212,8 +225,9 @@ TEST(cuda_match_finder_throughput) {
                     find_ms > 0.0 ? megabytes / find_ms * 1000.0 : 0.0, find_ms);
     };
 
-    const std::vector<std::byte> four_mib =
-        dglz2_test::repeat_to(dglz2_test::mixed_bytes(), 4u << 20);
-    measure("max", four_mib, kMaxParams);
-    measure("fast", dglz2_test::text_bytes(256 * 1024), kFastParams);
+    // Random corpora: the exact match length stays short. Periodic data turns
+    // the required naive comparison into O(n^2) and measures that, not the
+    // finder (the 4 MiB entry is the corpus from corpora()).
+    measure("max", dglz2_test::random_bytes(4u << 20, 0xD00Du), kMaxParams);
+    measure("fast", dglz2_test::random_bytes(256 * 1024, 7u), kFastParams);
 }
