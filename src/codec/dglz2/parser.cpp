@@ -208,8 +208,10 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
         }
         // A rep distance costs no D bytes, so an equal-length rep match still
         // beats a chain match: allow the comparison to reach the current best.
-        std::uint32_t best_length = best ? best->length : 0;
-        if (best && best->rep_index < 0 && best_length > 0) {
+        // In price mode the model decides, so the rep match is measured in
+        // full: a rep one byte shorter can still be the cheaper token.
+        std::uint32_t best_length = prices == nullptr && best ? best->length : 0;
+        if (best && prices == nullptr && best->rep_index < 0 && best_length > 0) {
             best_length -= 1;
         }
         const std::uint32_t length =
