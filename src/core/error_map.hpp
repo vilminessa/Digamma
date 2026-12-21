@@ -9,6 +9,7 @@
 
 #include "digamma/codec/dglz/common.hpp"
 #include "digamma/core/errors.hpp"
+#include "digamma/core/resources.hpp"
 #include "digamma/format/errors.hpp"
 #include "digamma/fs/file_io.hpp"
 
@@ -55,6 +56,33 @@ inline Status io_status(const fs::IoStatus& status, std::string_view what = {}) 
     }
     message.append(status.message.empty() ? "i/o error" : status.message);
     return Status(CoreError::kIoError, std::move(message));
+}
+
+// Maps a resource error onto the core error domain: invalid limits stay
+// invalid, unavailable/unsupported hardware becomes kUnsupportedEntry, an
+// exhausted budget kTooLarge and device/permission failures kIoError.
+inline Status resource_status(ResourceError error) {
+    CoreError code = CoreError::kInvalidArgument;
+    switch (error) {
+        case ResourceError::kOk:
+            code = CoreError::kOk;
+            break;
+        case ResourceError::kInvalidArgument:
+            code = CoreError::kInvalidArgument;
+            break;
+        case ResourceError::kNotAvailable:
+        case ResourceError::kUnsupported:
+            code = CoreError::kUnsupportedEntry;
+            break;
+        case ResourceError::kOutOfMemory:
+            code = CoreError::kTooLarge;
+            break;
+        case ResourceError::kDeviceError:
+        case ResourceError::kPermissionDenied:
+            code = CoreError::kIoError;
+            break;
+    }
+    return Status(code, std::string("resources: ") + to_string(error));
 }
 
 }  // namespace digamma::core::detail

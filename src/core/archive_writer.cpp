@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -420,6 +421,15 @@ std::int64_t now_ns() {
 
 Result<void> create_archive(const std::filesystem::path& archive,
                             std::span<const std::filesystem::path> items, const AddOptions& options) {
+    // Resolve the resource limits for the whole operation (RAII: restored on
+    // every exit path). The writer itself is CPU-only, so no rANS backend.
+    const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
+    const Result<ResourceScope, ResourceError> resource_scope =
+        ResourceScope::begin(options.resources, *resource_backend);
+    if (!resource_scope.ok()) {
+        return detail::resource_status(resource_scope.error());
+    }
+
     if (options.block_size < format::kMinDefaultBlockSize ||
         options.block_size > format::kMaxDefaultBlockSize || options.block_size % 4096 != 0) {
         return {CoreError::kInvalidArgument,

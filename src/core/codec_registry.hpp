@@ -19,6 +19,10 @@
 
 #include "digamma/core/errors.hpp"
 
+namespace digamma::codec::dglz {
+class RansBackend;  // include/digamma/codec/dglz/backend.hpp
+}
+
 namespace digamma::core::detail {
 
 // One parameter set from the TOC codec table.
@@ -37,10 +41,18 @@ public:
     std::vector<CodecTableEntry> entries;
 };
 
+// Resource context handed to the codec adapters. `rans_backend` (not owned)
+// lets the DGLZ decoder offload the rANS entropy stage to an accelerator;
+// nullptr keeps the CPU path. The owner must outlive every decode call.
+struct CodecContext {
+    codec::dglz::RansBackend* rans_backend = nullptr;
+};
+
 // Decompresses one payload into `out`. `params` is the codec table entry, or
 // empty when the table has none (the codec applies its v1 defaults).
 using DecompressFn = Status (*)(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
-                                std::span<const std::byte> params, std::vector<std::byte>& out);
+                                std::span<const std::byte> params, const CodecContext& context,
+                                std::vector<std::byte>& out);
 
 // Validates a codec table parameter block.
 using ValidateParamsFn = Status (*)(std::span<const std::byte> params);
@@ -79,9 +91,11 @@ struct CodecEntry {
 
 // Resolves the codec and its parameters and decompresses into `out`.
 // Unknown codec -> kUnsupportedEntry; a codec with params_required and no
-// table entry -> kUnsupportedEntry.
+// table entry -> kUnsupportedEntry. `context` carries the resource backend of
+// the operation (default: no backend, CPU only).
 [[nodiscard]] Status decompress_codec(std::uint16_t codec_id, std::span<const std::byte> payload,
                                       std::uint32_t uncompressed_size, const CodecTable& table,
-                                      std::vector<std::byte>& out);
+                                      std::vector<std::byte>& out,
+                                      const CodecContext& context = {});
 
 }  // namespace digamma::core::detail

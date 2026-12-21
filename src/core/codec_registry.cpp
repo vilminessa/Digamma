@@ -28,7 +28,8 @@ std::string codec_id_text(std::uint16_t id) {
 // --- STORE (0x00) ----------------------------------------------------------
 
 Status store_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
-                        std::span<const std::byte> /*params*/, std::vector<std::byte>& out) {
+                        std::span<const std::byte> /*params*/, const CodecContext& /*context*/,
+                        std::vector<std::byte>& out) {
     if (payload.size() != uncompressed_size) {
         return Status(CoreError::kFormatError, "STORE payload size mismatch");
     }
@@ -43,8 +44,10 @@ Status store_validate_params(std::span<const std::byte> /*params*/) {
 // --- DGLZ (0x10) -----------------------------------------------------------
 
 Status dglz_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
-                       std::span<const std::byte> params, std::vector<std::byte>& out) {
+                       std::span<const std::byte> params, const CodecContext& context,
+                       std::vector<std::byte>& out) {
     codec::dglz::Config config;
+    config.rans_backend = context.rans_backend;
     if (!params.empty()) {
         codec::dglz::CodecParams parsed;
         const codec::dglz::Status parsed_status = codec::dglz::decode_params(params, parsed);
@@ -110,7 +113,8 @@ codec::dglz::Status dglz2_status(codec::dglz2::Status status) {
 }
 
 Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
-                        std::span<const std::byte> params, std::vector<std::byte>& out) {
+                        std::span<const std::byte> params, const CodecContext& /*context*/,
+                        std::vector<std::byte>& out) {
     if (params.empty()) {
         return codec_status(codec::dglz::Status::kInvalid, "DGLZ2 parameters are required");
     }
@@ -198,7 +202,7 @@ Status validate_codec_table_entry(std::uint16_t codec_id, std::span<const std::b
 
 Status decompress_codec(std::uint16_t codec_id, std::span<const std::byte> payload,
                         std::uint32_t uncompressed_size, const CodecTable& table,
-                        std::vector<std::byte>& out) {
+                        std::vector<std::byte>& out, const CodecContext& context) {
     const CodecEntry* codec = find_codec(codec_id);
     if (codec == nullptr) {
         return Status(CoreError::kUnsupportedEntry,
@@ -211,9 +215,9 @@ Status decompress_codec(std::uint16_t codec_id, std::span<const std::byte> paylo
                           std::string("codec '") + codec->name +
                               "' requires an entry in the TOC codec table");
         }
-        return codec->decompress(payload, uncompressed_size, {}, out);
+        return codec->decompress(payload, uncompressed_size, {}, context, out);
     }
-    return codec->decompress(payload, uncompressed_size, *params, out);
+    return codec->decompress(payload, uncompressed_size, *params, context, out);
 }
 
 }  // namespace digamma::core::detail

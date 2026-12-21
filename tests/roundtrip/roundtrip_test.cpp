@@ -699,3 +699,62 @@ TEST(unknown_block_codec_is_rejected) {
         REQUIRE_EQ(extracted.error(), CoreError::kUnsupportedEntry);
     }
 }
+
+TEST(resources_and_rans_metrics) {
+    TempTree tree;
+    // Large enough for the rANS backend thresholds of the DGLZ decoder
+    // (>= 512 KiB compressed payload, >= 1 MiB raw), still compressible so the
+    // block is DGLZ and not STORE.
+    std::vector<std::byte> data = random_bytes(1536 * 1024, 21);
+    const std::vector<std::byte> compressible = pattern_bytes(256 * 1024);
+    std::copy(compressible.begin(), compressible.end(), data.begin());
+    tree.write_bytes("text/data.bin", data);
+    const std::filesystem::path source = tree.root() / "text";
+    const std::filesystem::path archive = tree.root() / "a.v6";
+    const std::array<std::filesystem::path, 1> items{source};
+    REQUIRE(create_archive(archive, items, AddOptions{}).ok());
+
+    // Forcing the CPU (device = -1) behaves exactly like the default.
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    extract.resources.device = -1;
+    REQUIRE(extract_archive(archive, extract).ok());
+    require_same_tree(source, extract.out_dir / "text");
+
+    TestOptions test_options;
+    test_options.resources.device = -1;
+    const Result<TestReport> report = test_archive_report(archive, test_options);
+    REQUIRE(report.ok());
+    // The DGLZ archive really went through the rANS backend.
+    REQUIRE(report.value().rans_calls > 0);
+    REQUIRE(report.value().rans_frames > 0);
+    REQUIRE(report.value().rans_raw_bytes > 0);
+    REQUIRE(!report.value().rans_backend.empty());
+
+    // Asking for a GPU index that this build cannot provide fails cleanly.
+    ExtractOptions gpu = extract;
+    gpu.out_dir = tree.root() / "gpu";
+    gpu.resources.device = 0;
+    const Result<void> refused = extract_archive(archive, gpu);
+    REQUIRE(!refused.ok());
+    REQUIRE_EQ(refused.error(), CoreError::kUnsupportedEntry);
+
+    TestOptions gpu_test;
+    gpu_test.resources.device = 0;
+    const Result<TestReport> refused_test = test_archive_report(archive, gpu_test);
+    REQUIRE(!refused_test.ok());
+    REQUIRE_EQ(refused_test.error(), CoreError::kUnsupportedEntry);
+
+    AddOptions add;
+    add.resources.device = 0;
+    const Result<void> refused_add = create_archive(tree.root() / "gpu.v6", items, add);
+    REQUIRE(!refused_add.ok());
+    REQUIRE_EQ(refused_add.error(), CoreError::kUnsupportedEntry);
+    REQUIRE(!std::filesystem::exists(tree.root() / "gpu.v6"));
+
+    // Invalid limits are rejected before any work is done.
+    AddOptions invalid;
+    invalid.resources.vram_bytes = 0;
+    REQUIRE_EQ(create_archive(tree.root() / "invalid.v6", items, invalid).error(),
+               CoreError::kInvalidArgument);
+}

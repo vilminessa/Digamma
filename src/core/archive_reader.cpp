@@ -21,6 +21,7 @@
 namespace digamma::core {
 namespace {
 
+using detail::CodecContext;
 using detail::CodecTable;
 using detail::CodecTableEntry;
 using detail::decompress_codec;
@@ -32,6 +33,8 @@ using detail::validate_codec_table_entry;
 // registry. Dispatch policy (which codec, which parameters) stays in core.
 class RegistryChunkDecoder final : public format::ChunkDecoder {
 public:
+    explicit RegistryChunkDecoder(CodecContext context) : context_(context) {}
+
     [[nodiscard]] format::Result<std::vector<std::byte>> decode(
         std::uint16_t codec_id, std::span<const std::byte> bitstream, std::uint64_t uncompressed_size,
         std::span<const format::CodecInfo> codec_table) const override {
@@ -49,7 +52,8 @@ public:
         }
         std::vector<std::byte> out;
         const Status status = decompress_codec(codec_id, bitstream,
-                                               static_cast<std::uint32_t>(uncompressed_size), table, out);
+                                               static_cast<std::uint32_t>(uncompressed_size), table,
+                                               out, context_);
         if (!status.ok()) {
             last_status_ = status;
             return status.code() == CoreError::kUnsupportedEntry ? format::FormatError::kUnsupportedCodec
@@ -61,6 +65,7 @@ public:
     [[nodiscard]] const Status& last_status() const noexcept { return last_status_; }
 
 private:
+    CodecContext context_;
     mutable Status last_status_;
 };
 
@@ -78,8 +83,8 @@ std::int64_t add_saturating(std::int64_t left, std::int64_t right) noexcept {
 
 namespace detail {
 
-Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
-    RegistryChunkDecoder decoder;
+Result<OpenedArchive> open_archive(const std::filesystem::path& path, const CodecContext& context) {
+    RegistryChunkDecoder decoder(context);
     format::Result<format::ArchiveReader> opened = format::ArchiveReader::open_file(path, decoder);
     if (!opened.ok()) {
         if ((opened.error() == format::FormatError::kUnsupportedCodec ||
@@ -100,6 +105,7 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path) {
     archive.toc = archive.reader.toc();
     archive.meta = archive.reader.meta();
     archive.has_meta = archive.reader.has_meta();
+    archive.codec_context = context;
     archive.blocks.reserve(archive.reader.blocks().size());
     archive.checksum_supported.reserve(archive.reader.blocks().size());
     for (const format::BlockInfo& block : archive.reader.blocks()) {
@@ -136,7 +142,7 @@ Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t 
 
     std::vector<std::byte> data;
     const Status status = decompress_codec(entry.codec_id, payload.value(), entry.uncompressed_size,
-                                           archive.codec_table, data);
+                                           archive.codec_table, data, archive.codec_context);
     if (!status.ok()) {
         return status;
     }

@@ -37,6 +37,9 @@ struct OpenedArchive {
     // Codec parameters from the TOC codec table (FORMAT.md §8.3); decoding
     // dispatches through the codec registry.
     CodecTable codec_table;
+    // Resource context for the codec adapters (rANS backend of this
+    // operation; empty for CPU-only work).
+    CodecContext codec_context;
     // Per block: false when BLKF_CHECKSUM is set but checksum_alg is not
     // implemented in this build (algorithms 2..4 are reserved in v1).
     std::vector<bool> checksum_supported;
@@ -44,9 +47,11 @@ struct OpenedArchive {
 
 // Validates the header, locates the footer, decodes the TOC (which carries the
 // codec table), META (when present), BLKX and verifies that every BLKX record
-// matches its BLK header. Block payloads are only decoded and checksummed when
-// they are loaded (load_block).
-[[nodiscard]] Result<OpenedArchive> open_archive(const std::filesystem::path& path);
+// matches its BLK header. `context` is stored on the archive and used for every
+// later chunk/block decode. Block payloads are only decoded and checksummed
+// when they are loaded (load_block).
+[[nodiscard]] Result<OpenedArchive> open_archive(const std::filesystem::path& path,
+                                                 const CodecContext& context = {});
 
 // Reads, decompresses (through the codec registry: STORE / DGLZ / ...) and
 // checksums one block. The checksum is verified against the BLKX record when

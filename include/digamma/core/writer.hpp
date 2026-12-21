@@ -8,6 +8,7 @@
 
 #include "digamma/core/errors.hpp"
 #include "digamma/core/progress.hpp"
+#include "digamma/core/resources.hpp"
 
 namespace digamma::core {
 
@@ -36,6 +37,10 @@ struct AddOptions {
     // Polled between files, blocks and read chunks. When set, the operation
     // stops with CoreError::kInterrupted and the temporary archive is removed.
     std::atomic_bool* cancel = nullptr;
+    // Resource limits for this operation (device, VRAM, power, parallelism).
+    // Resolved through ResourceScope before any work starts; device = -1
+    // forces the CPU. The writer itself never uses an accelerator backend.
+    ResourceLimits resources{};
 };
 
 // Creates `archive` from `items`. Files and directories are walked

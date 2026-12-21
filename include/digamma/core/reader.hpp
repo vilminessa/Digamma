@@ -10,6 +10,7 @@
 
 #include "digamma/core/errors.hpp"
 #include "digamma/core/progress.hpp"
+#include "digamma/core/resources.hpp"
 
 namespace digamma::core {
 
@@ -64,6 +65,9 @@ struct ExtractOptions {
     // message carries a warning. true: such a block is an error
     // (kUnsupportedEntry).
     bool strict_checksums = false;
+    // Resource limits for this operation; device = -1 forces the CPU.
+    // Blocks are decoded through the resolved rANS backend.
+    ResourceLimits resources{};
 };
 
 // Extracts every selected TOC entry below options.out_dir.
@@ -94,6 +98,8 @@ struct TestOptions {
     std::atomic_bool* cancel = nullptr;
     // See ExtractOptions::strict_checksums.
     bool strict_checksums = false;
+    // See ExtractOptions::resources.
+    ResourceLimits resources{};
 };
 
 // Summary of one integrity check (`t`).
@@ -108,6 +114,17 @@ struct TestReport {
     std::uint64_t bytes_checked = 0;
     // False when at least one block could not be verified.
     bool checksums_complete = true;
+    // rANS backend counters (RansBackend::take_metrics() after the run). The
+    // CPU backend reports its frames too; a GPU adapter additionally fills the
+    // transfer and kernel times and counts accelerated calls.
+    std::uint64_t rans_calls = 0;
+    std::uint64_t rans_accelerated_calls = 0;
+    std::uint64_t rans_frames = 0;
+    std::uint64_t rans_raw_bytes = 0;
+    std::uint64_t rans_h2d_ns = 0;
+    std::uint64_t rans_kernel_ns = 0;
+    std::uint64_t rans_d2h_ns = 0;
+    std::string rans_backend;  // RansBackend::name()
 };
 
 // Decompresses every block and verifies its checksum (verification level `t`:

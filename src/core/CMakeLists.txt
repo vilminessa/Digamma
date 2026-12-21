@@ -1,5 +1,6 @@
 # Sources for the core layer: archive creation, reading and extraction.
 set(DIGAMMA_CORE_SOURCES
+    accel.cpp
     archive_extract.cpp
     archive_reader.cpp
     archive_writer.cpp

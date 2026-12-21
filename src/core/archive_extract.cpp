@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,6 +16,7 @@
 #include "digamma/fs/file_io.hpp"
 #include "digamma/fs/path.hpp"
 #include "digamma/fs/walk.hpp"
+#include "accel.hpp"
 #include "archive_internal.hpp"
 #include "error_map.hpp"
 #include "path_stat.hpp"
@@ -206,7 +208,19 @@ private:
 }  // namespace
 
 Result<void> extract_archive(const std::filesystem::path& archive_path, const ExtractOptions& options) {
-    Result<OpenedArchive> opened = detail::open_archive(archive_path);
+    // Resource limits for the whole operation; the rANS backend they resolve
+    // to is handed to the codec registry for every block decode.
+    const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
+    const Result<ResourceScope, ResourceError> resource_scope =
+        ResourceScope::begin(options.resources, *resource_backend);
+    if (!resource_scope.ok()) {
+        return detail::resource_status(resource_scope.error());
+    }
+    const std::unique_ptr<codec::dglz::RansBackend> rans_backend =
+        detail::make_rans_backend(resource_scope.value().snapshot());
+    const detail::CodecContext codec_context{rans_backend.get()};
+
+    Result<OpenedArchive> opened = detail::open_archive(archive_path, codec_context);
     if (!opened.ok()) {
         return opened.status();
     }
@@ -450,6 +464,8 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
 
     progress.final_event();
 
+    const codec::dglz::RansBackendMetrics metrics = rans_backend->take_metrics();
+
     if (!skipped.empty() || !unverified_blocks.empty()) {
         std::string message;
         constexpr std::size_t kMaxListed = 8;
@@ -484,6 +500,16 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
                 message += ", ...";
             }
         }
+        if (metrics.frames > 0) {
+            if (!message.empty()) {
+                message += "; ";
+            }
+            message += "rans: " + std::to_string(metrics.frames) + " frame(s), " +
+                       std::to_string(metrics.raw_bytes) + " byte(s)";
+            if (metrics.kernel_ns > 0) {
+                message += ", " + std::to_string(metrics.accelerated_calls) + " accelerated call(s)";
+            }
+        }
         return Result<void>(Status(CoreError::kOk, std::move(message)));
     }
     return {};
@@ -491,7 +517,17 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
 
 Result<TestReport> test_archive_report(const std::filesystem::path& archive_path,
                                        const TestOptions& options) {
-    Result<OpenedArchive> opened = detail::open_archive(archive_path);
+    const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
+    const Result<ResourceScope, ResourceError> resource_scope =
+        ResourceScope::begin(options.resources, *resource_backend);
+    if (!resource_scope.ok()) {
+        return detail::resource_status(resource_scope.error());
+    }
+    const std::unique_ptr<codec::dglz::RansBackend> rans_backend =
+        detail::make_rans_backend(resource_scope.value().snapshot());
+    const detail::CodecContext codec_context{rans_backend.get()};
+
+    Result<OpenedArchive> opened = detail::open_archive(archive_path, codec_context);
     if (!opened.ok()) {
         return opened.status();
     }
@@ -540,6 +576,16 @@ Result<TestReport> test_archive_report(const std::filesystem::path& archive_path
         event.block_index = index;
         detail::report_progress(options.progress, event);
     }
+
+    const codec::dglz::RansBackendMetrics metrics = rans_backend->take_metrics();
+    report.rans_calls = metrics.calls;
+    report.rans_accelerated_calls = metrics.accelerated_calls;
+    report.rans_frames = metrics.frames;
+    report.rans_raw_bytes = metrics.raw_bytes;
+    report.rans_h2d_ns = metrics.h2d_ns;
+    report.rans_kernel_ns = metrics.kernel_ns;
+    report.rans_d2h_ns = metrics.d2h_ns;
+    report.rans_backend = rans_backend->name();
     return report;
 }
 
