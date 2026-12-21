@@ -54,7 +54,7 @@ of the first unreleased version.
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
 - **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
   `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`,
-  `docs/CHOROLITH-REQUIREMENTS-ANSWER.md`, the ADR log in
+  the ADR log in
   `docs/adr/` (including ADR 0006, the DGLZ2 codec), this changelog,
   `CONTRIBUTING.md` and `THIRD_PARTY_NOTICES.md`.
 - **CI**: GitHub Actions workflow - Windows/MSVC build + tests, a best-effort
