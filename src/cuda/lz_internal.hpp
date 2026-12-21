@@ -49,4 +49,53 @@ struct LzParseLaunchArgs {
 // the launch.
 [[nodiscard]] cudaError_t lz_parse_launch(const LzParseLaunchArgs& args);
 
+// --- Parallel hash chains (phase 2) ---------------------------------------
+
+// One block's hash-chain construction. Every pointer refers to device memory
+// owned by the host wrapper.
+struct LzHashChain {
+    const std::uint8_t* data = nullptr;
+    std::uint32_t size = 0;
+    std::uint32_t hash_bits = 16;
+    std::uint32_t* hash = nullptr;    // scratch [size], kNil when p + 5 > size
+    std::uint32_t* offsets = nullptr; // scratch [buckets + 1], exclusive prefix
+    std::uint32_t* cursor = nullptr;  // scratch [buckets], consumed by the scatter
+    std::uint32_t* sorted = nullptr;  // scratch [size], positions by (hash, position)
+    std::uint32_t* temp = nullptr;    // scratch [size], per-bucket sort workspace
+    std::uint32_t* head = nullptr;    // output [buckets], last position per bucket
+    std::uint32_t* prev = nullptr;    // output [size], previous position with the
+                                     // same hash (kNil for the first one)
+};
+
+struct LzHashChainLaunchArgs {
+    const LzHashChain* blocks = nullptr;  // device array
+    std::uint32_t block_count = 0;
+    cudaStream_t stream = nullptr;
+};
+
+[[nodiscard]] cudaError_t lz_hash_chain_launch(const LzHashChainLaunchArgs& args);
+
+// One block's parallel find_best: one thread per position.
+struct LzFindBest {
+    const std::uint8_t* data = nullptr;
+    std::uint32_t size = 0;
+    // prev[p] is the largest position below p with the same hash, i.e. exactly
+    // the chain head the sequential insert_upto(p) would have left.
+    const std::uint32_t* prev = nullptr;  // from LzHashChain
+    std::uint32_t max_chain = 8;
+    std::uint32_t nice_len = 32;
+    std::uint32_t max_window = 1u << 24;
+    std::uint32_t max_match = 1u << 20;
+    std::uint32_t* lengths = nullptr;    // output [size]
+    std::uint32_t* distances = nullptr;  // output [size]
+};
+
+struct LzFindBestLaunchArgs {
+    const LzFindBest* blocks = nullptr;  // device array
+    std::uint32_t block_count = 0;
+    cudaStream_t stream = nullptr;
+};
+
+[[nodiscard]] cudaError_t lz_find_best_launch(const LzFindBestLaunchArgs& args);
+
 }  // namespace digamma::cuda::detail
