@@ -89,8 +89,11 @@ codec version 2 with parameter block version 2 (§11).
 * Blocks start at multiples of `block_alignment`.
 * META is **not** a tail chunk: when present it follows the FileHeader
   directly, before the blocks (§6.6, §10).
-* The writer's tail order is: **TOC, BLKX, PATHX, Footer**. A reader uses the
-  offsets from the Footer, not the physical order alone.
+* The reference writer's tail order is: **TOC, BLKX, Footer**. `PATHX` is a
+  readable possibility, not something the reference writer emits: it never
+  writes a `PATHX` chunk (`pathx_offset = UINT64_MAX` in header and Footer),
+  but a reader must still handle one as §6.6 and §9 describe. A reader uses
+  the offsets from the Footer, not the physical order alone.
 * The Footer is authoritative. Offset and count fields in the FileHeader are
   **hints** only; while streaming they may hold `UINT64_MAX`.
 * `archive_size` from the Footer **must** equal the real size of the file.
@@ -889,4 +892,4 @@ The container layer lives in `include/digamma/format` and `src/format`:
 | `metadata.hpp` | PATHX and META |
 | `reader.hpp` | `ArchiveReader` (header → footer → tail chunks → blocks) |
 | `byte_source.hpp` | `ByteSource` abstraction (span and file sources) shared by the format and core readers |
-| `writer.hpp` | empty archive builder |
+| `writer.hpp` | empty archive builder (`build_empty_archive`, `build_archive_no_blocks`) |

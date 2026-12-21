@@ -64,9 +64,13 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Useful CMake options: `DIGAMMA_BUILD_TESTS` (default ON),
-`DIGAMMA_BUILD_FUZZ` (default OFF), `DIGAMMA_WITH_CUDA` (default OFF),
-`DIGAMMA_WARNINGS_AS_ERRORS` (default OFF).
+Useful CMake options: `DIGAMMA_BUILD_ARCHIVER` (default ON),
+`DIGAMMA_BUILD_CLI` (default ON), `DIGAMMA_BUILD_TESTS` (default ON),
+`DIGAMMA_INSTALL` (default ON), `DIGAMMA_BUILD_FUZZ` (default OFF),
+`DIGAMMA_WITH_CUDA` (default OFF), `DIGAMMA_WARNINGS_AS_ERRORS`
+(default OFF). When Digamma is embedded with `add_subdirectory`, the
+archiver, CLI, tests and install default to OFF; see
+[docs/EMBEDDING.md](docs/EMBEDDING.md).
 
 CI (GitHub Actions) builds and tests on Windows/MSVC. A Linux job with
 GCC + ASan/UBSan runs as **best effort** (`continue-on-error`) until the Linux
@@ -108,11 +112,12 @@ src/cuda/          optional CUDA backend (rANS kernels, resources)
 tests/             unit, round-trip, CLI integration
 tests/fuzz/        decoder fuzz harnesses (DIGAMMA_BUILD_FUZZ)
 bench/             benchmark harness and corpora
-docs/              FORMAT, DGLZ, DGLZ2, RANS, LZ, CLI, ARCHITECTURE, ADRs
+docs/              FORMAT, DGLZ, DGLZ2, RANS, LZ, CLI, ARCHITECTURE, EMBEDDING, ADRs
 ```
 
-Every `src/*` subdirectory owns its `CMakeLists.txt` and declares an OBJECT
-library, so layers can be developed in parallel.
+Every `src/*` subdirectory owns its `CMakeLists.txt` and declares its targets
+(OBJECT libraries aggregated into `digamma_codec`/`digamma_core` where
+needed), so layers can be developed in parallel.
 
 ## Documentation
 

@@ -41,3 +41,12 @@ Architecture decisions are recorded as ADRs in `docs/adr/`, using this format:
   written.
 * Small overhead per architecture-level change (one extra file), which is
   deliberately not required for ordinary fixes.
+
+## Errata
+
+- 2026-12-21: Clarification of the immutability rule. The Decision text of an
+  accepted ADR is never edited, but a dated **Errata** section may be appended
+  to record factual corrections that do not change the decision (a wrong
+  path, count or description of the implementation). Errata never restate or
+  soften a decision: a changed decision still needs a new ADR that supersedes
+  the old one, and only then does the old Status line change.

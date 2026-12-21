@@ -134,9 +134,12 @@ and exit code 3 instead of silently ignoring them:
 full input walk and TOC read, and the commands do the real work atomically
 anyway. It will be added together with confirmation prompts.
 
-`-mmt[=N]` is accepted by `add` only (other commands reject an explicit
-`-mmt=N`). The v1 core packs single-threaded but validates the value (>= 1);
-`-mmt` without a number uses the hardware thread count.
+`-mmt[=N]` and `--threads=N` are parsed for every command, but only `add`
+uses them. A bare `-mmt` is accepted everywhere (outside `add` it has no
+effect); an explicit value (`-mmt=N`, `--threads=N`) is rejected outside `add`
+with `option '-mmt=N' is not supported by command '<name>'`. The v1 core packs
+single-threaded but validates the value (>= 1); `-mmt` without a number uses
+the hardware thread count.
 
 ### 4.2 Compression levels
 
@@ -235,11 +238,18 @@ dgm: warning: <message>
 ```
 
 and go to stderr. With `--json` errors are emitted as a `dgm.error/1` document
-(§9.3) on stderr instead; `--json` affects errors reported after it has been
+(§9.6) on stderr instead; `--json` affects errors reported after it has been
 parsed, so put it first. Warnings keep the human prefix.
 
 Parse errors are reported before help/version, except that an explicit
-`--help` already seen during parsing wins.
+`--help` already seen during parsing wins. A missing command (`no_command`)
+additionally prints the help text to stderr in text mode; in JSON mode only the
+`dgm.error/1` document is emitted, never the help text.
+
+An unexpected exception is reported as `dgm.error/1` with code
+`internal_error` (or as `dgm: error:` in text mode); when the JSON progress
+stream had already started, its `dgm.progress/1` `finish` event is emitted with
+exit code 2 as well.
 
 ---
 
@@ -272,6 +282,7 @@ Core error mapping:
 | `kInvalidArgument` | `invalid_argument` | 2 |
 | `kNotFound` | `not_found` | 2 |
 | `kTooLarge` | `too_large` | 2 |
+| `kOutOfMemory` | `out_of_memory` | 2 |
 
 Parse/validation errors use `unknown_command`, `unknown_option`,
 `missing_value`, `invalid_value`, `list_file`, `no_command` and exit 3.
@@ -282,7 +293,9 @@ Parse/validation errors use `unknown_command`, `unknown_option`,
 
 Every document has a `"schema"` string of the form `dgm.<name>/<version>`.
 Documents are compact JSON (no whitespace) emitted on one line. Field order is
-not significant for consumers.
+not significant for consumers. String values are escaped; ill-formed UTF-8
+(possible for raw-encoded TOC names) is replaced with U+FFFD so the document is
+always valid JSON.
 
 ### 9.1 `dgm.list/1`
 

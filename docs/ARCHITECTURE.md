@@ -37,11 +37,11 @@ extension points are. The normative format and codec rules live in
 |-------|-----------|----------------|
 | util | `src/util`, `include/digamma/util` | Little-endian byte IO, LEB128 varint, CRC32C, hex helpers. No policy, no I/O. |
 | fs | `src/fs`, `include/digamma/fs` | UTF-8 path conversion, safe relative-path classification, wildcard matching, directory walk, file IO. Most platform (`#ifdef _WIN32`) path code lives here; `core` also has small `_WIN32` branches (`path_stat.cpp`, `path_util.hpp`, `archive_writer.cpp`). |
-| codec/lz | `src/codec/lz` | LZ match finder, parser, encoder/decoder and the six token streams. |
-| codec/rans | `src/codec/rans` | rANS entropy coder: frequency normalisation, reciprocal, interleaved lanes, frame serialisation. |
+| codec/lz | `src/codec/lz`, `include/digamma/codec/lz`, `include/digamma/codec/detail/lz` | LZ match finder, parser, encoder/decoder and the six token streams. `lz/common.hpp` is the public constants header; the machinery is in `detail/lz`. |
+| codec/rans | `src/codec/rans`, `include/digamma/codec/rans`, `include/digamma/codec/detail/rans` | rANS entropy coder: frequency normalisation, reciprocal, interleaved lanes, frame serialisation. `rans/common.hpp` and `rans/codec.hpp` are public; the model and serialisation live in `detail/rans`. |
 | codec/dglz | `src/codec/dglz`, `include/digamma/codec/dglz` | Assembles LZ + rANS into the DGLZ block payload (`docs/DGLZ.md`). Its `compress_with`/`decompress_with` is a local two-id switch (`0x00`, `0x10`) used by codec-level tests - not the container registry. |
 | codec/dglz2 | `src/codec/dglz2`, `include/digamma/codec/dglz2` | Second-generation codec (`docs/DGLZ2.md`): REP distances, LIT contexts, adaptive feature selection, params v2. |
-| format | `src/format`, `include/digamma/format` | `.v6` structures: FileHeader, Footer, chunks, TOC, BLKX, block headers, serialisation, reader/writer primitives, format errors. |
+| format | `src/format`, `include/digamma/format` | `.v6` structures: FileHeader, Footer, chunks, TOC, BLKX, block headers, serialisation, reader/writer primitives, format errors. `format::ByteSource` (span and file sources) is the random-access input shared with the core reader. |
 | core | `src/core`, `include/digamma/core` | The archive pipeline: create, list, extract, test, inspect; the container codec registry (`codec_registry.cpp`); compression/overwrite policies; progress and cancellation; resource limits. |
 | cli | `src/cli` | `dgm`: argument grammar, semantic validation, command dispatch, text/JSON output, error mapping, exit codes. |
 
@@ -71,19 +71,28 @@ Public API lives under `include/digamma/`:
 
 * `include/digamma/util/`, `fs/`, `format/`, `codec/...`, `core/` - one
   directory per layer, included as `#include "digamma/<layer>/<header>.hpp"`.
+* `include/digamma/codec/detail/` - internal codec headers (LZ, rANS, DGLZ and
+  DGLZ2 internals). They are installed because public codec headers include
+  them, but they are not API: anything under `detail/` may change without
+  notice.
 * `include/digamma/status.hpp` - process exit statuses shared by the CLI and
   the library.
 * Generated headers `digamma/version.hpp` and `digamma/config.hpp` are written
   into the build tree (`<build>/generated/`) from the `.in` templates and are
   never committed.
 
-Internal headers stay next to their sources in `src/` and are not part of the
-public API: `src/core/archive_internal.hpp`, `path_util.hpp`, `path_stat.hpp`,
-`error_map.hpp`, `src/cli/args.hpp`, `output.hpp`, `run.hpp`.
+Internal headers are not part of the public API. The archiver layers keep
+theirs next to their sources in `src/`: `src/core/archive_internal.hpp`,
+`path_util.hpp`, `path_stat.hpp`, `error_map.hpp`, `src/cli/args.hpp`,
+`output.hpp`, `run.hpp`. The codec is the exception: its internal headers live
+in `include/digamma/codec/detail/`, because public codec headers include them.
 
-Every `src/*` subdirectory owns its `CMakeLists.txt` and declares an OBJECT
-library; the objects are aggregated into `digamma_core` (a static library) so
-the CLI and the tests link one target.
+Every `src/*` subdirectory owns its `CMakeLists.txt` and declares its targets:
+the layers declare OBJECT libraries (the CLI also builds the `dgm`
+executable), and `src/codec` additionally wraps its objects in the static
+`digamma_codec` (exported as `Digamma::codec`). `digamma_core` collects the
+archiver objects and links `digamma_codec`, `digamma_format`, `digamma_fs` and
+`digamma_util`, so the CLI and the tests link one target.
 
 ## Data flow: `dgm a` (add)
 
@@ -97,10 +106,11 @@ argv (UTF-16 on Windows)
        fs::file_io         read file contents into the solid block buffer
        codec registry      compress each full block (default codec DGLZ 0x10:
                            lz parse -> rans encode)
-       format::BlockHeader frame the block, format::Writer write it
-       format::Toc/BLKX    build the entry forest and the block index
-       format::Footer      patch authoritative offsets and chunk sizes;
-                           FileHeader is rewritten last with count hints
+       format::encode_block_header  frame the block (BLK header)
+       format::BufferWriter         assemble the TOC / BLKX / META payloads
+       format::Toc/BLKX             build the entry forest and the block index
+       format::Footer               patch authoritative offsets and chunk sizes;
+                                    FileHeader is rewritten last with count hints
   -> atomic rename of the temporary archive into place
 ```
 
@@ -143,9 +153,12 @@ with a one-block cache and verified as they are extracted.
    when `DIGAMMA_WITH_CUDA` builds it and the CPU backend otherwise. The CUDA
    backend enumerates devices, resolves a VRAM pool budget and accounts
    allocations; NVML power caps are not wired up yet (power fields are
-   reported as 0). `core::ResourceScope` is the RAII handle, and
-   `core::ResourceLimits` is shared by the CLI, the core and future GPU
-   backends.
+   reported as 0). A resolved pool budget of 0 means "no VRAM available", never
+   "unlimited" - a GPU scope that cannot reserve anything fails with
+   `kOutOfMemory`, and the explicit "no limit" sentinel for the CUDA rANS
+   backend is `cuda::kUnlimitedVramBytes` (`UINT64_MAX`).
+   `core::ResourceScope` is the RAII handle, and `core::ResourceLimits` is
+   shared by the CLI, the core and future GPU backends.
 3. **CUDA branch.** `DIGAMMA_WITH_CUDA` adds `src/cuda` to the build and defines
    `DIGAMMA_HAS_CUDA` / `DIGAMMA_HAS_NVML` in the generated `digamma/config.hpp`
    (the CLI gets `DIGAMMA_CUDA_ENABLED`). `src/cuda` contains device/buffer

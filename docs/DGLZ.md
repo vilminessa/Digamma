@@ -92,13 +92,18 @@ STORE применяется к несжимаемым данным и к чан
 Декодер параметров принимает `version = 1`, `lanes` в 1..32,
 `rans_scale_bits = 12`, `flags = 1`, `segment_shift ∈ {0, 16}`, `min_match = 3`,
 `substream_size = 65536`, `max_match ∈ [4, 1 MiB]`, `window <= 16 MiB`,
-нулевые резервные поля. Неизвестная версия — `kUnsupported`, остальное
-нарушение — `kInvalid`, короткий буфер — `kTruncated`.
+нулевые резервные поля. Блок ровно 24 байта: короткий буфер — `kTruncated`,
+более длинный — `kInvalid` (лишние байты не принимаются молча). Неизвестная
+версия — `kUnsupported`, остальное нарушение (включая ненулевые резервные
+поля) — `kInvalid`. Поле `reserved` (байты 20..23) — decode-only: декодер его
+заполняет и отвергает ненулевое значение, энкодер тоже отвергает ненулевое,
+а не отбрасывает его молча.
 
 ## 4. Модель токенов (LZ-слой)
 
-DGLZ использует LZ-слой как есть (`include/digamma/codec/lz`,
-спецификация формата LZ v1 в комментариях заголовков модуля). Данные
+DGLZ использует LZ-слой как есть (`include/digamma/codec/lz` для публичных
+констант, `include/digamma/codec/detail/lz` для внутренней реализации;
+спецификация формата LZ v1 — `docs/LZ.md`). Данные
 разбираются на последовательность
 
 ```
@@ -146,7 +151,8 @@ num_segments(N, shift) = shift == 0 ? 1 : max(1, ceil(N / 2^shift))
 
 ## 5. rANS-слой
 
-Используется rANS-слой `include/digamma/codec/rans` без изменений:
+Используется rANS-слой `include/digamma/codec/rans` (внутренние детали —
+`include/digamma/codec/detail/rans`) без изменений:
 
 - Параметры: `M = 2^12 = 4096`, `L = 2^23`, 32-битное состояние.
 - Перемешивание дорожек (interleaving): символ с индексом `i` в
@@ -340,9 +346,11 @@ ML = D0 = D1 = D2 — ровно по байту на матч (`= m`), где `
 Исключения не пересекают границу API: `LzException` внутри `decompress`
 преобразуется в статус (`kTruncated` для `LzError::kTruncated`,
 `kInvalid` для `kInvalidValue`, `kCorrupt` для остальных), а
-`std::bad_alloc` в любой функции, возвращающей `Result` или `Status`, —
-в `kOutOfMemory`. Единственное исключение: `encode_params`, возвращающая
-голый вектор, может бросить `std::bad_alloc`.
+`std::bad_alloc` в любой функции DGLZ, возвращающей `Result` или `Status`, —
+в `kOutOfMemory`. Внутренние rANS/LZ-хелперы, возвращающие `Status`, сами
+`std::bad_alloc` не ловят; его ловит DGLZ на своих entry points. Единственное
+исключение: `encode_params`, возвращающая голый вектор, может бросить
+`std::bad_alloc`, а при ненулевом `reserved` — `std::invalid_argument`.
 
 ## 11. Накладные расходы
 

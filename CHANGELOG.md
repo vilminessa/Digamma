@@ -53,18 +53,50 @@ of the first unreleased version.
   (compress -> test -> decompress -> SHA-256), robust statistics (median,
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
 - **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
-  `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, the ADR log in
+  `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`,
+  `docs/CHOROLITH-REQUIREMENTS-ANSWER.md`, the ADR log in
   `docs/adr/` (including ADR 0006, the DGLZ2 codec), this changelog,
   `CONTRIBUTING.md` and `THIRD_PARTY_NOTICES.md`.
-- **CI**: GitHub Actions workflow - Windows/MSVC build + tests, and a
-  best-effort Linux/GCC job with ASan/UBSan.
+- **CI**: GitHub Actions workflow - Windows/MSVC build + tests, a best-effort
+  Linux/GCC job with ASan/UBSan, and a best-effort CUDA compile gate.
+- **codec API for embedding**: the public umbrella `digamma/codec/dglz.hpp`,
+  a unified `codec::Status`/`codec::Result`, noexcept `compress_into` /
+  `decompress_into` (the decode path reconstructs directly into the caller's
+  buffer), and internal headers moved to `include/digamma/codec/detail/`.
+- **CMake package**: `Digamma::codec` install/export with `DigammaConfig`
+  (`SameMinorVersion`), `PROJECT_IS_TOP_LEVEL` defaults for
+  `DIGAMMA_BUILD_ARCHIVER`, `DIGAMMA_BUILD_CLI`, `DIGAMMA_BUILD_TESTS` and
+  `DIGAMMA_INSTALL`, consumer tests and `docs/EMBEDDING.md`.
+- **rANS backend seam**: `dglz::RansBackend` with a CPU reference backend and
+  an optional CUDA backend (`CudaRansBackend`).
+- **GPU selection in the CLI**: `--device`, `--cpu-fallback` /
+  `--no-cpu-fallback`, `--gpu-max-memory`, and resource reporting in `dgm i`.
+- **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
+  code 2).
+- **fs**: a saturating FILETIME/Unix-ns conversion helper
+  (`include/digamma/fs/time.hpp`).
+- **ByteSource**: one random-access source shared by the format and core
+  readers. Canonical LEB128 moved into the codec layer, so `Digamma::codec`
+  no longer depends on `util`.
 
 ### Changed
 
 - The CLI now reports and acts on the real feature set of `a/x/e/l/t/i`
   instead of the stub behaviour (see `docs/CLI.md`).
 - Codec parameters are taken from the TOC codec table, not duplicated in the
-  payload header (`docs/FORMAT.md` §8.3).
+  payload header (`docs/FORMAT.md` §8.3), except the LZ framing fields (such
+  as `segment_shift`) that stay in the payload header.
+- `codec::Result{}` now defaults to a failure (`kInvalid`); success is always
+  explicit.
+- A zero VRAM budget means "no VRAM available", never "unlimited";
+  `kUnlimitedVramBytes` is the explicit unlimited sentinel.
+- DGLZ v1 parameters are strict: exactly 24 bytes, and the `reserved` field is
+  decode-only. DGLZ2 selects its coding features adaptively per block.
+- CMake modules renamed to `DigammaOptions.cmake`, `DigammaWarnings.cmake` and
+  `DigammaCudaSupport.cmake`. Re-adding the same Digamma tree is a no-op
+  (guarded on `Digamma::codec`), `DIGAMMA_BUILD_FUZZ=ON` without tests warns,
+  CUDA cache variables are only set in a top-level build, and
+  `THIRD_PARTY_NOTICES.md` ships with the installed package.
 
 ### Fixed
 
@@ -72,6 +104,14 @@ of the first unreleased version.
   (bounds checks, state validation, allocation budgets).
 - Forward-compatibility policy: version fields, required/optional flags,
   closed tail, and codec parameter authority are now enforced and tested.
+- `--json` output: invalid UTF-8 in archive names is replaced with U+FFFD,
+  `no_command` no longer appends help text, and an unhandled exception still
+  emits `dgm.error/1` plus the `finish` progress event.
+- `dgm h` marks only `u` and `d` as not implemented.
+- The device-aware round-trip test skips the GPU branch when no CUDA device is
+  available instead of failing on driverless CI runners.
+- STORE-path copies use `memmove` semantics, so overlapping input and output
+  spans are safe.
 
 ### Security
 

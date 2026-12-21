@@ -79,3 +79,9 @@ normative bitstream is `docs/DGLZ2.md`.
   implemented.
 * Future work (SLOT distances, per-segment tables, a GPU LIT kernel) fits
   behind the same id and parameter block without another container change.
+
+## Errata
+
+- 2026-12-21: The version 2 parameter block header is
+  `include/digamma/codec/dglz2/params.hpp` (its implementation is
+  `src/codec/dglz2/params.cpp`), not `src/codec/dglz2/params.hpp`.

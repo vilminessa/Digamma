@@ -66,8 +66,11 @@ gitignored too.
 - Follow the surrounding code: `[[nodiscard]]` on fallible returns, `Result`
   / status types instead of exceptions across API boundaries, no raw owning
   pointers, explicit little-endian serialisation.
-- Public headers go to `include/digamma/<layer>/`; internal headers stay next
-  to their sources in `src/`.
+- Public headers go to `include/digamma/<layer>/`; codec-internal headers that
+  public codec headers include live in `include/digamma/codec/detail/` (not
+  part of the public API); private implementation helpers may stay in
+  `src/codec/`, and other internal headers stay next to their sources in
+  `src/`.
 - Keep changes minimal and in scope. Do not reformat unrelated code.
 
 ## Architecture and ADRs
@@ -75,13 +78,15 @@ gitignored too.
 Architecture-level decisions (layering, format policy, codec choice,
 dependency policy) are recorded as ADRs in `docs/adr/`. Read
 [ADR 0001](docs/adr/0001-record-architecture-decisions.md) for the process:
-one decision per file, immutable once accepted, superseded rather than edited.
+one decision per file, immutable once accepted, superseded rather than edited
+(factual corrections go to a dated Errata section instead of rewriting the
+Decision).
 Normative format and codec rules belong in `docs/FORMAT.md`, `docs/DGLZ.md`
 (v1), `docs/DGLZ2.md` (v2), `docs/RANS.md` and `docs/LZ.md`, not in an ADR.
 
 If your change alters documented behaviour, update the matching document
 (`docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
-`docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`).
+`docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`).
 
 ## Changelog
 

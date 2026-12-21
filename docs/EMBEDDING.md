@@ -14,9 +14,14 @@ specified in [DGLZ.md](DGLZ.md) and [DGLZ2.md](DGLZ2.md); the API comments in
 With an installed package:
 
 ```cmake
-find_package(Digamma 0.1 CONFIG REQUIRED)
+find_package(Digamma CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE Digamma::codec)
 ```
+
+A version may be requested as well (`find_package(Digamma <version> CONFIG
+REQUIRED)`): the package is compatible within the same minor version
+(`SameMinorVersion`), so a request for the project's current minor version also
+accepts later patch releases.
 
 From a source checkout (or a vendored copy):
 
@@ -57,11 +62,14 @@ metadata needed to decode it. For every block keep:
 | codec params | 24 bytes | `dglz::CodecParams` or `dglz2::CodecParams`, serialised with `encode_params` |
 
 The 24-byte parameter block is **not** inside the payload. It belongs in your
-container's codec table (this is what the `.v6` format does with its CODS/TOC
-chunks). DGLZ2 cannot be decoded without its parameters: `dglz2::decompress`
-takes a `CodecParams` argument, and the registry marks DGLZ2 params as
-required. DGLZ v1 also carries parameters in the container, but its decoder
-path can run from the payload header alone.
+container's codec table (in `.v6` that is the codec table inside the TOC chunk;
+the standalone `CODX` chunk is not written in v1). DGLZ2's canonical decoder
+takes a `CodecParams` argument and the codec registry marks DGLZ2 params as
+required, so keep them for every DGLZ2 block. There is also a `Config` overload,
+and the umbrella dispatcher decodes DGLZ2 with default parameters; those are
+best-effort convenience paths for payloads written with the defaults, not a
+substitute for the stored parameters. DGLZ v1 also carries parameters in the
+container, but its decoder path can run from the payload header alone.
 
 If you only use one codec and one configuration, you can store the params once
 per archive instead of once per block.
@@ -84,12 +92,15 @@ sub-namespaces). Each codec has two call shapes:
 - `Result compress(std::span<const std::byte> data, const Config& config = {})`
   and `Result decompress(std::span<const std::byte> payload, std::uint32_t
   expected_size, ...)` return a `Result { Status status; std::vector<std::byte>
-  bytes; }`.
+  bytes; }`. A default-built `Result` is a failure (`status = kInvalid`, empty
+  bytes), so a success is always explicit.
 - `Status compress_into(..., std::span<std::byte> out, std::size_t& written,
   ...)` and `Status decompress_into(..., std::span<std::byte> out, ...)` are the
   `noexcept` paths for callers that own the buffers. `decompress_into` uses
-  `out.size()` as the expected size; `compress_into` reports the required size
-  in `written` when `out` is too small.
+  `out.size()` as the expected size and reconstructs the block directly into
+  `out`; `compress_into` compresses once and, when `out` is too small, reports
+  the required size in `written` (the call is stateless, so a retry compresses
+  again).
 
 `Config` holds the tuning knobs (`max` preset, `lanes`, `segment_shift`,
 `max_window`, `max_block_size`, and for DGLZ2 `rep`, `lit_ctx_bits`,
@@ -117,12 +128,27 @@ Every entry point reports failures through `digamma::codec::Status`:
 | `kUnsupported` | unknown codec id, version, flag or feature |
 | `kOutOfMemory` | an allocation failed |
 
-No entry point throws, with one exception: the legacy vector-returning
-`encode_params(const CodecParams&)` overloads can throw `std::bad_alloc`
-(prefer the noexcept overload that fills a `std::vector<std::byte>&`).
-`to_string(status)` gives a stable machine-readable name and `message(status)`
-a human-readable line. `Status` is also a `std::error_code` enum through its
-ADL bridge.
+The remaining exceptions are allocation failures (and one argument error) in
+APIs that cannot return a status:
+
+- the legacy vector-returning `encode_params(const CodecParams&)` overloads
+  can throw `std::bad_alloc`; the DGLZ one also throws `std::invalid_argument`
+  when `reserved` is non-zero (prefer the noexcept overload that fills a
+  `std::vector<std::byte>&`);
+- `make_cpu_rans_backend()` can throw `std::bad_alloc` when its backend
+  instance cannot be allocated;
+- the lower-level rANS and LZ building blocks (`rans::encode`,
+  `rans::write_frame`, `rans::read_frame`, `rans::build_lut`, `lz::encode`,
+  `lz::decode_from_streams`) can throw `std::bad_alloc` from their internal
+  buffers, even where they return a `Status`; the LZ encoder also rejects a bad
+  configuration with `std::invalid_argument` (see `docs/LZ.md`);
+- `message(status)` returns a `std::string`, so building the text can
+  allocate as well.
+
+The umbrella, DGLZ and DGLZ2 `Result`/`Status` entry points convert allocation
+failures to `kOutOfMemory`. `to_string(status)` gives a stable machine-readable
+name and `message(status)` a human-readable line. `Status` is also a
+`std::error_code` enum through its ADL bridge.
 
 ## Memory, limits and untrusted input
 
@@ -150,9 +176,10 @@ against accidental or malicious modification, keep the container's CRC32C (as
 All codec functions are reentrant and keep no mutable global state: different
 blocks can be compressed or decompressed concurrently from different threads.
 Configuration objects are copied per call. The one exception is
-`dglz::RansBackend` (the optional acceleration seam): an instance keeps
-metrics and scratch buffers and is **not** thread-safe, so give each thread its
-own or serialise access.
+`dglz::RansBackend` (the optional acceleration seam, declared in
+`digamma/codec/dglz/backend.hpp` - the umbrella header deliberately does not
+include it): an instance keeps metrics and scratch buffers and is **not**
+thread-safe, so give each thread its own or serialise access.
 
 ## Performance
 
@@ -160,8 +187,11 @@ own or serialise access.
 - DGLZ2 with `adaptive = true` (the default) may disable REP and literal
   contexts per block when they do not pay off; the payload records what was
   used, so decoding needs no extra flag.
-- `*_into` avoids the intermediate vector allocation when you own the output
-  buffer.
+- `*_into` lets you own the output buffer: `decompress_into` reconstructs the
+  block directly into it (the entropy stage still allocates its token streams
+  and decoder tables), and `compress_into` returns the payload size in
+  `written` (it compresses once; a retry with a larger buffer compresses
+  again).
 - `Config::rans_backend` lets the DGLZ decoder hand the entropy stage to
   another implementation for large blocks; it falls back to the CPU path.
 
@@ -169,19 +199,22 @@ own or serialise access.
 
 Two versioning axes are independent:
 
-- **Package API**: `Digamma` follows semantic versioning (`0.1.0` today).
-  `find_package` requests accept the same minor version and a compatible
-  patch (`SameMinorVersion`). `DIGAMMA_CODEC_API_VERSION` (in the umbrella
-  header) is bumped on incompatible API changes.
+- **Package API**: `Digamma` follows semantic versioning; the version is the
+  CMake `project()` version (`PROJECT_VERSION`, also exposed as
+  `DIGAMMA_VERSION_STRING` / `digamma::kVersion` in `digamma/version.hpp`).
+  `find_package` requests accept the same minor version and a compatible patch
+  (`SameMinorVersion`). `DIGAMMA_CODEC_API_VERSION` (in the umbrella header)
+  is bumped on incompatible API changes.
 - **Payload formats**: DGLZ v1, DGLZ2 v2 and their parameter blocks have their
   own format versions. A future library release that keeps the API can still
   add or change a codec version; always check the params version and the
   payload header when mixing writers and readers. The format specifications in
   `docs/` are normative and stable per format version.
 
-Code compiled against `Digamma::codec` from 0.1.x keeps working with 0.1.y.
-Do not assume that a payload written by a newer build decodes with an older
-one: that depends on the payload format version, not on the package version.
+Code compiled against `Digamma::codec` from one release keeps working with
+later patch releases of the same minor version. Do not assume that a payload
+written by a newer build decodes with an older one: that depends on the payload
+format version, not on the package version.
 
 ## Building for embedding
 
@@ -197,15 +230,20 @@ one: that depends on the payload format version, not on the package version.
 
 The codec is always built, whatever the options. The defaults are computed
 from `PROJECT_IS_TOP_LEVEL`, so `add_subdirectory` users get the embedded
-defaults without setting anything; they can still enable any of them.
+defaults without setting anything; they can still enable any of them. The
+helper modules carry a `Digamma` prefix (`DigammaOptions.cmake`,
+`DigammaWarnings.cmake`, `DigammaCudaSupport.cmake`), so they cannot collide
+with a host project's modules.
 
 `Digamma::codec` is a static library only (`digamma_codec.lib` on MSVC). There
-is no shared library yet. Digamma does not force a C runtime: the codec
-objects are compiled with the consumer's toolchain and CRT settings, so the
-usual MSVC rule applies (do not mix `/MT` and `/MD` across the final link).
-C++20 is required and propagated as a public compile feature
-(`cxx_std_20`), so consumers do not need to set `CMAKE_CXX_STANDARD`
-themselves.
+is no shared library yet. Digamma does not force a C runtime: with
+`add_subdirectory` the codec is compiled by the consumer's toolchain and CRT
+settings; an installed `.lib` was compiled by whoever built the package, so it
+must match your final link. On MSVC that means the same `/MT` vs `/MD` choice
+and the same configuration - Debug and Release standard libraries are not
+interchangeable (different iterator debug levels) either. C++20 is required and
+propagated as a public compile feature (`cxx_std_20`), so consumers do not need
+to set `CMAKE_CXX_STANDARD` themselves.
 
 ## Limitations
 
