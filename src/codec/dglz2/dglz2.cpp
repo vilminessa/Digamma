@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "byte_io.hpp"
+#include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/detail/dglz2/parser.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
@@ -527,16 +528,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         return {Status::kInvalid, {}};
     }
 
-    ParseOptions parse_options;
-    parse_options.match_finder = config.max ? kMaxParams : kFastParams;
-    // The hash table scales with the block: 16 bits for tiny blocks up to 22
-    // bits (16 MiB of head entries) for blocks of 8 MiB and more.
-    parse_options.match_finder.hash_bits = hash_bits_for_size(data.size());
-    parse_options.max_window = config.max_window;
-    parse_options.max_match = lz::kMaxMatchEnc;
-    parse_options.rep = config.rep;
-    parse_options.search_all_reps = config.max;
-
+    const ParseOptions parse_options = parse_options_for(config, data.size());
     const std::vector<Token> tokens = parse(data, parse_options);
     const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
 
