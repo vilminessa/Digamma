@@ -241,26 +241,6 @@ template <std::uint32_t Lanes>
     return Status::kOk;
 }
 
-// One full round of lanes for the encoder, fully unrolled. A round always
-// starts on lane Lanes-1 and walks down to 0, so the I-th symbol of the round
-// (index-1-I) belongs to lane Lanes-1-I. The states and lane buffers are the
-// caller's locals, indexed with compile-time constants so they can stay in
-// registers across the round.
-template <std::uint32_t Lanes, std::size_t Capacity, std::size_t... I>
-[[nodiscard]] DIGAMMA_RANS_HOT bool encode_round(std::array<std::uint32_t, Capacity>& x,
-                                                std::array<LaneBuffer, Capacity>& buffers,
-                                                const EncodeModel& model,
-                                                const std::byte* symbols, std::size_t index,
-                                                std::index_sequence<I...>) {
-    static_assert(Capacity >= Lanes);
-    bool ok = true;
-    ((ok = ok & encode_step(x[Lanes - 1 - I], model,
-                            std::to_integer<std::uint8_t>(symbols[index - 1 - I]),
-                            buffers[Lanes - 1 - I])),
-     ...);
-    return ok;
-}
-
 #undef DIGAMMA_RANS_HOT
 
 }  // namespace
@@ -325,51 +305,19 @@ Status encode_with_model(std::span<const std::byte> symbols, const EncodeModel& 
         buffers[index] = LaneBuffer(out.regions[index]);
     }
 
-    // Local states: the unrolled round below keeps them in registers instead
-    // of reloading them from the output vector on every step.
-    std::array<std::uint32_t, kMaxLanes> x{};
-    for (std::uint32_t index = 0; index < lanes; ++index) {
-        x[index] = model.lower_bound;
-    }
-
     // Symbol i belongs to lane i mod N; walking backwards the lane counter
     // just decrements with wrap-around.
-    std::size_t index = count;
-    std::size_t lane = count == 0 ? 0 : (count - 1) % lanes;
-    if (lanes == kDefaultLanes) {
-        // Finish the partial round first: every unrolled round then starts on
-        // lane kDefaultLanes-1 and covers a whole cycle.
-        std::size_t tail = count == 0 ? 0 : (lane + 1) % kDefaultLanes;
-        for (; tail > 0; --tail) {
-            --index;
-            if (!encode_step(x[lane], model, std::to_integer<std::uint8_t>(symbols[index]),
-                             buffers[lane])) {
-                return Status::kInvalid;  // zero frequency
-            }
-            lane = lane == 0 ? lanes - 1 : lane - 1;
-        }
-        while (index >= kDefaultLanes) {
-            if (!encode_round<kDefaultLanes>(x, buffers, model, symbols.data(), index,
-                                            std::make_index_sequence<kDefaultLanes>{})) {
-                return Status::kInvalid;  // zero frequency
-            }
-            index -= kDefaultLanes;
-        }
-    }
-
-    // Tail, or the whole stream for a non-specialised lane count.
-    while (index > 0) {
-        --index;
-        if (!encode_step(x[lane], model, std::to_integer<std::uint8_t>(symbols[index]),
-                         buffers[lane])) {
+    std::size_t lane = symbols.empty() ? 0 : (symbols.size() - 1) % lanes;
+    for (std::size_t index = symbols.size(); index-- > 0;) {
+        const std::uint8_t symbol = std::to_integer<std::uint8_t>(symbols[index]);
+        if (!encode_step(out.state[lane], model, symbol, buffers[lane])) {
             return Status::kInvalid;  // zero frequency
         }
         lane = lane == 0 ? lanes - 1 : lane - 1;
     }
 
-    for (std::uint32_t lane_index = 0; lane_index < lanes; ++lane_index) {
-        buffers[lane_index].finish();
-        out.state[lane_index] = x[lane_index];
+    for (std::uint32_t index = 0; index < lanes; ++index) {
+        buffers[index].finish();
     }
     return Status::kOk;
 }
