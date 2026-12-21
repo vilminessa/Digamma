@@ -74,7 +74,17 @@ TEST(status_is_an_error_code) {
     const std::error_code code = Status::kInvalid;  // ADL bridge
     REQUIRE_EQ(code.value(), 1);
     REQUIRE_EQ(std::string(code.category().name()), std::string("digamma.codec"));
-    REQUIRE_EQ(code.message(), message(Status::kInvalid));
+    // The category message is the short machine-readable name (it must not
+    // allocate); the free function carries the longer description.
+    REQUIRE_EQ(code.message(), std::string(to_string(Status::kInvalid)));
+    REQUIRE(!message(Status::kInvalid).empty());
+}
+
+TEST(result_default_is_a_failure) {
+    const Result result;
+    REQUIRE(!result.ok());
+    REQUIRE_EQ(result.status, Status::kInvalid);
+    REQUIRE(result.bytes.empty());
 }
 
 TEST(dispatcher_lists_the_codecs) {
@@ -189,6 +199,57 @@ TEST(into_entry_points_are_noexcept) {
     std::vector<std::byte> restored(data.size());
     REQUIRE_EQ(decompress_into(kCodecDglz2, buffer, restored), Status::kOk);
     REQUIRE(restored == data);
+}
+
+TEST(into_entry_points_negative_paths) {
+    // The noexcept paths must report the required size on a short buffer,
+    // reject a wrong output size and propagate payload damage.
+    const std::vector<std::byte> data = mixed_bytes();
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
+    for (const std::uint8_t codec : {kCodecDglz, kCodecDglz2}) {
+        std::size_t written = 0;
+        std::vector<std::byte> tiny(8);
+        REQUIRE_EQ(compress_into(codec, data, tiny, written), Status::kInvalid);
+        REQUIRE(written > tiny.size());
+
+        std::vector<std::byte> payload(written);
+        REQUIRE_EQ(compress_into(codec, data, payload, written), Status::kOk);
+        payload.resize(written);
+
+        std::vector<std::byte> wrong(size + 1);
+        REQUIRE_EQ(decompress_into(codec, payload, wrong), Status::kInvalid);
+
+        std::vector<std::byte> restored(size);
+        REQUIRE_EQ(decompress_into(codec, payload, restored), Status::kOk);
+        REQUIRE(restored == data);
+
+        payload.pop_back();
+        REQUIRE_EQ(decompress_into(codec, payload, restored), Status::kTruncated);
+    }
+}
+
+TEST(store_into_paths) {
+    const std::vector<std::byte> data = text_bytes(100);
+    std::vector<std::byte> buffer(data.size());
+    std::size_t written = 0;
+    REQUIRE_EQ(compress_into(kCodecStore, data, buffer, written), Status::kOk);
+    REQUIRE_EQ(written, data.size());
+    REQUIRE(buffer == data);
+
+    std::vector<std::byte> restored(data.size());
+    REQUIRE_EQ(decompress_into(kCodecStore, buffer, restored), Status::kOk);
+    REQUIRE(restored == data);
+
+    // Size mismatch and short buffer.
+    std::vector<std::byte> wrong(data.size() + 1);
+    REQUIRE_EQ(decompress_into(kCodecStore, buffer, wrong), Status::kInvalid);
+    std::vector<std::byte> tiny(4);
+    REQUIRE_EQ(compress_into(kCodecStore, data, tiny, written), Status::kInvalid);
+    REQUIRE_EQ(written, data.size());
+
+    // Unknown codec ids.
+    REQUIRE_EQ(compress_into(0x12, data, buffer, written), Status::kUnsupported);
+    REQUIRE_EQ(decompress_into(0x12, buffer, restored), Status::kUnsupported);
 }
 
 TEST(hostile_expected_size_is_rejected_early) {

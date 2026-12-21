@@ -73,18 +73,8 @@ private:
     std::size_t cursor_ = 0;
 };
 
-[[noreturn]] void fail(LzError error, const char* message) {
-    throw LzException(error, message);
-}
-
-void require_read(ReadError error, const char* stream) {
-    if (error == ReadError::kNone) {
-        return;
-    }
-    if (error == ReadError::kTruncated) {
-        throw LzException(LzError::kTruncated, std::string(stream) + " stream is truncated");
-    }
-    throw LzException(LzError::kInvalidValue, std::string(stream) + " stream holds an invalid value");
+[[nodiscard]] LzError from_read_error(ReadError error) noexcept {
+    return error == ReadError::kTruncated ? LzError::kTruncated : LzError::kInvalidValue;
 }
 
 // Copies length bytes from distance bytes back into dst. The block is already
@@ -110,15 +100,11 @@ void copy_match(std::byte* dst, uint32_t distance, uint32_t length) noexcept {
     }
 }
 
-}  // namespace
-
-std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHeader& header,
-                                           const DecodeOptions& options) {
-    if (options.max_window == 0 || options.max_window > kMaxWindow) {
-        throw std::invalid_argument("LZ decode: max_window must be in [1, kMaxWindow]");
-    }
+// Shared reconstruction core: writes exactly header.uncompressed_size bytes
+// into `out` and reports the first format violation. Never allocates.
+LzError decode_core(const LzStreams& streams, const LzHeader& header, const DecodeOptions& options,
+                    std::byte* out) noexcept {
     const uint32_t n = header.uncompressed_size;
-    std::vector<std::byte> out(n);
 
     StreamReader lit(streams.view(StreamIndex::kLit));
     StreamReader ll(streams.view(StreamIndex::kLl));
@@ -130,14 +116,20 @@ std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHea
     uint32_t pos = 0;
     while (pos < n) {
         uint32_t literal_count = 0;
-        require_read(ll.read_value(literal_count), "LL");
+        const ReadError ll_error = ll.read_value(literal_count);
+        if (ll_error != ReadError::kNone) {
+            return from_read_error(ll_error);
+        }
         if (static_cast<uint64_t>(pos) + literal_count > n) {
-            fail(LzError::kSizeMismatch, "literal run overruns the block");
+            return LzError::kSizeMismatch;
         }
         std::span<const std::byte> literals;
-        require_read(lit.read_bytes(literal_count, literals), "LIT");
+        const ReadError lit_error = lit.read_bytes(literal_count, literals);
+        if (lit_error != ReadError::kNone) {
+            return from_read_error(lit_error);
+        }
         if (literal_count > 0) {
-            std::memcpy(out.data() + pos, literals.data(), literal_count);
+            std::memcpy(out + pos, literals.data(), literal_count);
         }
         pos += literal_count;
         if (pos == n) {
@@ -145,41 +137,102 @@ std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHea
         }
 
         uint32_t matchlen_code = 0;
-        require_read(ml.read_value(matchlen_code), "ML");
+        const ReadError ml_error = ml.read_value(matchlen_code);
+        if (ml_error != ReadError::kNone) {
+            return from_read_error(ml_error);
+        }
         const uint64_t length64 = static_cast<uint64_t>(matchlen_code) + kMinMatch;
         if (length64 > 0xFFFFFFFFull) {
-            fail(LzError::kInvalidValue, "match length overflows 32 bits");
+            return LzError::kInvalidValue;
         }
         const uint32_t length = static_cast<uint32_t>(length64);
 
         uint8_t b0 = 0;
         uint8_t b1 = 0;
         uint8_t b2 = 0;
-        require_read(d0.read_byte(b0), "D0");
-        require_read(d1.read_byte(b1), "D1");
-        require_read(d2.read_byte(b2), "D2");
+        const ReadError d0_error = d0.read_byte(b0);
+        if (d0_error != ReadError::kNone) {
+            return from_read_error(d0_error);
+        }
+        const ReadError d1_error = d1.read_byte(b1);
+        if (d1_error != ReadError::kNone) {
+            return from_read_error(d1_error);
+        }
+        const ReadError d2_error = d2.read_byte(b2);
+        if (d2_error != ReadError::kNone) {
+            return from_read_error(d2_error);
+        }
         const uint32_t dcode = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 8) |
                                (static_cast<uint32_t>(b2) << 16);
         // distance is dcode + 1, so it is never 0: dcode 0xFFFFFF is 16 MiB.
         const uint32_t distance = dcode + 1;
         if (distance > pos) {
-            fail(LzError::kDistanceOutOfRange, "match distance is larger than the output so far");
+            return LzError::kDistanceOutOfRange;
         }
         if (distance > options.max_window) {
-            fail(LzError::kWindowExceeded, "match distance is larger than the allowed window");
+            return LzError::kWindowExceeded;
         }
         if (length > n - pos) {
-            fail(LzError::kLengthExceeded, "match is longer than the remaining block");
+            return LzError::kLengthExceeded;
         }
-        copy_match(out.data() + pos, distance, length);
+        copy_match(out + pos, distance, length);
         pos += length;
     }
 
     if (!lit.exhausted() || !ll.exhausted() || !ml.exhausted() || !d0.exhausted() || !d1.exhausted() ||
         !d2.exhausted()) {
-        fail(LzError::kTrailingData, "token streams were not fully consumed");
+        return LzError::kTrailingData;
+    }
+    return LzError::kNone;
+}
+
+[[nodiscard]] const char* error_text(LzError error) noexcept {
+    switch (error) {
+        case LzError::kNone:
+            return "no error";
+        case LzError::kTruncated:
+            return "token stream is truncated";
+        case LzError::kInvalidValue:
+            return "token stream holds an invalid value";
+        case LzError::kDistanceOutOfRange:
+            return "match distance is larger than the output so far";
+        case LzError::kWindowExceeded:
+            return "match distance is larger than the allowed window";
+        case LzError::kLengthExceeded:
+            return "match is longer than the remaining block";
+        case LzError::kSizeMismatch:
+            return "literal run overruns the block";
+        case LzError::kTrailingData:
+            return "token streams were not fully consumed";
+    }
+    return "unknown LZ error";
+}
+
+}  // namespace
+
+std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHeader& header,
+                                           const DecodeOptions& options) {
+    if (options.max_window == 0 || options.max_window > kMaxWindow) {
+        throw std::invalid_argument("LZ decode: max_window must be in [1, kMaxWindow]");
+    }
+    const uint32_t n = header.uncompressed_size;
+    std::vector<std::byte> out(n);
+    const LzError error = decode_core(streams, header, options, out.data());
+    if (error != LzError::kNone) {
+        throw LzException(error, error_text(error));
     }
     return out;
+}
+
+LzError decode_from_streams_into(const LzStreams& streams, const LzHeader& header,
+                                 const DecodeOptions& options, std::span<std::byte> out) noexcept {
+    if (out.size() != header.uncompressed_size) {
+        return LzError::kSizeMismatch;
+    }
+    if (options.max_window == 0 || options.max_window > kMaxWindow) {
+        return LzError::kInvalidValue;
+    }
+    return decode_core(streams, header, options, out.data());
 }
 
 }  // namespace digamma::codec::lz

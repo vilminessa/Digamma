@@ -67,6 +67,12 @@ Status normalize(const std::array<std::uint64_t, kSymbols>& histogram,
     std::int64_t sum = 0;
     for (std::size_t index = 0; index < count; ++index) {
         const std::size_t symbol = nonzero[index];
+        // histogram[symbol] <= total_samples, but both factors are 64-bit:
+        // reject a product that would wrap instead of normalising garbage.
+        if (histogram[symbol] > std::numeric_limits<std::uint64_t>::max() /
+                                      static_cast<std::uint64_t>(scale)) {
+            return Status::kInvalid;
+        }
         const std::uint64_t scaled = histogram[symbol] * static_cast<std::uint64_t>(scale);
         const std::uint64_t quotient = scaled / total_samples;
         remainder[symbol] = static_cast<std::int64_t>(scaled % total_samples);

@@ -3,10 +3,55 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
+
+// --- failing allocator -------------------------------------------------------
+// Same approach as the DGLZ errors test: replace the global allocation
+// functions and fail only allocations of at least g_fail_threshold bytes. The
+// MSVC debug STL allocates container proxies inside noexcept constructors, so
+// failing every allocation would std::terminate before the codec is entered.
+
+namespace {
+constexpr std::size_t kNeverFail = static_cast<std::size_t>(-1);
+std::size_t g_fail_threshold = kNeverFail;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (size >= g_fail_threshold) {
+        throw std::bad_alloc();
+    }
+    void* pointer = std::malloc(size == 0 ? 1 : size);
+    if (pointer == nullptr) {
+        throw std::bad_alloc();
+    }
+    return pointer;
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* pointer) noexcept {
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer) noexcept {
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer, std::size_t) noexcept {
+    std::free(pointer);
+}
 
 namespace {
 
@@ -42,6 +87,27 @@ std::size_t first_frame_entry(const std::vector<std::byte>& payload, const Layou
 
 Status decode_status(const std::vector<std::byte>& payload, std::uint32_t expected) {
     return decompress(payload, expected, params_of(Config{})).status;
+}
+
+// Last non-empty frame of a payload, located through the directory.
+struct FrameSlot {
+    std::size_t entry = 0;
+    std::size_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
+    FrameSlot slot;
+    std::size_t offset = layout.frames_offset;
+    for (std::size_t entry = 0; entry < layout.entry_count; ++entry) {
+        const std::uint32_t comp = load_u32(payload, layout.directory_offset + entry * 8 + 4);
+        if (comp != 0) {
+            slot = {entry, offset, comp};
+        }
+        offset += comp;
+    }
+    REQUIRE_EQ(offset, payload.size());
+    return slot;
 }
 
 }  // namespace
@@ -270,25 +336,141 @@ TEST(error_hostile_state) {
     for (const std::uint32_t hostile : {0u, 0xFFFFFFFFu}) {
         std::vector<std::byte> payload = compress_ok(one, Config{});
         const Layout layout = layout_of(payload);
-        // Last non-empty frame: locate it through the directory.
-        std::size_t offset = layout.frames_offset;
-        std::size_t last_offset = 0;
-        std::uint32_t last_size = 0;
-        for (std::size_t entry = 0; entry < layout.entry_count; ++entry) {
-            const std::uint32_t comp = load_u32(payload, layout.directory_offset + entry * 8 + 4);
-            if (comp != 0) {
-                last_offset = offset;
-                last_size = comp;
-            }
-            offset += comp;
-        }
-        REQUIRE(last_size >= 4 + 8 * 8);
-        store_u32(payload, last_offset + 4, hostile);  // state[0]
+        const FrameSlot slot = last_frame(payload, layout);
+        REQUIRE(slot.size >= 4 + 8 * 8);
+
+        // Hostile initial state and a lane length that still matches the frame.
+        store_u32(payload, slot.offset + 4, hostile);                    // state[0]
+        const std::size_t lane_len_offset = slot.offset + 4 + 4 * 8;     // after raw_size and state[8]
+        store_u32(payload, lane_len_offset, load_u32(payload, lane_len_offset) + 1);
+        store_u32(payload, layout.directory_offset + slot.entry * 8 + 4, slot.size + 1);
+        payload.push_back(std::byte{0});  // the one extra lane byte
 
         const Status status = decode_status(payload, 1);
         REQUIRE(status != Status::kOk);
         REQUIRE((status == Status::kInvalid || status == Status::kTruncated || status == Status::kCorrupt));
     }
+}
+
+TEST(error_empty_entry_with_frame) {
+    // An entry with raw_size 0 must not claim a frame.
+    const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
+    std::vector<std::byte> payload = compress_ok(data, Config{});
+    const Layout layout = layout_of(payload);
+    std::size_t empty = layout.entry_count;
+    for (std::size_t entry = 0; entry < layout.entry_count; ++entry) {
+        if (load_u32(payload, layout.directory_offset + entry * 8) == 0 &&
+            load_u32(payload, layout.directory_offset + entry * 8 + 4) == 0) {
+            empty = entry;
+            break;
+        }
+    }
+    REQUIRE(empty < layout.entry_count);
+    store_u32(payload, layout.directory_offset + empty * 8 + 4, 4);
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_lane_len_distribution_mismatch) {
+    // Same sum as the frame payload, but one byte moved from lane 1 to lane 0:
+    // read_frame accepts it (the sum matches) and the rANS decode must reject
+    // the wrong per-lane split.
+    const std::vector<std::byte> data = sample();
+    std::vector<std::byte> payload = sample_payload();
+    const Layout layout = layout_of(payload);
+    const std::size_t entry = first_frame_entry(payload, layout);
+    REQUIRE(entry < layout.entry_count);
+    std::size_t frame_offset = layout.frames_offset;
+    for (std::size_t index = 0; index < entry; ++index) {
+        frame_offset += load_u32(payload, layout.directory_offset + index * 8 + 4);
+    }
+    const std::size_t lane_len_offset = frame_offset + 4 + 4 * 8;  // after raw_size and state[8]
+    const std::uint32_t lane0 = load_u32(payload, lane_len_offset);
+    const std::uint32_t lane1 = load_u32(payload, lane_len_offset + 4);
+    REQUIRE(lane1 > 0);
+    store_u32(payload, lane_len_offset, lane0 + 1);
+    store_u32(payload, lane_len_offset + 4, lane1 - 1);
+
+    const Status status = decode_status(payload, static_cast<std::uint32_t>(data.size()));
+    REQUIRE(status != Status::kOk);
+    REQUIRE((status == Status::kInvalid || status == Status::kTruncated || status == Status::kCorrupt));
+}
+
+TEST(into_paths_are_direct_and_checked) {
+    using digamma::codec::dglz2::compress_into;
+    using digamma::codec::dglz2::decompress_into;
+
+    const std::vector<std::byte> data = sample();
+    const std::uint32_t expected = static_cast<std::uint32_t>(data.size());
+    const auto params = params_of(Config{});
+
+    // Too-small output: written carries the required size.
+    std::size_t written = 0;
+    std::vector<std::byte> tiny(8);
+    REQUIRE_EQ(compress_into(data, tiny, written, Config{}), Status::kInvalid);
+    REQUIRE(written > tiny.size());
+
+    std::vector<std::byte> payload(written);
+    REQUIRE_EQ(compress_into(data, payload, written, Config{}), Status::kOk);
+    payload.resize(written);
+
+    // Wrong output size for decompress_into.
+    std::vector<std::byte> wrong(expected + 1);
+    REQUIRE_EQ(decompress_into(payload, wrong, params), Status::kInvalid);
+
+    std::vector<std::byte> restored(expected);
+    REQUIRE_EQ(decompress_into(payload, restored, params), Status::kOk);
+    REQUIRE(restored == data);
+
+    // Damaged payload.
+    payload.pop_back();
+    REQUIRE_EQ(decompress_into(payload, restored, params), Status::kTruncated);
+}
+
+TEST(out_of_memory_is_reported) {
+    const std::vector<std::byte> data = sample();
+    const std::vector<std::byte> payload = sample_payload();
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
+    const auto params = params_of(Config{});
+
+    std::vector<std::byte> compressed(size * 2);
+    std::vector<std::byte> restored(size);
+    std::size_t written = 0;
+
+    // 4 KiB: above the STL proxy/small-object blocks, below the codec buffers.
+    g_fail_threshold = 4096;
+    const Status compress_status = compress(data, Config{}).status;
+    const Status decompress_status = decompress(payload, size, params).status;
+    const Status compress_into_status = digamma::codec::dglz2::compress_into(data, compressed, written, Config{});
+    const Status decompress_into_status = digamma::codec::dglz2::decompress_into(payload, restored, params);
+    g_fail_threshold = kNeverFail;
+
+    REQUIRE_EQ(compress_status, Status::kOutOfMemory);
+    REQUIRE_EQ(decompress_status, Status::kOutOfMemory);
+    REQUIRE_EQ(compress_into_status, Status::kOutOfMemory);
+    REQUIRE_EQ(decompress_into_status, Status::kOutOfMemory);
+}
+
+TEST(stream_helpers_guard_large_shifts) {
+    // segment_shift >= 32 must not reach the shift operator (UB); the header
+    // parser rejects such shifts, the helpers only stay defined.
+    using digamma::codec::dglz2::num_segments;
+    using digamma::codec::dglz2::segment_of;
+    REQUIRE_EQ(num_segments(123, 32), 1u);
+    REQUIRE_EQ(num_segments(123, 64), 1u);
+    REQUIRE_EQ(segment_of(123, 32), 0u);
+    REQUIRE_EQ(segment_of(123, 64), 0u);
+}
+
+TEST(error_truncated_lit_bitmap) {
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;  // forces the LIT context model on
+    std::vector<std::byte> payload = compress_ok(data, config);
+    const Layout layout = layout_of(payload);
+    REQUIRE((layout.header_flags & 0x04u) != 0);
+    REQUIRE(layout.bitmap_bytes > 0);
+    payload.resize(layout.bitmap_offset);  // header only: the bitmap is cut
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kTruncated);
 }
 
 TEST(error_params_window_out_of_range) {

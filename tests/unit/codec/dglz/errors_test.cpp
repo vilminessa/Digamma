@@ -3,11 +3,60 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <vector>
 
 #include "dglz_test_support.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
 #include "digamma/codec/detail/dglz/token_block.hpp"
+
+// --- failing allocator -------------------------------------------------------
+// Replaces the global allocation functions for this test executable so the
+// kOutOfMemory paths can be exercised deterministically.
+//
+// Only allocations of at least g_fail_threshold bytes fail. The MSVC debug STL
+// allocates a container proxy inside the noexcept default constructor of
+// std::vector, so failing *every* allocation would std::terminate before the
+// codec is even entered; a threshold well above those bookkeeping blocks lets
+// the codec's real buffers fail instead. The threshold is only lowered around
+// the call under test.
+
+namespace {
+constexpr std::size_t kNeverFail = static_cast<std::size_t>(-1);
+std::size_t g_fail_threshold = kNeverFail;
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (size >= g_fail_threshold) {
+        throw std::bad_alloc();
+    }
+    void* pointer = std::malloc(size == 0 ? 1 : size);
+    if (pointer == nullptr) {
+        throw std::bad_alloc();
+    }
+    return pointer;
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* pointer) noexcept {
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer) noexcept {
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer, std::size_t) noexcept {
+    std::free(pointer);
+}
 
 namespace {
 
@@ -339,4 +388,49 @@ TEST(error_max_window) {
     REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status, Status::kInvalid);
     config.max_window = digamma::codec::lz::kMaxWindow + 1;
     REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), config).status, Status::kInvalid);
+}
+
+TEST(into_paths_are_direct_and_checked) {
+    using digamma::codec::dglz::compress_into;
+    using digamma::codec::dglz::decompress_into;
+
+    const std::vector<std::byte> data = sample();
+    const std::uint32_t expected = static_cast<std::uint32_t>(data.size());
+
+    // Too-small output: written carries the required size.
+    std::size_t written = 0;
+    std::vector<std::byte> tiny(8);
+    REQUIRE_EQ(compress_into(data, tiny, written, Config{}), Status::kInvalid);
+    REQUIRE(written > tiny.size());
+
+    std::vector<std::byte> payload(written);
+    REQUIRE_EQ(compress_into(data, payload, written, Config{}), Status::kOk);
+    payload.resize(written);
+
+    // Wrong output size for decompress_into.
+    std::vector<std::byte> wrong(expected + 1);
+    REQUIRE_EQ(decompress_into(payload, wrong, Config{}), Status::kInvalid);
+
+    std::vector<std::byte> restored(expected);
+    REQUIRE_EQ(decompress_into(payload, restored, Config{}), Status::kOk);
+    REQUIRE(restored == data);
+
+    // Damaged payload: the last byte belongs to the last frame.
+    payload.pop_back();
+    REQUIRE_EQ(decompress_into(payload, restored, Config{}), Status::kTruncated);
+}
+
+TEST(out_of_memory_is_reported) {
+    const std::vector<std::byte> data = sample();
+    const std::vector<std::byte> payload = sample_payload();
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
+
+    // 4 KiB: above the STL proxy/small-object blocks, below the codec buffers.
+    g_fail_threshold = 4096;
+    const Status compress_status = digamma::codec::dglz::compress(data, Config{}).status;
+    const Status decompress_status = decompress(payload, size, Config{}).status;
+    g_fail_threshold = kNeverFail;
+
+    REQUIRE_EQ(compress_status, Status::kOutOfMemory);
+    REQUIRE_EQ(decompress_status, Status::kOutOfMemory);
 }

@@ -11,7 +11,8 @@ add_executable(digamma_dglz2_test
 # digamma_codec_dglz2 is linked explicitly: OBJECT libraries reached through the
 # digamma_codec INTERFACE are not folded into digamma_core.lib. src/core is on
 # the include path because the registry is a private header of the core layer.
-target_include_directories(digamma_dglz2_test PRIVATE "${PROJECT_SOURCE_DIR}/src/core")
+target_include_directories(digamma_dglz2_test PRIVATE "${PROJECT_SOURCE_DIR}/src/core"
+                                                      "${PROJECT_SOURCE_DIR}/src/codec/dglz2")
 target_link_libraries(digamma_dglz2_test PRIVATE digamma_core digamma_codec_dglz2 digamma_test_support)
 digamma_set_warnings(digamma_dglz2_test)
 

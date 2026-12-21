@@ -26,14 +26,8 @@ namespace digamma::codec::rans {
 void build_cum(const std::array<std::uint16_t, kSymbols>& freq,
                std::array<std::uint16_t, kSymbols>& cum) noexcept;
 
-// The decoding table is indexed by (state & (M - 1)) and has exactly M slots.
-// Every slot is packed into one u32: symbol << 24 | (freq - 1) << scale_bits
-// | cum. freq - 1 keeps the degenerate freq = M = 4096 inside 12 bits, so the
-// table is 16 KiB for the production scale. Packing needs 2 * scale_bits <= 24.
-struct DecodeTable {
-    std::vector<std::uint32_t> entries;
-};
-
+// DecodeTable itself is public API (digamma/codec/rans/common.hpp); the LUT
+// accessors below are the internal packing helpers.
 [[nodiscard]] constexpr std::uint8_t lut_symbol(std::uint32_t entry) noexcept {
     return static_cast<std::uint8_t>(entry >> 24);
 }

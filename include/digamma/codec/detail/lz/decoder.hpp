@@ -3,8 +3,10 @@
 // LZ reconstruction stage: rebuild a block from six decoded token streams.
 
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "digamma/codec/detail/lz/header.hpp"
@@ -43,5 +45,12 @@ struct DecodeOptions {
 // means 16 MiB, not a wrapped zero.
 [[nodiscard]] std::vector<std::byte> decode_from_streams(const LzStreams& streams, const LzHeader& header,
                                                          const DecodeOptions& options = {});
+
+// Fixed-buffer variant: `out` must have exactly header.uncompressed_size
+// bytes. Performs the same format checks but reports the first error as an
+// LzError instead of throwing, and never allocates.
+[[nodiscard]] LzError decode_from_streams_into(const LzStreams& streams, const LzHeader& header,
+                                               const DecodeOptions& options,
+                                               std::span<std::byte> out) noexcept;
 
 }  // namespace digamma::codec::lz

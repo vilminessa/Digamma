@@ -23,6 +23,20 @@ using digamma::codec::dglz::decompress;
 using digamma::codec::dglz::Result;
 using digamma::codec::dglz::Status;
 
+// Lower-case hex, for byte-exact golden comparisons (a failing REQUIRE_EQ
+// then prints the whole payload).
+inline std::string to_hex(std::span<const std::byte> data) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(data.size() * 2);
+    for (const std::byte value : data) {
+        const std::uint8_t byte = std::to_integer<std::uint8_t>(value);
+        out.push_back(kDigits[byte >> 4]);
+        out.push_back(kDigits[byte & 0x0Fu]);
+    }
+    return out;
+}
+
 inline std::vector<std::byte> bytes_from(std::string_view text) {
     std::vector<std::byte> out;
     out.reserve(text.size());

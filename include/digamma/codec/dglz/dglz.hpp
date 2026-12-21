@@ -21,8 +21,6 @@
 
 #include "digamma/codec/dglz/common.hpp"
 #include "digamma/codec/dglz/params.hpp"
-#include "digamma/codec/detail/lz/header.hpp"
-#include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/codec/rans/common.hpp"
 
 namespace digamma::codec::dglz {
@@ -76,14 +74,31 @@ struct Config {
 // (digamma/codec/status.hpp).
 using Result = codec::Result;
 
+// The parameter block describing a block encoded with `config`. An invalid
+// configuration maps to a parameter block that decode_params() rejects
+// (lanes 0), never to a silently narrowed one.
+[[nodiscard]] CodecParams params_of(const Config& config) noexcept;
+
 // Compresses a non-empty block. An empty input is rejected (kInvalid): the
 // container stores empty blocks with the STORE codec.
 [[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config = {});
 
 // Decodes a DGLZ payload that must expand to exactly expected_size bytes.
 // expected_size must be in [1, config.max_block_size].
+//
+// Pass a named third argument: a braced-init `decompress(payload, size, {})`
+// is ambiguous between this Config overload and the CodecParams one below.
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                                 const Config& config = {});
+
+// Same, driven by an explicit parameter block (the TOC codec table entry of
+// id 0x10). An unknown params version is kUnsupported (the same domain as
+// decode_params()), any other invalid field is kInvalid; lanes, segment_shift
+// and window come from it, max_block_size bounds the expected size. Mirrors
+// the DGLZ2 overload of the same shape.
+[[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                const CodecParams& params,
+                                std::uint32_t max_block_size = kMaxBlockSize);
 
 // Noexcept path: decompresses into `out`, whose size is the expected block
 // size. No codec exception crosses the boundary (allocation failures become

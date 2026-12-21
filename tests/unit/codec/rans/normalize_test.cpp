@@ -118,6 +118,17 @@ TEST(rans_normalize_rejects_wrong_total) {
     REQUIRE_EQ(normalize(histogram, 1, 8, freq), Status::kInvalid);
 }
 
+TEST(rans_normalize_rejects_overflowing_product) {
+    // histogram[symbol] * scale would wrap the u64 product: reject instead of
+    // normalising garbage. Two symbols are needed to skip the trivial
+    // single-symbol path.
+    Histogram histogram{};
+    histogram[0] = (std::uint64_t{1} << 52) + 1;
+    histogram[1] = 1;
+    Frequencies freq{};
+    REQUIRE_EQ(normalize(histogram, sum(histogram), kScale, freq), Status::kInvalid);
+}
+
 TEST(rans_normalize_non_production_scale) {
     Histogram histogram{};
     histogram[0] = 5;

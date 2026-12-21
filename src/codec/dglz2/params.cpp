@@ -1,5 +1,7 @@
 #include "digamma/codec/dglz2/params.hpp"
 
+#include <new>
+
 #include "byte_io.hpp"
 
 namespace digamma::codec::dglz2 {

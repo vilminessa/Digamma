@@ -99,8 +99,12 @@ public:
     [[nodiscard]] const char* name() const noexcept override {
         return "digamma.codec";
     }
-    [[nodiscard]] std::string message(int condition) const override {
-        return digamma::codec::message(static_cast<Status>(condition));
+    // Returns only short literals (the machine-readable names): they fit the
+    // small-string buffer of every supported standard library, so the noexcept
+    // contract holds even under memory pressure. The longer human-readable
+    // text stays in digamma::codec::message(Status).
+    [[nodiscard]] std::string message(int condition) const noexcept override {
+        return std::string(to_string(static_cast<Status>(condition)));
     }
 };
 
@@ -113,9 +117,10 @@ public:
     return {static_cast<int>(status), status_category()};
 }
 
-// Common shape of a codec call that returns a byte buffer.
+// Common shape of a codec call that returns a byte buffer. A default-built
+// Result is a failure (kInvalid) with empty bytes: every success is explicit.
 struct Result {
-    Status status = Status::kOk;
+    Status status = Status::kInvalid;
     std::vector<std::byte> bytes;
 
     [[nodiscard]] bool ok() const noexcept {

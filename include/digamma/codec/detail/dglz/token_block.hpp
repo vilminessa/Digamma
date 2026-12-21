@@ -33,8 +33,10 @@ struct TokenBlock {
 // Rebuilds the block from entropy-decoded token streams.
 [[nodiscard]] Status reconstruct(const TokenBlock& block, std::vector<std::byte>& out);
 
-// Module-level dispatch. STORE passes bytes through unchanged; DGLZ calls
-// compress()/decompress(). Unknown ids return kUnsupported.
+// Module-level dispatch kept for the seam tests and the codec registry path:
+// STORE passes bytes through unchanged; DGLZ calls compress()/decompress().
+// Unknown ids return kUnsupported. New code should call the typed entry points
+// (compress/decompress/params_of) directly.
 [[nodiscard]] Result compress_with(std::uint8_t codec_id, std::span<const std::byte> data,
                                   const Config& config = {});
 [[nodiscard]] Result decompress_with(std::uint8_t codec_id, std::span<const std::byte> payload,

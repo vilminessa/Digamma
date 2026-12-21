@@ -23,7 +23,6 @@
 
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/dglz2/params.hpp"
-#include "digamma/codec/detail/dglz2/streams.hpp"
 #include "digamma/codec/lz/common.hpp"
 #include "digamma/codec/rans/common.hpp"
 
@@ -80,7 +79,7 @@ inline constexpr std::uint32_t kAutoTrialLimit = 512u * 1024u;
 using Result = codec::Result;
 
 // The parameter block describing a block encoded with `config`.
-[[nodiscard]] CodecParams params_of(const Config& config);
+[[nodiscard]] CodecParams params_of(const Config& config) noexcept;
 
 // Compresses a non-empty block. An empty input is rejected (kInvalid): the
 // container stores empty blocks with the STORE codec.
@@ -92,10 +91,13 @@ using Result = codec::Result;
                                 const CodecParams& params,
                                 std::uint32_t max_block_size = kMaxBlockSize);
 
-// Convenience overload driven by a Config (validated first).
+// Convenience overload driven by a Config (validated first). The block limit
+// is Config::max_block_size: this overload has no separate max_block_size
+// argument (only the CodecParams overload takes one). The 4th argument was
+// removed while the project is unreleased, so DIGAMMA_CODEC_API_VERSION stays
+// at 1.
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
-                                const Config& config,
-                                std::uint32_t max_block_size = kMaxBlockSize);
+                                const Config& config);
 
 // Noexcept path: decompresses into `out`, whose size is the expected block
 // size. No codec exception crosses the boundary (allocation failures become

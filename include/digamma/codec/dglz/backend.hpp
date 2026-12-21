@@ -20,7 +20,6 @@
 
 #include "digamma/codec/dglz/common.hpp"
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/detail/rans/model.hpp"
 
 namespace digamma::codec::dglz {
 
@@ -86,7 +85,9 @@ public:
     [[nodiscard]] virtual const char* name() const noexcept = 0;
 
     // Decodes every frame of the job into `out`, which has exactly
-    // job.total_raw bytes. Never writes outside it.
+    // job.total_raw bytes. Never writes outside it. Implementations must not
+    // throw: the DGLZ decoder guards the call, treats an escaping exception as
+    // a backend failure and redoes the block on the CPU backend.
     [[nodiscard]] virtual RansDecodeOutcome decode(const RansDecodeJob& job,
                                                    std::span<std::byte> out) = 0;
 

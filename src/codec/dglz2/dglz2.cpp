@@ -72,6 +72,10 @@ struct SegmentEntry {
         case rans::Status::kCorrupt:
             return Status::kCorrupt;
         case rans::Status::kInvalid:
+            return Status::kInvalid;
+        case rans::Status::kOutOfMemory:
+            return Status::kOutOfMemory;
+        case rans::Status::kUnsupported:
         default:
             return Status::kInvalid;
     }
@@ -735,10 +739,14 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     TokenStreams streams;
     streams.resize_segments(header.num_segments);
 
-    // First pass over the directory: validate the raw sizes and reserve every
-    // stream. The budget is global, so all eight streams together stay bounded.
+    // First pass over the directory: validate every record (raw sizes, the
+    // global raw budget and each frame size) before anything is reserved. A
+    // corrupt payload must not trigger the reserves below.
+    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
+    std::array<std::uint64_t, kStreamCount> stream_sizes{};
     std::uint64_t raw_budget = 0;
     std::size_t entry_index = 0;
+    std::size_t frame_cursor = cursor;  // first byte after the directory
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
@@ -760,16 +768,32 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             if (raw_budget > max_raw_symbols(expected_size)) {
                 return Status::kInvalid;
             }
+            if (entry.raw_size != 0) {
+                if (entry.comp_size < frame_header) {
+                    return Status::kInvalid;
+                }
+                if (entry.comp_size > payload.size() - frame_cursor) {
+                    return Status::kTruncated;
+                }
+                frame_cursor += entry.comp_size;
+            }
         }
         if (stream_total == 0) {
             // A flagged stream must carry at least one symbol.
             return Status::kInvalid;
         }
-        streams.data[index].reserve(static_cast<std::size_t>(stream_total));
+        stream_sizes[index] = stream_total;
+    }
+    if (frame_cursor != payload.size()) {
+        return Status::kCorrupt;  // bytes after the last frame
+    }
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) != 0) {
+            streams.data[index].reserve(static_cast<std::size_t>(stream_sizes[index]));
+        }
     }
 
     // Second pass: parse and decode the frames in directory order.
-    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
     FrameView frame;
     std::vector<std::byte> segment_data;
     entry_index = 0;
@@ -832,12 +856,17 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     return Status::kOk;
 }
 
-// Rebuilds the block from the entropy-decoded token streams.
-[[nodiscard]] Status reconstruct_impl(const TokenBlock& block, const CodecParams& params,
-                                     std::vector<std::byte>& out) {
+// Rebuilds the block into a fixed output span. Never allocates: the caller
+// already owns the exactly-sized buffer. Returns the same statuses as the
+// vector version.
+[[nodiscard]] Status reconstruct_into_impl(const TokenBlock& block, const CodecParams& params,
+                                           std::span<std::byte> out) noexcept {
     const BlockHeader& header = block.header;
     const TokenStreams& streams = block.streams;
     const std::uint32_t expected_size = header.uncompressed_size;
+    if (out.size() != expected_size) {
+        return Status::kInvalid;
+    }
     const bool rep = (header.flags & kHdrFlagRep) != 0;
 
     // LZ reconstruction with repeat distances; mirrors the parser's MTF rule.
@@ -877,8 +906,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kOk;
     };
 
-    out.clear();
-    out.reserve(expected_size);
     std::uint32_t position = 0;
     while (position < expected_size) {
         std::uint32_t literal_count = 0;
@@ -894,7 +921,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         if (error != StreamReader::Error::kNone) {
             return Status::kCorrupt;
         }
-        out.insert(out.end(), literals.begin(), literals.end());
+        std::copy(literals.begin(), literals.end(), out.begin() + position);
         position += literal_count;
         if (position == expected_size) {
             break;  // the trailing literal run (possibly empty) ended the block
@@ -951,17 +978,15 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             return Status::kCorrupt;
         }
 
-        const std::size_t old_size = out.size();
-        out.resize(old_size + length);
         if (distance >= length) {
-            std::memcpy(out.data() + old_size, out.data() + old_size - distance, length);
+            std::memcpy(out.data() + position, out.data() + position - distance, length);
         } else {
             // Overlapping copy. Seed one period from the preceding bytes, then
             // double the written region: the region is periodic with period
             // `distance`, so copying from its start is always correct and
             // costs O(log(length / distance)) memcpy calls instead of one per
             // byte.
-            std::byte* const destination = out.data() + old_size;
+            std::byte* const destination = out.data() + position;
             std::uint32_t written = std::min(distance, length);
             std::memcpy(destination, destination - distance, written);
             while (written < length) {
@@ -978,6 +1003,13 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kCorrupt;
     }
     return Status::kOk;
+}
+
+// Vector wrapper around reconstruct_into_impl, kept for the Result path.
+[[nodiscard]] Status reconstruct_impl(const TokenBlock& block, const CodecParams& params,
+                                     std::vector<std::byte>& out) {
+    out.assign(block.header.uncompressed_size, std::byte{0});
+    return reconstruct_into_impl(block, params, out);
 }
 
 Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
@@ -1001,7 +1033,7 @@ Result compress(std::span<const std::byte> data, const Config& config) {
     }
 }
 
-CodecParams params_of(const Config& config) {
+CodecParams params_of(const Config& config) noexcept {
     CodecParams params;
     if (!ok(config.validate())) {
         // No silent narrowing: an invalid configuration maps to a parameter
@@ -1058,12 +1090,14 @@ Status reconstruct(const TokenBlock& block, const CodecParams& params, std::vect
 }
 
 Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
-                  const Config& config, std::uint32_t max_block_size) {
+                  const Config& config) {
     const Status config_status = config.validate();
     if (!ok(config_status)) {
         return {config_status, {}};
     }
-    return decompress(payload, expected_size, params_of(config), max_block_size);
+    // The Config overload is driven by the whole configuration: its block
+    // limit must be honoured, not silently replaced by a default argument.
+    return decompress(payload, expected_size, params_of(config), config.max_block_size);
 }
 
 Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
@@ -1072,15 +1106,17 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
         return Status::kInvalid;
     }
     try {
-        const Result result = decompress(payload, static_cast<std::uint32_t>(out.size()), params, max_block_size);
-        if (!result.ok()) {
-            return result.status;
+        // Entropy decoding still builds its token streams, but the block is
+        // reconstructed straight into the caller's buffer: no full-size
+        // intermediate output.
+        TokenBlock block;
+        const Status status =
+            decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
+                                      max_block_size, block);
+        if (!ok(status)) {
+            return status;
         }
-        if (result.bytes.size() != out.size()) {
-            return Status::kCorrupt;
-        }
-        std::copy(result.bytes.begin(), result.bytes.end(), out.begin());
-        return Status::kOk;
+        return reconstruct_into_impl(block, params, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }
@@ -1089,6 +1125,8 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
 Status compress_into(std::span<const std::byte> data, std::span<std::byte> out, std::size_t& written,
                      const Config& config) noexcept {
     try {
+        // The block is compressed exactly once. If `out` is too small the
+        // caller learns the required size through `written` and retries.
         const Result result = compress(data, config);
         if (!result.ok()) {
             return result.status;

@@ -3,7 +3,7 @@
 // DGLZ codec parameters (24 bytes).
 //
 // The parameters describe how a DGLZ block was produced. They are stored in
-// the container's codec table (format::CodecInfo::params, CODS / TOC), not
+// the container's codec table (format::CodecInfo::params inside the TOC), not
 // inside the DGLZ block payload: the payload starts with the 16-byte LzHeader.
 //
 //   offset size field             v1 value / meaning
@@ -54,7 +54,10 @@ struct CodecParams {
     std::uint32_t substream_size = kDefaultSubstreamSize;
     std::uint32_t max_match = kDefaultMaxMatch;
     std::uint32_t window = 0;
-    std::uint32_t reserved = 0;  // on-disk bytes 20..23, always zero
+    // On-disk bytes 20..23. Decode-only: decode_params() fills it (and rejects
+    // a non-zero value); encode_params() rejects a non-zero value because it
+    // is always zero in a block DGLZ produced.
+    std::uint32_t reserved = 0;
 
     // Checks every field against the values DGLZ v1 defines.
     [[nodiscard]] bool valid() const noexcept;
@@ -65,17 +68,19 @@ static_assert(std::is_trivially_copyable_v<CodecParams>);
 static_assert(std::is_standard_layout_v<CodecParams>);
 
 // Serialises the 24-byte parameter block into `out` without throwing:
-// allocation failure is reported as kOutOfMemory.
+// allocation failure is reported as kOutOfMemory and a non-zero `reserved`
+// field (which is decode-only) as kInvalid.
 [[nodiscard]] Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noexcept;
 
 // Legacy convenience wrapper; prefer the noexcept overload above. It returns a
-// bare vector and can throw std::bad_alloc.
+// bare vector and can throw std::bad_alloc, or std::invalid_argument when
+// `reserved` is non-zero.
 [[nodiscard]] std::vector<std::byte> encode_params(const CodecParams& params);
 
 // Parses and validates a parameter block. Returns kTruncated for a short
 // buffer, kUnsupported for an unknown version (checked first) and kInvalid
-// for any other inconsistency (lanes, scale, flags, reserved fields,
-// segment_shift).
+// for any other inconsistency (a buffer longer than 24 bytes, lanes, scale,
+// flags, reserved fields, segment_shift).
 [[nodiscard]] Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept;
 
 }  // namespace digamma::codec::dglz

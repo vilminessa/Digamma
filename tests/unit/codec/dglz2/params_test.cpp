@@ -17,6 +17,22 @@ using digamma::codec::dglz2::encode_params;
 using digamma::codec::dglz2::kCodecParamsSize;
 using digamma::codec::dglz2::Status;
 
+// The on-disk block is normative: every field sits at the documented offset.
+static_assert(offsetof(CodecParams, version) == 0);
+static_assert(offsetof(CodecParams, lanes) == 1);
+static_assert(offsetof(CodecParams, rans_scale_bits) == 2);
+static_assert(offsetof(CodecParams, flags) == 3);
+static_assert(offsetof(CodecParams, segment_shift) == 4);
+static_assert(offsetof(CodecParams, min_match) == 5);
+static_assert(offsetof(CodecParams, lit_ctx_bits) == 6);
+static_assert(offsetof(CodecParams, rep_count) == 7);
+static_assert(offsetof(CodecParams, substream_size) == 8);
+static_assert(offsetof(CodecParams, max_match) == 12);
+static_assert(offsetof(CodecParams, window) == 16);
+static_assert(offsetof(CodecParams, parse_mode) == 20);
+static_assert(offsetof(CodecParams, dist_mode) == 21);
+static_assert(noexcept(digamma::codec::dglz2::params_of(digamma::codec::dglz2::Config{})));
+
 namespace {
 
 CodecParams decode_ok(std::span<const std::byte> data) {
@@ -83,6 +99,31 @@ TEST(params_short_buffer) {
     std::vector<std::byte> long_blob = encode_params(CodecParams{});
     long_blob.push_back(std::byte{0});
     REQUIRE_EQ(decode_status(long_blob), Status::kInvalid);
+}
+
+TEST(params_golden_non_default_fields) {
+    CodecParams params;
+    params.lanes = 4;
+    params.flags = digamma::codec::dglz2::kFlagLz;  // REP and LIT_CTX off
+    params.segment_shift = 0;
+    params.lit_ctx_bits = 0;
+    params.rep_count = 0;
+    params.max_match = 1u << 16;
+    params.window = 1u << 20;
+    params.parse_mode = 1;
+    const std::vector<std::byte> encoded = encode_params(params);
+    const std::vector<std::byte> expected{
+        std::byte{0x02}, std::byte{0x04}, std::byte{0x0C}, std::byte{0x01}, std::byte{0x00},
+        std::byte{0x03}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10}, std::byte{0x00},
+        std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
+    REQUIRE(encoded == expected);
+    const CodecParams parsed = decode_ok(encoded);
+    REQUIRE_EQ(parsed.lanes, std::uint8_t{4});
+    REQUIRE_EQ(parsed.segment_shift, std::uint8_t{0});
+    REQUIRE_EQ(parsed.window, std::uint32_t{1u << 20});
+    REQUIRE_EQ(parsed.parse_mode, std::uint8_t{1});
 }
 
 TEST(params_of_maps_the_config) {

@@ -3,7 +3,7 @@
 // DGLZ2 codec parameters (24 bytes).
 //
 // The parameters describe how DGLZ2 blocks are produced. They are stored in
-// the container's codec table (format::CodecInfo::params, CODS / TOC); the
+// the container's codec table (format::CodecInfo::params inside the TOC); the
 // registry entry of DGLZ2 marks them as required, so a DGLZ2 block is only
 // decoded when the table carries them.
 //

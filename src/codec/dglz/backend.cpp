@@ -10,6 +10,7 @@
 
 #include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/codec/rans/codec.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
 
 namespace digamma::codec::dglz {
@@ -24,6 +25,10 @@ namespace {
         case rans::Status::kCorrupt:
             return Status::kCorrupt;
         case rans::Status::kInvalid:
+            return Status::kInvalid;
+        case rans::Status::kOutOfMemory:
+            return Status::kOutOfMemory;
+        case rans::Status::kUnsupported:
         default:
             return Status::kInvalid;
     }

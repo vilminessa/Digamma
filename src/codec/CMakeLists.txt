@@ -1,5 +1,12 @@
 # Compression layer. LZ parsing, rANS entropy coding and their DGLZ assembly
 # live in their own subdirectories so they can be developed in parallel.
+
+# Adding Digamma to the same build tree twice would fail on the duplicate
+# targets below; the alias is the marker that this tree is already built.
+if(TARGET Digamma::codec)
+    return()
+endif()
+
 add_subdirectory(lz)
 add_subdirectory(rans)
 add_subdirectory(dglz)
@@ -13,10 +20,17 @@ add_library(digamma_codec STATIC
     $<TARGET_OBJECTS:digamma_codec_rans>
     $<TARGET_OBJECTS:digamma_codec_dglz>
     $<TARGET_OBJECTS:digamma_codec_dglz2>)
+# GNUInstallDirs is only included when Digamma installs (or is top-level), so
+# the install interface falls back to the conventional "include" directory.
+if(CMAKE_INSTALL_INCLUDEDIR)
+    set(DIGAMMA_CODEC_INSTALL_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else()
+    set(DIGAMMA_CODEC_INSTALL_INCLUDEDIR "include")
+endif()
 target_include_directories(digamma_codec PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<BUILD_INTERFACE:${DIGAMMA_GENERATED_DIR}>"
-    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+    "$<INSTALL_INTERFACE:${DIGAMMA_CODEC_INSTALL_INCLUDEDIR}>")
 target_compile_features(digamma_codec PUBLIC cxx_std_20)
 
 # Exported as Digamma::codec; the alias makes the same name usable when

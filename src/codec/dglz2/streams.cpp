@@ -57,7 +57,9 @@ std::optional<BlockHeader> decode_block_header(std::span<const std::byte> data) 
 }
 
 std::uint32_t num_segments(std::uint32_t uncompressed_size, std::uint8_t segment_shift) noexcept {
-    if (segment_shift == 0) {
+    if (segment_shift == 0 || segment_shift >= 32) {
+        // 0 means one segment; shifts >= 32 are not part of the format and are
+        // rejected by the header parser. The guard keeps the shift defined.
         return 1;
     }
     const std::uint64_t segment_size = 1ull << segment_shift;
@@ -66,7 +68,7 @@ std::uint32_t num_segments(std::uint32_t uncompressed_size, std::uint8_t segment
 }
 
 std::uint32_t segment_of(std::uint32_t position, std::uint8_t segment_shift) noexcept {
-    if (segment_shift == 0) {
+    if (segment_shift == 0 || segment_shift >= 32) {
         return 0;
     }
     return position >> segment_shift;

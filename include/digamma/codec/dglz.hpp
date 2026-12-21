@@ -27,8 +27,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "digamma/codec/dglz/dglz.hpp"
@@ -185,7 +187,12 @@ inline const std::array<CodecEntry, 3>& codec_table() {
             if (payload.size() != out.size()) {
                 return Status::kInvalid;
             }
-            std::copy(payload.begin(), payload.end(), out.begin());
+            // STORE is an identity codec: the caller's buffer may overlap the
+            // payload, so use memmove semantics (guarded: memmove with a null
+            // pointer and zero bytes is formally not allowed).
+            if (!payload.empty()) {
+                std::memmove(out.data(), payload.data(), payload.size());
+            }
             return Status::kOk;
         case kCodecDglz:
             return dglz::decompress_into(payload, out);
@@ -205,7 +212,12 @@ inline const std::array<CodecEntry, 3>& codec_table() {
             if (written > out.size()) {
                 return Status::kInvalid;
             }
-            std::copy(data.begin(), data.end(), out.begin());
+            // STORE is an identity codec: the caller's buffer may overlap the
+            // input, so use memmove semantics (guarded: memmove with a null
+            // pointer and zero bytes is formally not allowed).
+            if (!data.empty()) {
+                std::memmove(out.data(), data.data(), data.size());
+            }
             return Status::kOk;
         case kCodecDglz: {
             dglz::Config config;

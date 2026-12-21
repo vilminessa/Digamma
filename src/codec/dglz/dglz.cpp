@@ -90,20 +90,6 @@ struct SegmentEntry {
     return Status::kOk;
 }
 
-[[nodiscard]] Status from_rans_status(rans::Status status) noexcept {
-    switch (status) {
-        case rans::Status::kOk:
-            return Status::kOk;
-        case rans::Status::kTruncated:
-            return Status::kTruncated;
-        case rans::Status::kCorrupt:
-            return Status::kCorrupt;
-        case rans::Status::kInvalid:
-        default:
-            return Status::kInvalid;
-    }
-}
-
 [[nodiscard]] Status from_lz_error(LzError error) noexcept {
     switch (error) {
         case LzError::kNone:
@@ -278,11 +264,14 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     LzStreams streams;
     streams.resize_segments(header.num_segments);
 
-    // First pass over the directory: validate the raw sizes and reserve every
-    // stream. The budget is global, so all six streams together stay bounded.
+    // First pass over the directory: validate every record (raw sizes, the
+    // global raw budget and each frame size) before anything is reserved. A
+    // corrupt payload must not trigger the reserves below.
+    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
     std::array<std::uint64_t, kStreamCount> stream_sizes{};
     std::uint64_t raw_budget = 0;
     std::size_t entry_index = 0;
+    std::size_t frame_cursor = cursor;  // first byte after the directory
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
@@ -304,19 +293,34 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             if (raw_budget > max_raw_symbols(expected_size)) {
                 return Status::kInvalid;
             }
+            if (entry.raw_size != 0) {
+                if (entry.comp_size < frame_header) {
+                    return Status::kInvalid;
+                }
+                if (entry.comp_size > payload.size() - frame_cursor) {
+                    return Status::kTruncated;
+                }
+                frame_cursor += entry.comp_size;
+            }
         }
         if (stream_total == 0) {
             // A flagged stream must carry at least one symbol.
             return Status::kInvalid;
         }
         stream_sizes[index] = stream_total;
-        streams.data[index].reserve(static_cast<std::size_t>(stream_total));
+    }
+    if (frame_cursor != payload.size()) {
+        return Status::kCorrupt;  // bytes after the last frame
+    }
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) != 0) {
+            streams.data[index].reserve(static_cast<std::size_t>(stream_sizes[index]));
+        }
     }
 
     // Second pass: build the backend job. The streams are laid out one after
     // another in one block buffer, so every frame has a fixed output offset.
     // Each frame is already cross-checked with its directory record.
-    const std::size_t frame_header = 4 + 8 * static_cast<std::size_t>(lanes);
     std::vector<RansFrameJob> frames;
     frames.reserve(entry_count);
     std::uint64_t total_raw = 0;
@@ -367,7 +371,15 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     bool accelerated = rans_backend != nullptr && payload.size() >= min_accel_payload &&
                        total_raw >= min_accel_raw;
     if (accelerated) {
-        outcome = rans_backend->decode(job, token_span);
+        try {
+            outcome = rans_backend->decode(job, token_span);
+        } catch (...) {
+            // The backend contract (backend.hpp) says decode() must not throw.
+            // If an implementation breaks it, treat that as a backend failure
+            // and redo the block on the CPU instead of letting the exception
+            // escape through this supposedly non-throwing seam.
+            outcome = RansDecodeOutcome{RansBackendError::kDeviceError, Status::kOk};
+        }
         if (outcome.error != RansBackendError::kOk) {
             // Declined or failed: redo the block on the CPU. A data error
             // (kOk with a bad status) is never retried.
@@ -507,24 +519,28 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
     if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
         return Status::kInvalid;
     }
-    try {
-        const Result result = decompress(payload, static_cast<std::uint32_t>(out.size()), config);
-        if (!result.ok()) {
-            return result.status;
-        }
-        if (result.bytes.size() != out.size()) {
-            return Status::kCorrupt;
-        }
-        std::copy(result.bytes.begin(), result.bytes.end(), out.begin());
-        return Status::kOk;
-    } catch (const std::bad_alloc&) {
-        return Status::kOutOfMemory;
+    const Status config_status = config.validate();
+    if (!ok(config_status)) {
+        return config_status;
     }
+    // Entropy decoding still builds its token streams, but the block itself is
+    // reconstructed straight into the caller's buffer: no full-size
+    // intermediate output.
+    TokenBlock block;
+    const Status status =
+        decode_token_streams(payload, static_cast<std::uint32_t>(out.size()), config, block);
+    if (!ok(status)) {
+        return status;
+    }
+    return from_lz_error(lz::decode_from_streams_into(
+        block.streams, block.header, lz::DecodeOptions{config.max_window}, out));
 }
 
 Status compress_into(std::span<const std::byte> data, std::span<std::byte> out, std::size_t& written,
                      const Config& config) noexcept {
     try {
+        // The block is compressed exactly once. If `out` is too small the
+        // caller learns the required size through `written` and retries.
         const Result result = compress(data, config);
         if (!result.ok()) {
             return result.status;
@@ -538,6 +554,54 @@ Status compress_into(std::span<const std::byte> data, std::span<std::byte> out, 
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }
+}
+
+Status reconstruct(const TokenBlock& block, std::vector<std::byte>& out) {
+    try {
+        out = lz::decode_from_streams(block.streams, block.header);
+        return Status::kOk;
+    } catch (const LzException& error) {
+        return from_lz_error(error.error());
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+CodecParams params_of(const Config& config) noexcept {
+    CodecParams params;
+    if (!ok(config.validate())) {
+        // No silent narrowing: an invalid configuration maps to a parameter
+        // block that decode_params() rejects (lanes 0 is never valid).
+        params.lanes = 0;
+        return params;
+    }
+    params.version = kCodecParamsVersion;
+    params.lanes = static_cast<std::uint8_t>(config.lanes);  // validated 1..32
+    params.flags = kFlagLz;
+    params.segment_shift = config.segment_shift;
+    params.min_match = kMinMatch;
+    params.substream_size = kDefaultSubstreamSize;
+    params.max_match = kDefaultMaxMatch;
+    params.window = config.max_window == lz::kMaxWindow ? 0u : config.max_window;
+    return params;
+}
+
+Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                  const CodecParams& params, std::uint32_t max_block_size) {
+    if (params.version != kCodecParamsVersion) {
+        // Same error domain as decode_params(): an unknown version belongs to
+        // a later format and is a feature, not corruption.
+        return {Status::kUnsupported, {}};
+    }
+    if (!params.valid()) {
+        return {Status::kInvalid, {}};
+    }
+    Config config;
+    config.lanes = params.lanes;
+    config.segment_shift = params.segment_shift;
+    config.max_window = params.window == 0 ? lz::kMaxWindow : params.window;
+    config.max_block_size = max_block_size;
+    return decompress(payload, expected_size, config);
 }
 
 }  // namespace digamma::codec::dglz

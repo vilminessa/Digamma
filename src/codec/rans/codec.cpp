@@ -8,6 +8,7 @@
 #include <span>
 #include <vector>
 
+#include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/reciprocal.hpp"
 
 namespace digamma::codec::rans {

@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "digamma/codec/status.hpp"
 
@@ -25,8 +26,9 @@ inline constexpr std::uint32_t kLowerBound = std::uint32_t{1} << kLowerBoundBits
 inline constexpr std::uint32_t kMaxLanes = 32;
 inline constexpr std::uint32_t kDefaultLanes = 8;
 
-// The codec-wide error domain (digamma/codec/status.hpp): rANS only uses
-// kOk, kInvalid, kTruncated and kCorrupt.
+// The codec-wide error domain (digamma/codec/status.hpp). The rANS layer
+// reports kOk, kInvalid, kTruncated, kCorrupt and kOutOfMemory (an allocation
+// failed); kUnsupported is not produced here.
 using Status = codec::Status;
 using codec::ok;
 
@@ -62,6 +64,15 @@ inline constexpr CoderParams kDefaultParams{};
 struct FrequencyTable {
     std::array<std::uint16_t, kSymbols> freq{};
     std::array<std::uint16_t, kSymbols> cum{};
+};
+
+// The decoder table is indexed by (state & (M - 1)) and has exactly M slots.
+// Every slot is packed into one u32: symbol << 24 | (freq - 1) << scale_bits
+// | cum. freq - 1 keeps the degenerate freq = M = 4096 inside 12 bits, so the
+// table is 16 KiB for the production scale. Packing needs 2 * scale_bits <= 24.
+// It is part of the public rANS API because decode() takes it by reference.
+struct DecodeTable {
+    std::vector<std::uint32_t> entries;
 };
 
 }  // namespace digamma::codec::rans

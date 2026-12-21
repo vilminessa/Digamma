@@ -11,6 +11,7 @@ namespace {
 
 using digamma::codec::lz::Config;
 using digamma::codec::lz::decode_from_streams;
+using digamma::codec::lz::decode_from_streams_into;
 using digamma::codec::lz::decode_header;
 using digamma::codec::lz::decode_uleb128;
 using digamma::codec::lz::DecodeOptions;
@@ -249,6 +250,34 @@ TEST(decode_rejects_invalid_window_option) {
     options.max_window = kMaxWindow + 1;
     REQUIRE(lz_test::throws_invalid_argument(
         [&] { (void)decode_from_streams(streams, lz_test::make_header(0), options); }));
+}
+
+TEST(decode_into_matches_decode_from_streams) {
+    const LzStreams streams = lz_test::make_streams({0x61, 0x62, 0x63, 0x64}, {4}, {1}, {3}, {0}, {0});
+    const LzHeader header = lz_test::make_header(8);
+    std::vector<std::byte> out(header.uncompressed_size);
+    REQUIRE_EQ(decode_from_streams_into(streams, header, {}, out), LzError::kNone);
+    REQUIRE(out == decode_from_streams(streams, header));
+}
+
+TEST(decode_into_rejects_wrong_output_size) {
+    const LzStreams streams = lz_test::make_streams({0x61}, {1}, {}, {}, {}, {});
+    const LzHeader header = lz_test::make_header(2);
+    for (const std::size_t size : {std::size_t{0}, std::size_t{1}, std::size_t{3}}) {
+        std::vector<std::byte> out(size);
+        REQUIRE_EQ(decode_from_streams_into(streams, header, {}, out), LzError::kSizeMismatch);
+    }
+}
+
+TEST(decode_into_rejects_invalid_window_option) {
+    const LzStreams streams = lz_test::make_streams({}, {}, {}, {}, {}, {});
+    const LzHeader header = lz_test::make_header(0);
+    std::vector<std::byte> out;
+    DecodeOptions options;
+    options.max_window = 0;
+    REQUIRE_EQ(decode_from_streams_into(streams, header, options, out), LzError::kInvalidValue);
+    options.max_window = kMaxWindow + 1;
+    REQUIRE_EQ(decode_from_streams_into(streams, header, options, out), LzError::kInvalidValue);
 }
 
 TEST(max_window_limits_match_distance) {

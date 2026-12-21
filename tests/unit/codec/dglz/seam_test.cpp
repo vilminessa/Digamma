@@ -58,6 +58,29 @@ TEST(seam_streams_rebuild_input) {
     check_seam(text_bytes(70000), 8);
 }
 
+TEST(seam_reconstruct_matches_decode_from_streams) {
+    // reconstruct() is the status-returning wrapper of the LZ stage: it must
+    // agree with decode_from_streams on a valid block and map format errors.
+    const std::vector<std::byte> data = mixed_bytes();
+    const Config config;
+    const std::vector<std::byte> payload = compress_ok(data, config);
+
+    TokenBlock block;
+    REQUIRE_EQ(decode_token_streams(payload, static_cast<std::uint32_t>(data.size()), config, block),
+               Status::kOk);
+    std::vector<std::byte> rebuilt;
+    REQUIRE_EQ(digamma::codec::dglz::reconstruct(block, rebuilt), Status::kOk);
+    REQUIRE_EQ(rebuilt, decode_from_streams(block.streams, block.header));
+    REQUIRE(rebuilt == data);
+
+    // A token stream shorter than its tokens claim is a truncated payload,
+    // reported as a status instead of an exception.
+    TokenBlock broken = block;
+    broken.streams.stream(StreamIndex::kLit).pop_back();
+    std::vector<std::byte> ignored;
+    REQUIRE_EQ(digamma::codec::dglz::reconstruct(broken, ignored), Status::kTruncated);
+}
+
 TEST(seam_directory_matches_decoded_streams) {
     const std::vector<std::byte> data = text_bytes(150000);
     const Config config;

@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/detail/rans/model.hpp"
 
 namespace digamma::codec::rans {
 

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <new>
+#include <stdexcept>
 
 #include "digamma/codec/detail/byte_io.hpp"
 
@@ -64,6 +65,12 @@ bool CodecParams::valid() const noexcept {
 }
 
 Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noexcept {
+    if (params.reserved != 0) {
+        // `reserved` mirrors on-disk bytes 20..23 and is decode-only: it is
+        // always zero in a block the codec produced, so encoding a non-zero
+        // value would silently lose it.
+        return Status::kInvalid;
+    }
     try {
         out.assign(kCodecParamsSize, std::byte{0});
     } catch (const std::bad_alloc&) {
@@ -74,6 +81,9 @@ Status encode_params(const CodecParams& params, std::vector<std::byte>& out) noe
 }
 
 std::vector<std::byte> encode_params(const CodecParams& params) {
+    if (params.reserved != 0) {
+        throw std::invalid_argument("DGLZ parameter block: reserved must be zero");
+    }
     std::vector<std::byte> out(kCodecParamsSize);
     write_params(params, out.data());
     return out;
@@ -82,6 +92,10 @@ std::vector<std::byte> encode_params(const CodecParams& params) {
 Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept {
     if (data.size() < kCodecParamsSize) {
         return Status::kTruncated;
+    }
+    if (data.size() > kCodecParamsSize) {
+        // v1 is exactly 24 bytes; a longer blob is not silently accepted.
+        return Status::kInvalid;
     }
 
     CodecParams parsed;
