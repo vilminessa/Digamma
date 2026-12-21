@@ -375,6 +375,25 @@ TEST(decode_speed_report) {
             measure(label.c_str(), config);
         }
     }
+
+    // Same measurement on a binary corpus (text followed by noise), where
+    // match lengths and distances have a different shape. More rounds because
+    // one decode is only a few hundred microseconds.
+    const std::vector<std::byte> binary =
+        dglz2_test::repeat_to(dglz2_test::mixed_bytes(), 1u << 20);
+    const std::uint32_t binary_size = static_cast<std::uint32_t>(binary.size());
+    const Config binary_config;
+    const std::vector<std::byte> binary_payload = compress_ok(binary, binary_config);
+    const auto binary_params = params_of(binary_config);
+    const double binary_ms = best_ms(
+        [&] {
+            const auto decoded = decompress_ok(binary_payload, binary_size, binary_params);
+            (void)decoded;
+        },
+        20);
+    const double binary_mbps = static_cast<double>(binary_size) / (binary_ms * 1000.0);
+    std::cout << "[speed]   " << std::left << std::setw(14) << "v2 binary auto" << std::right << ": "
+              << fixed(binary_ms, 2) << " ms (" << fixed(binary_mbps, 0) << " MB/s)\n";
 }
 
 // Phase split and stream distribution on the three 1 MiB shape corpora:
