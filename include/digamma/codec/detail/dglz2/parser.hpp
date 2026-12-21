@@ -43,11 +43,6 @@ struct ParseOptions {
     std::uint32_t max_match = lz::kMaxMatchEnc;
     bool rep = true;
     bool search_all_reps = false;  // max preset: try rep0..rep3, else rep0 only
-    // Compare candidates by an estimated price instead of length alone: the
-    // literal price comes from a first pass over the block, the match price
-    // from approximate ML/distance/REP prices. Off keeps the length-based
-    // parse byte-identical to the historical one.
-    bool cost_parse = false;
 };
 
 // Splits data into tokens. A literal run of length 0 is emitted between two

@@ -47,12 +47,6 @@ struct Config {
     bool rep = true;
     std::uint8_t lit_ctx_bits = 3;
     bool adaptive = true;
-    // Cost-based lazy parse: candidates are compared by an estimated price
-    // (literal entropy from a first pass, approximate ML/distance/REP prices)
-    // instead of length alone. Applied to blocks up to 16 MiB. Off by default
-    // until the ratio win is proven on the corpus set; the bitstream format is
-    // the same either way.
-    bool cost_parse = false;
 
     // Checks every field this version defines. compress(), decompress() and
     // params_of() reject an invalid configuration.

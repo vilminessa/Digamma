@@ -536,7 +536,6 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
     parse_options.max_match = lz::kMaxMatchEnc;
     parse_options.rep = config.rep;
     parse_options.search_all_reps = config.max;
-    parse_options.cost_parse = config.cost_parse;
 
     const std::vector<Token> tokens = parse(data, parse_options);
     const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
