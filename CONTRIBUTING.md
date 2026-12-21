@@ -9,8 +9,9 @@ review workflow.
   `vcvars64.bat` has been called (e.g. the "x64 Native Tools Command Prompt for
   VS"), plus Ninja.
 - Optional: CUDA 12.x for `DIGAMMA_WITH_CUDA=ON`.
-- Python 3.10+ only for the benchmark harness (`bench/`), which uses the
-  standard library only.
+- Python 3.12+ only for the benchmark harness (`bench/`), which uses the
+  standard library only (3.12 is needed for `tarfile`'s data filter when
+  downloading corpora).
 
 ## Build and test
 

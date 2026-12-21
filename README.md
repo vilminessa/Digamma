@@ -105,6 +105,7 @@ src/codec/lz/      LZ match finder, parser, token streams
 src/codec/rans/    interleaved rANS entropy coder
 src/codec/dglz/    LZ + rANS assembly (DGLZ v1)
 src/codec/dglz2/   second-generation codec (DGLZ2, id 0x11)
+src/codec/stream/  streaming API and batch decoder (R6/R7)
 src/core/          archive pipeline (create/list/extract/test/inspect),
                    codec registry, policies, progress, cancellation, resources
 src/cli/           dgm executable, argument parser, output
@@ -112,7 +113,7 @@ src/cuda/          optional CUDA backend (rANS kernels, resources)
 tests/             unit, round-trip, CLI integration
 tests/fuzz/        decoder fuzz harnesses (DIGAMMA_BUILD_FUZZ)
 bench/             benchmark harness and corpora
-docs/              FORMAT, DGLZ, DGLZ2, RANS, LZ, CLI, ARCHITECTURE, EMBEDDING, ADRs
+docs/              FORMAT, DGLZ, DGLZ2, RANS, LZ, CLI, ARCHITECTURE, EMBEDDING, DATA-TYPES, ADRs
 ```
 
 Every `src/*` subdirectory owns its `CMakeLists.txt` and declares its targets
@@ -129,6 +130,7 @@ needed), so layers can be developed in parallel.
 - [docs/CLI.md](docs/CLI.md) - CLI grammar, options, exit codes, JSON documents
 - [docs/EMBEDDING.md](docs/EMBEDDING.md) - embedding the codec as `Digamma::codec`
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - layers, dependency rules, data flow
+- [docs/DATA-TYPES.md](docs/DATA-TYPES.md) - what data compresses well, weak spots, optimization guidance
 - [docs/adr/](docs/adr) - architecture decision records
 - [bench/README.md](bench/README.md) - benchmark harness
 - [CONTRIBUTING.md](CONTRIBUTING.md) - build/test/style workflow

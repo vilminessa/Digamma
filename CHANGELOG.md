@@ -30,6 +30,12 @@ of the first unreleased version.
   payload, and the DGLZ2 second-generation codec (`0x11`, repeat distances,
   contextual literals). The codec registry lives in `core` and knows STORE
   `0x00`, DGLZ `0x10` and DGLZ2 `0x11`.
+- **codec streams**: `digamma/codec/stream.hpp` in the umbrella header -
+  `CompressStream` and `DecompressStream` (`push`/`flush`/`finish`/`next`,
+  block boundaries found from the payload prefix, `push_block` for STORE,
+  retry when the output buffer is small, sticky fatal errors), `StreamLimits`
+  (16 MiB default block limit plus optional total/payload caps) and the batch
+  decoder (`BatchDecoder`/`decode_batch`) with per-block results.
 - **core**: the archive pipeline - `create_archive`, `list_archive`,
   `extract_archive`, `test_archive_report` / `test_archive`,
   `inspect_archive` - with compression presets, overwrite policies, progress
@@ -47,7 +53,8 @@ of the first unreleased version.
 - **tests**: unit tests per module (util, fs, format, codec lz/rans/dglz/dglz2,
   core, cli, cuda), golden vectors, negative tests, round-trip and CLI
   integration tests. `tests/fuzz` ships decoder fuzz harnesses (libFuzzer, or a
-  replay driver without it), enabled by `DIGAMMA_BUILD_FUZZ`.
+  replay driver without it), enabled by `DIGAMMA_BUILD_FUZZ`. The `stream`
+  fuzz target and the consumer checks cover the streaming and batch API.
 - **bench**: a dependency-free Python benchmark harness with deterministic
   corpora, tool adapters (`dgm`, gzip, zstd), a verification gate
   (compress -> test -> decompress -> SHA-256), robust statistics (median,
@@ -93,7 +100,10 @@ of the first unreleased version.
 - DGLZ v1 parameters are strict: exactly 24 bytes, and the `reserved` field is
   decode-only. DGLZ2 selects its coding features adaptively per block.
 - CMake modules renamed to `DigammaOptions.cmake`, `DigammaWarnings.cmake` and
-  `DigammaCudaSupport.cmake`. Re-adding the same Digamma tree is a no-op
+  `DigammaCudaSupport.cmake`.
+- The benchmark no longer ships a third external archive-tool adapter.
+- Repository hygiene: `.gitignore` covers editor, environment and Python
+  artifacts, and the CI workflow declares `permissions: contents: read`. Re-adding the same Digamma tree is a no-op
   (guarded on `Digamma::codec`), `DIGAMMA_BUILD_FUZZ=ON` without tests warns,
   CUDA cache variables are only set in a top-level build, and
   `THIRD_PARTY_NOTICES.md` ships with the installed package.

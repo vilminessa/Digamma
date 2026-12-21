@@ -58,12 +58,14 @@ metadata needed to decode it. For every block keep:
 | field | type | notes |
 | --- | --- | --- |
 | codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2 (`kCodecStore`, `kCodecDglz`, `kCodecDglz2` in `digamma/codec/dglz.hpp`) |
-| uncompressed size | `std::uint32_t` | required by every decompress entry point |
+| uncompressed size | `std::uint32_t` | required by the block entry points, `push_block` and the batch decoder (the streaming `push` takes it from the payload prefix) |
 | codec params | 24 bytes | `dglz::CodecParams` or `dglz2::CodecParams`, serialised with `encode_params` |
 
 The 24-byte parameter block is **not** inside the payload. It belongs in your
 container's codec table (in `.v6` that is the codec table inside the TOC chunk;
-the standalone `CODX` chunk is not written in v1). DGLZ2's canonical decoder
+the standalone `CODX` chunk is not written in v1). The exact layout is
+normative in [DGLZ.md](DGLZ.md) §3 and [DGLZ2.md](DGLZ2.md) §3, and mirrored by
+`dglz/params.hpp` / `dglz2/params.hpp`. DGLZ2's canonical decoder
 takes a `CodecParams` argument and the codec registry marks DGLZ2 params as
 required, so keep them for every DGLZ2 block. There is also a `Config` overload,
 and the umbrella dispatcher decodes DGLZ2 with default parameters; those are
@@ -85,6 +87,10 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
 - A dispatcher by codec id: `compress`, `decompress`, `compress_into`,
   `decompress_into`, `find_codec`, `codec_name`, and
   `DIGAMMA_CODEC_API_VERSION` (currently 1).
+- `digamma/codec/stream.hpp` - the streaming API and the batch decoder:
+  `CompressStream`, `DecompressStream`, `StreamLimits`, `StreamBlock`,
+  `BatchBlock`, `BatchItemResult`, `BatchDecoder`, `decode_batch` (see
+  "Streaming and batch" below).
 
 The C++ namespace is `digamma::codec` (with `dglz`, `dglz2`, `rans` and `lz`
 sub-namespaces). Each codec has two call shapes:
@@ -146,30 +152,190 @@ APIs that cannot return a status:
   allocate as well.
 
 The umbrella, DGLZ and DGLZ2 `Result`/`Status` entry points convert allocation
-failures to `kOutOfMemory`. `to_string(status)` gives a stable machine-readable
-name and `message(status)` a human-readable line. `Status` is also a
-`std::error_code` enum through its ADL bridge.
+failures to `kOutOfMemory`. The stream and batch entry points
+(`CompressStream`, `DecompressStream`, `BatchDecoder`, `decode_batch`) are
+`noexcept` as well and report allocation failures as `kOutOfMemory`.
+`to_string(status)` gives a stable machine-readable name and `message(status)`
+a human-readable line. `Status` is also a `std::error_code` enum through its
+ADL bridge.
 
 ## Memory, limits and untrusted input
 
-Decompression always takes the expected uncompressed size; the codec never
-guesses it from the payload. `Config::max_block_size` (default 1 GiB,
-`kMaxBlockSize`) bounds one block: `expected_size` must be within it, and every
-size field in the payload is validated against the remaining input before it
-is used. A corrupt payload therefore cannot drive an allocation larger than a
-small multiple of the block size.
+The block entry points always take the expected uncompressed size; the codec
+never guesses it from the payload. `Config::max_block_size` (default 1 GiB,
+`kMaxBlockSize`) bounds one block there: `expected_size` must be within it,
+and every size field in the payload is validated against the remaining input
+before it is used. A corrupt payload therefore cannot drive an allocation
+larger than a small multiple of the block size.
+
+The streaming API has its own `StreamLimits` (see "Streaming and batch"):
+`DecompressStream::push` takes each block's uncompressed size from the payload
+prefix, because a DGLZ/DGLZ2 payload is self-delimiting, so
+`StreamLimits::max_block_size` (default 16 MiB) - not `Config::max_block_size`
+- is what bounds a block there. `max_total_in`, `max_total_out`,
+`max_block_payload` and `expected_total_out` default to `kNoLimit`: set them
+for untrusted streams.
 
 For untrusted payloads:
 
-- pass the exact `expected_size` from your own metadata, not from the payload;
-- keep `max_block_size` as small as your use case allows;
+- keep the applicable `max_block_size` as small as your use case allows (the
+  `Config` one for single blocks, the `StreamLimits` one for streams);
+- pass the exact `expected_size` from your own metadata where the API takes
+  it;
 - prefer `decompress_into` with a buffer of the expected size when you already
   own the memory;
-- treat any non-`kOk` status as a hard failure and discard the block.
+- treat a fatal non-`kOk` status as a hard failure and discard the block or
+  stream. The one non-fatal case is `DecompressStream::next` with a too small
+  buffer (`kInvalid`, `written` = required size): retry with a larger buffer,
+  the stream is intact.
 
 The codec payload carries no checksum of its own. If you need integrity
 against accidental or malicious modification, keep the container's CRC32C (as
 `.v6` does) or your own checksum next to the payload.
+
+## Streaming and batch
+
+`digamma/codec/stream.hpp` (part of the umbrella) adds a streaming API for long
+inputs and a batch decoder for many blocks. Both are `noexcept` and report
+through `Status`.
+
+### Streams
+
+A stream is the concatenation of ordinary, independent block payloads of one
+codec (DGLZ v1 or DGLZ2). Nothing is added between the blocks and the wire
+format of a block does not change: every DGLZ/DGLZ2 payload is self-delimiting,
+so the decoder finds the block boundaries itself. STORE has no self-delimiting
+payload; a STORE block is fed explicitly with `push_block()`. Resource use is
+bounded by one block, not by the stream length.
+
+`CompressStream`:
+
+- Constructors: `(block_size = 4 MiB, limits = {})`, `(const dglz::Config&,
+  block_size, limits)` or `(const dglz2::Config&, block_size, limits)`; the
+  first uses DGLZ v1.
+- `push(data, consumed)` accepts input. A full block is encoded as soon as it
+  is complete: `kOk` with `consumed == 0` (or less than `data.size()`) means a
+  block is ready - drain it with `next()` and push again.
+- `flush()` encodes the current partial block; it is `kInvalid` while a block
+  is still pending.
+- `finish()` is `flush()` plus "no more input": later `push()`/`flush()` calls
+  are rejected. `expected_total_out` is checked here.
+- `next(StreamBlock&)` hands out the pending block (`payload`,
+  `uncompressed_size`). The payload stays valid until the next call that
+  produces a block or until the stream is destroyed.
+- The output is deterministic: it depends only on the input bytes and the
+  configuration, not on how the input was split into `push()` calls.
+
+`DecompressStream`:
+
+- Constructors: `(codec_id, params, limits)` with the 24-byte parameter block
+  (it is parsed; STORE takes an empty span), or the typed
+  `(const dglz::CodecParams&, limits)` /
+  `(const dglz2::CodecParams&, limits)`.
+- `push(data, consumed)` feeds stream bytes; block boundaries come from the
+  payload prefix. `kOk` with `consumed == 0` means a decoded block is pending -
+  drain it with `next()` and push again. An empty span is legal. Not supported
+  for STORE (use `push_block`).
+- `push_block(payload, uncompressed_size)` feeds one already-delimited block.
+  It is required for STORE and also accepted for DGLZ/DGLZ2; it is `kInvalid`
+  while another block is pending.
+- `pending_size()` is the uncompressed size of the pending block (0 when none
+  is pending; an empty pending STORE block also reports 0 and is consumed by
+  `next()` with an empty buffer).
+- `next(out, written)` decodes the pending block. `out.size() <
+  pending_size()` returns `kInvalid` with `written = pending_size()` and leaves
+  the stream untouched, so retry with a larger buffer. Nothing pending
+  returns `kOk` with `written = 0`; otherwise `kOk` with `written =
+  pending_size()`. A decode error is fatal.
+- `finish()` requires the stream to end on a block boundary (`kTruncated` for
+  a partial trailing block), no pending block (`kInvalid`) and
+  `expected_total_out` reached, if set.
+
+Fatal errors are sticky: once one is returned, every later call returns it
+too. The only exception is the `next()` retry with a larger buffer, which
+leaves the stream intact.
+
+### Limits
+
+`StreamLimits` is shared by the streams and the batch decoder:
+
+| field | default | meaning |
+| --- | --- | --- |
+| `max_block_size` | 16 MiB | largest uncompressed size of one block (`u32`, cannot be disabled: 0 rejects every non-empty block); also bounds `CompressStream`'s block size |
+| `max_total_in` | `kNoLimit` | total bytes accepted by `push()`/`push_block()` |
+| `max_total_out` | `kNoLimit` | total bytes produced (decoded or compressed) |
+| `max_block_payload` | `kNoLimit` | largest encoded payload of one block |
+| `expected_total_out` | `kNoLimit` | if set, `finish()` requires exactly this many output bytes |
+
+`kNoLimit` is `UINT64_MAX`. The 16 MiB default of `max_block_size` is
+deliberately smaller than the 1 GiB block-level default: a stream is meant to
+be safe on untrusted input.
+
+### Batch decoding
+
+`decode_batch(blocks, outputs, results, limits = {})` decodes many blocks in
+one call; `BatchDecoder` is the persistent form (its limits are fixed at
+construction, the codec scratch is reused across calls).
+
+- `BatchBlock { codec_id; params; payload; expected_size; }`: `params` is the
+  24-byte parameter block (empty means the codec defaults) and `expected_size`
+  is exact, required for every codec, STORE included.
+- `BatchItemResult { status; written; }`: on success `written` is the number
+  of bytes written, when the output span was too small it is the required
+  size.
+- Mixed codecs and parameters are allowed. A failure of one block never stops
+  the others: every entry of `results` is filled and the returned status is
+  the first non-`kOk` item status (`kOk` if all succeeded).
+- `results` needs one entry per block and `outputs[i]` must hold at least
+  `blocks[i].expected_size` bytes; with fewer result slots than blocks the call
+  returns `kInvalid`, and a block without a matching output span is reported as
+  `kInvalid` for that item.
+
+### Example
+
+```cpp
+#include "digamma/codec/dglz.hpp"
+
+using namespace digamma::codec;
+
+// Compress a long input into a stream of 4 MiB blocks.
+CompressStream encoder(dglz::Config{}, 4u << 20);
+std::vector<std::byte> wire;  // the stream: block payloads back to back
+StreamBlock block;
+for (std::span<const std::byte> rest = input; !rest.empty();) {
+    std::size_t consumed = 0;
+    if (encoder.push(rest, consumed) != Status::kOk) { /* fatal */ }
+    rest = rest.subspan(consumed);
+    while (encoder.next(block)) {
+        wire.insert(wire.end(), block.payload.begin(), block.payload.end());
+    }
+}
+if (encoder.finish() == Status::kOk) {
+    while (encoder.next(block)) {
+        wire.insert(wire.end(), block.payload.begin(), block.payload.end());
+    }
+}
+
+// Decode it again.
+DecompressStream decoder(dglz::CodecParams{});
+std::vector<std::byte> out;
+std::vector<std::byte> buffer(1u << 20);
+for (std::span<const std::byte> rest = wire; !rest.empty();) {
+    std::size_t consumed = 0;
+    if (decoder.push(rest, consumed) != Status::kOk) { /* fatal */ }
+    rest = rest.subspan(consumed);
+    std::size_t written = 0;
+    Status status = decoder.next(buffer, written);
+    if (status == Status::kInvalid && written > buffer.size()) {
+        buffer.resize(written);  // retry: the stream is intact
+        status = decoder.next(buffer, written);
+    }
+    if (status != Status::kOk) { /* fatal */ }
+    out.insert(out.end(), buffer.begin(), buffer.begin() + written);
+}
+if (decoder.finish() != Status::kOk) { /* truncated stream or limit hit */ }
+// out == input when every status above was kOk.
+```
 
 ## Threads
 
@@ -180,6 +346,11 @@ Configuration objects are copied per call. The one exception is
 `digamma/codec/dglz/backend.hpp` - the umbrella header deliberately does not
 include it): an instance keeps metrics and scratch buffers and is **not**
 thread-safe, so give each thread its own or serialise access.
+
+A `CompressStream`, `DecompressStream` or `BatchDecoder` instance keeps its own
+state: one instance drives one stream and must not be used concurrently from
+several threads. Separate instances share no state, so different streams can
+run in parallel.
 
 ## Performance
 
@@ -194,6 +365,9 @@ thread-safe, so give each thread its own or serialise access.
   again).
 - `Config::rans_backend` lets the DGLZ decoder hand the entropy stage to
   another implementation for large blocks; it falls back to the CPU path.
+
+Which data classes the codec handles well, where it is weak and what it does
+not optimize yet is summarised in [DATA-TYPES.md](DATA-TYPES.md).
 
 ## Compatibility
 
@@ -247,9 +421,8 @@ to set `CMAKE_CXX_STANDARD` themselves.
 
 ## Limitations
 
-- No streaming API: one block per call. Splitting input into blocks and
-  reassembling them is the caller's job (the `.v6` container does this for the
-  archiver).
+- A stream is a concatenation of independent blocks: there is no cross-block
+  dictionary or solid compression.
 - The codec stores no metadata: codec id, uncompressed size and params are
   yours to keep (see above).
 - No encryption and no payload checksum.

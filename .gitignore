@@ -20,3 +20,11 @@ compile_commands.json
 .cache/
 .DS_Store
 Thumbs.db
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/

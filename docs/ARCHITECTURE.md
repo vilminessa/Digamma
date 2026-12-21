@@ -41,6 +41,7 @@ extension points are. The normative format and codec rules live in
 | codec/rans | `src/codec/rans`, `include/digamma/codec/rans`, `include/digamma/codec/detail/rans` | rANS entropy coder: frequency normalisation, reciprocal, interleaved lanes, frame serialisation. `rans/common.hpp` and `rans/codec.hpp` are public; the model and serialisation live in `detail/rans`. |
 | codec/dglz | `src/codec/dglz`, `include/digamma/codec/dglz` | Assembles LZ + rANS into the DGLZ block payload (`docs/DGLZ.md`). Its `compress_with`/`decompress_with` is a local two-id switch (`0x00`, `0x10`) used by codec-level tests - not the container registry. |
 | codec/dglz2 | `src/codec/dglz2`, `include/digamma/codec/dglz2` | Second-generation codec (`docs/DGLZ2.md`): REP distances, LIT contexts, adaptive feature selection, params v2. |
+| codec/stream | `src/codec/stream`, `include/digamma/codec/stream.hpp`, `include/digamma/codec/detail/stream` | Streaming API over the block codecs (`CompressStream`, `DecompressStream`) and the batch decoder (`BatchDecoder`, `decode_batch`); the block-prefix scanner lives in `detail/stream`. |
 | format | `src/format`, `include/digamma/format` | `.v6` structures: FileHeader, Footer, chunks, TOC, BLKX, block headers, serialisation, reader/writer primitives, format errors. `format::ByteSource` (span and file sources) is the random-access input shared with the core reader. |
 | core | `src/core`, `include/digamma/core` | The archive pipeline: create, list, extract, test, inspect; the container codec registry (`codec_registry.cpp`); compression/overwrite policies; progress and cancellation; resource limits. |
 | cli | `src/cli` | `dgm`: argument grammar, semantic validation, command dispatch, text/JSON output, error mapping, exit codes. |
@@ -53,6 +54,9 @@ The list above is a partial order; a layer may only use layers below it:
 * `codec/lz` and `codec/rans` are self-contained; `codec/dglz` uses both.
   `codec/dglz2` shares `lz` constants and uses `rans`, but has its own match
   finder, parser and token streams.
+* `codec/stream` uses `codec/dglz` and `codec/dglz2` (their block entry points);
+  it adds no format of its own, a stream is a concatenation of ordinary block
+  payloads.
 * `format` uses `util` (byte IO, varint, CRC32C). It does **not** know about
   `core` or `cli`.
 * `core` uses `format`, `codec/dglz`, `codec/dglz2`, `fs` and `util`. It is
@@ -71,10 +75,10 @@ Public API lives under `include/digamma/`:
 
 * `include/digamma/util/`, `fs/`, `format/`, `codec/...`, `core/` - one
   directory per layer, included as `#include "digamma/<layer>/<header>.hpp"`.
-* `include/digamma/codec/detail/` - internal codec headers (LZ, rANS, DGLZ and
-  DGLZ2 internals). They are installed because public codec headers include
-  them, but they are not API: anything under `detail/` may change without
-  notice.
+* `include/digamma/codec/detail/` - internal codec headers (LZ, rANS, DGLZ,
+  DGLZ2 and stream internals). They are installed because public codec headers
+  include them, but they are not API: anything under `detail/` may change
+  without notice.
 * `include/digamma/status.hpp` - process exit statuses shared by the CLI and
   the library.
 * Generated headers `digamma/version.hpp` and `digamma/config.hpp` are written

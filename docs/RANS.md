@@ -8,7 +8,7 @@
 (внутренние `model.hpp`, `serialize.hpp`, `reciprocal.hpp`), `src/codec/rans`.
 
 Документ нормативен для rANS-слоя. Как таблицы и кадры размещаются внутри
-payload блока, задают спецификации сборки: `docs/DGLZ.md` §5 (DGLZ v1) и
+payload блока, задают спецификации сборки: `docs/DGLZ.md` §6 (DGLZ v1) и
 `docs/DGLZ2.md` §7 (DGLZ2 v2). Спецификация контейнера (`docs/FORMAT.md`)
 нормативна для всего остального.
 

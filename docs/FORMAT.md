@@ -405,7 +405,7 @@ padding) when present, otherwise 0.
 ### 7.5 Solid stream
 
 The concatenation of the uncompressed block payloads in index order is the
-solid stream. Files reference ranges of it through `EXTENTS` (§8.6).
+solid stream. Files reference ranges of it through `EXTENTS` (§8.7).
 
 ### 7.6 BLK / BLKX consistency
 
