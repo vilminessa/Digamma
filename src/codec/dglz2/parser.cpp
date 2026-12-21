@@ -39,11 +39,18 @@ struct Candidate {
     int rep_index = -1;
 };
 
+// A repeated distance is cheaper than a new one: it spends one REP symbol
+// instead of three D bytes plus the REP code. So a rep match of equal length
+// beats a chain match, and rep0 - the cheapest code, with no move-to-front
+// shuffle - is worth one byte of length against a chain match. No price
+// table is involved, only these fixed orderings.
 bool better(const Candidate& candidate, const Candidate& current) {
     if (candidate.length != current.length) {
+        if (candidate.rep_index == 0 && current.rep_index < 0 && candidate.length + 1 == current.length) {
+            return true;
+        }
         return candidate.length > current.length;
     }
-    // Equal length: a repeated distance is cheaper (no D0/D1/D2 bytes).
     return candidate.rep_index >= 0 && current.rep_index < 0;
 }
 
@@ -67,8 +74,20 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
         if (distance == 0 || distance > position || distance > options.max_window) {
             continue;
         }
-        // A rep distance costs no D bytes, so an equal-length rep match still
-        // beats a chain match: allow the comparison to reach the current best.
+        // The MTF state may hold the same distance in several slots (it starts
+        // as {1, 1, 1, 1}): search each distinct distance once.
+        bool duplicate = false;
+        for (std::size_t earlier = 0; earlier < index; ++earlier) {
+            if (reps[earlier] == distance) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        // Allow the comparison to reach the current best: a rep of equal
+        // length wins, and rep0 may give up one byte.
         std::uint32_t best_length = best ? best->length : 0;
         if (best && best->rep_index < 0 && best_length > 0) {
             best_length -= 1;
