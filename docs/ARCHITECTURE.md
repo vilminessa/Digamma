@@ -4,7 +4,9 @@ How the source tree is organised, which layer may use which, and where the
 extension points are. The normative format and codec rules live in
 [FORMAT.md](FORMAT.md), [DGLZ.md](DGLZ.md), [DGLZ2.md](DGLZ2.md) and
 [CLI.md](CLI.md); the reasoning behind the big choices is recorded in
-[adr/](adr/).
+[adr/](adr/). When several branches work on the tree at once,
+[PARALLEL-DEVELOPMENT.md](PARALLEL-DEVELOPMENT.md) defines which files each
+branch owns and how changes are merged.
 
 ## Layers
 

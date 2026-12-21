@@ -99,6 +99,8 @@ of the commit titles.
 ## Pull requests
 
 - One logical change per PR; include tests and documentation updates.
+- When work happens in parallel branches, respect the file ownership and merge
+  rules in [docs/PARALLEL-DEVELOPMENT.md](docs/PARALLEL-DEVELOPMENT.md).
 - Describe what changed and why; link the ADR when there is one.
 - Do not commit generated files, benchmark results or local corpora
   (`bench/corpus/`, `bench/results/`, `bench/tmp/` are gitignored).
