@@ -243,36 +243,6 @@ template <std::uint32_t CtxBits>
     return Status::kOk;
 }
 
-// One LIT encoder step: the context is the high bits of the previous input
-// byte, so a round can read it from the span without any decoded state.
-[[nodiscard]] DIGAMMA_LIT_HOT bool encode_lit_step(
-    std::uint32_t& state, rans::LaneBuffer& buffer, const LitModel& model,
-    const std::array<rans::EncodeModel, kMaxContexts>& encode_models,
-    std::span<const std::byte> symbols, std::size_t index) {
-    const std::uint8_t symbol = symbol_at(symbols, index);
-    const std::uint8_t context =
-        index == 0 ? std::uint8_t{0} : context_of(symbol_at(symbols, index - 1), model.ctx_bits);
-    if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
-        return false;
-    }
-    return rans::encode_step(state, encode_models[context], symbol, buffer);
-}
-
-// One full round of lanes for the LIT encoder, fully unrolled: the round
-// starts on lane Lanes-1, so the I-th symbol (index-1-I) is on lane Lanes-1-I.
-template <std::uint32_t Lanes, std::size_t Capacity, std::size_t... I>
-[[nodiscard]] DIGAMMA_LIT_HOT bool encode_lit_round(
-    std::array<std::uint32_t, Capacity>& x, std::array<rans::LaneBuffer, Capacity>& buffers,
-    const LitModel& model, const std::array<rans::EncodeModel, kMaxContexts>& encode_models,
-    std::span<const std::byte> symbols, std::size_t index, std::index_sequence<I...>) {
-    static_assert(Capacity >= Lanes);
-    bool ok = true;
-    ((ok = ok & encode_lit_step(x[Lanes - 1 - I], buffers[Lanes - 1 - I], model, encode_models,
-                                symbols, index - 1 - I)),
-     ...);
-    return ok;
-}
-
 #undef DIGAMMA_LIT_HOT
 
 }  // namespace
@@ -300,50 +270,27 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
         buffers[index] = rans::LaneBuffer(out.regions[index]);
     }
 
-    // Local states: the unrolled round below keeps them in registers instead
-    // of reloading them from the output vector on every step.
-    std::array<std::uint32_t, rans::kMaxLanes> x{};
-    for (std::uint32_t index = 0; index < lanes; ++index) {
-        x[index] = params.lower_bound;
-    }
-
     if (count != 0) {
-        std::size_t index = count;
         std::size_t lane = (count - 1) % lanes;
-        if (lanes == rans::kDefaultLanes) {
-            // Finish the partial round first: every unrolled round then
-            // starts on lane kDefaultLanes-1 and covers a whole cycle.
-            std::size_t tail = (lane + 1) % rans::kDefaultLanes;
-            for (; tail > 0; --tail) {
-                --index;
-                if (!encode_lit_step(x[lane], buffers[lane], model, encode_models, symbols,
-                                     index)) {
-                    return Status::kInvalid;
-                }
-                lane = lane == 0 ? lanes - 1 : lane - 1;
-            }
-            while (index >= rans::kDefaultLanes) {
-                if (!encode_lit_round<rans::kDefaultLanes>(
-                        x, buffers, model, encode_models, symbols, index,
-                        std::make_index_sequence<rans::kDefaultLanes>{})) {
-                    return Status::kInvalid;
-                }
-                index -= rans::kDefaultLanes;
-            }
-        }
-        // Tail, or the whole stream for a non-specialised lane count.
-        while (index > 0) {
-            --index;
-            if (!encode_lit_step(x[lane], buffers[lane], model, encode_models, symbols, index)) {
+        for (std::size_t index = count; index-- > 0;) {
+            const std::uint8_t symbol = symbol_at(symbols, index);
+            const std::uint8_t context = index == 0
+                                             ? std::uint8_t{0}
+                                             : context_of(symbol_at(symbols, index - 1), model.ctx_bits);
+            if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
                 return Status::kInvalid;
             }
+            if (!rans::encode_step(out.state[lane], encode_models[context], symbol,
+                                   buffers[lane])) {
+                return Status::kInvalid;  // zero frequency
+            }
+
             lane = lane == 0 ? lanes - 1 : lane - 1;
         }
     }
 
     for (std::uint32_t index = 0; index < lanes; ++index) {
         buffers[index].finish();
-        out.state[index] = x[index];
     }
     return Status::kOk;
 }
