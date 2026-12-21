@@ -23,6 +23,23 @@ digamma_set_warnings(digamma_cuda_rans_test)
 #   compute-sanitizer --tool memcheck build/<preset>/bin/digamma_cuda_rans_test.exe
 add_test(NAME unit.cuda.rans COMMAND digamma_cuda_rans_test)
 
+# The LIT rANS GPU path is checked against the CPU reference in
+# src/codec/dglz2/rans_ctx.cpp; that header is private, so the source dir is on
+# the include path (same pattern as tests/unit/codec/dglz2).
+add_executable(digamma_cuda_rans_lit_test
+    rans_encode_lit_test.cpp
+    rans_decode_lit_test.cpp)
+target_include_directories(digamma_cuda_rans_lit_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/codec/dglz2")
+target_link_libraries(digamma_cuda_rans_lit_test PRIVATE
+    digamma_core
+    digamma_codec_dglz2
+    digamma_codec_rans
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_rans_lit_test)
+
+add_test(NAME unit.cuda.rans_lit COMMAND digamma_cuda_rans_lit_test)
+
 # The DGLZ adapter test uses the codec layer as its reference.
 add_executable(digamma_cuda_dglz_backend_test dglz_backend_test.cpp)
 target_link_libraries(digamma_cuda_dglz_backend_test PRIVATE

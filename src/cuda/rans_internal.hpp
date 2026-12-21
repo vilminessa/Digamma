@@ -76,4 +76,49 @@ struct RansEncodeLaunchArgs {
 // Launches the encode kernel. Returns the CUDA status of the launch.
 [[nodiscard]] cudaError_t rans_encode_launch(const RansEncodeLaunchArgs& args);
 
+// Context-modelled LIT variants (the DGLZ2 literal stream): the frequency
+// table is chosen per symbol by the previous literal, so the model is a small
+// set of tables instead of one. `freq` holds the tables of the present
+// contexts only, in increasing context order, 256 u16 each.
+struct RansEncodeLitLaunchArgs {
+    const std::uint16_t* freq = nullptr;    // present contexts only, 256 u16 each
+    std::uint8_t ctx_bits = 0;              // 0..3
+    std::uint8_t presence = 0;              // bit c: context c has a table
+    std::uint32_t lanes = 0;                // 1..32
+    const RansBlockDesc* blocks = nullptr;  // device, one per CTA
+    std::uint32_t block_count = 0;
+    const RansEncodeDesc* frames = nullptr; // device, kernel order
+    const std::uint8_t* symbols = nullptr;  // device, concatenated frame symbols
+    std::uint8_t* payload = nullptr;        // device, caller's output slots
+    std::uint32_t* states = nullptr;        // device, lanes per frame
+    std::uint32_t* lengths = nullptr;       // device, lanes per frame
+    std::uint32_t* error = nullptr;         // device, bit 1 = bad context/freq,
+                                           //         bit 2 = pass mismatch,
+                                           //         bit 4 = region mismatch
+    cudaStream_t stream = nullptr;
+    int block_size = 256;                  // threads per CTA: 128/256/512
+};
+
+// Launches the LIT encode kernel. Returns the CUDA status of the launch.
+[[nodiscard]] cudaError_t rans_encode_lit_launch(const RansEncodeLitLaunchArgs& args);
+
+struct RansDecodeLitLaunchArgs {
+    const std::uint16_t* freq = nullptr;    // present contexts only, 256 u16 each
+    std::uint8_t ctx_bits = 0;              // 0..3
+    std::uint8_t presence = 0;              // bit c: context c has a table
+    std::uint32_t lanes = 0;                // 1..32
+    const RansBlockDesc* blocks = nullptr;  // device, one per CTA
+    std::uint32_t block_count = 0;
+    const RansFrameDesc* frames = nullptr;  // device, kernel order
+    const std::uint32_t* header_arena = nullptr;  // device, u32 aligned
+    const std::uint8_t* payload_arena = nullptr;  // device
+    std::uint8_t* output = nullptr;         // device
+    std::uint8_t* statuses = nullptr;       // device, one byte per frame
+    cudaStream_t stream = nullptr;
+    int block_size = 256;                  // threads per CTA: 128/256/512
+};
+
+// Launches the LIT decode kernel. Returns the CUDA status of the launch.
+[[nodiscard]] cudaError_t rans_decode_lit_launch(const RansDecodeLitLaunchArgs& args);
+
 }  // namespace digamma::cuda::detail

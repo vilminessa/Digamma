@@ -13,10 +13,13 @@ set(DIGAMMA_CUDA_SOURCES
     device.cpp
     rans.cpp
     rans_backend.cpp
+    rans_lit.cpp
     resources.cpp
     kernels/checksum.cu
     kernels/rans_decode.cu
-    kernels/rans_encode.cu)
+    kernels/rans_decode_lit.cu
+    kernels/rans_encode.cu
+    kernels/rans_encode_lit.cu)
 
 add_library(digamma_cuda OBJECT ${DIGAMMA_CUDA_SOURCES})
 
