@@ -89,3 +89,6 @@ normative bitstream is `docs/DGLZ2.md`.
   `src/cuda/kernels/rans_decode_lit.cu` / `rans_encode_lit.cu` with the host
   side in `src/cuda/rans_lit.cpp` and `src/cuda/dglz2_backend.cpp`. SLOT
   distances and per-segment tables remain future work.
+- 2026-12-22: `--codec=<store|dglz|dglz2>` is implemented, so the note that
+  `--codec` is parsed but rejected is historical. DGLZ v1 is still the default
+  writer codec.

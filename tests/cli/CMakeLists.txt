@@ -12,6 +12,7 @@ set(DIGAMMA_CLI_TEST_CASES
     add_list_extract
     extract_filters
     overwrite_modes
+    codec_selection
     checksum_mismatch
     unsupported_checksum
     bad_archive

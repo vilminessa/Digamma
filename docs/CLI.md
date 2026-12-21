@@ -95,6 +95,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
+| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
 | `--cpu-fallback` | `--cpu-fallback`, `-cpu-fallback` | allow the CPU fallback (default) |
 | `--gpu-max-memory=SIZE` | `--gpu-max-memory=SIZE`, `-gpu-max-memory=SIZE` | GPU memory limit; K/M/G binary suffix, no suffix = MiB (§4.3) |
@@ -103,7 +104,7 @@ separators listed below. Long names may be written with **one or two dashes**
 Repetition rules:
 
 * Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
-  `--device`, `--gpu-max-memory`, `-p`) keep the **last** value.
+  `--device`, `--gpu-max-memory`, `--codec`, `-p`) keep the **last** value.
 * `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
   including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
@@ -125,7 +126,6 @@ and exit code 3 instead of silently ignoring them:
 | Switch | Message |
 |--------|---------|
 | `-p`, `--password` | `password support not implemented yet` |
-| `--codec=NAME` | `option '--codec' is not supported yet` |
 | `-so` | `option '-so' is not supported yet` |
 | `-si` | `option '-si' is not supported yet` |
 | `--dry-run` | `option '--dry-run' is not supported yet` |
@@ -179,6 +179,29 @@ Requested resources are validated and shown by `dgm i` (text and
 `dgm.info/1` JSON), and are passed to the core operation options
 (`AddOptions`, `ExtractOptions`, `TestOptions`) for the resource layer to
 resolve.
+
+### 4.4 Codec selection
+
+`--codec=NAME` selects the block codec for `add`:
+
+| `NAME` | Id | Meaning |
+|--------|----|---------|
+| absent | `0x10` | DGLZ v1 (default; behaviour unchanged) |
+| `store` | `0x00` | store blocks uncompressed |
+| `dglz` | `0x10` | DGLZ v1 |
+| `dglz2` | `0x11` | DGLZ2 |
+
+`--codec=store` (like `-mx=0`) never compresses: every block is STORE and the
+TOC codec table stays empty, because STORE is implicit. With any other codec a
+block that does not get strictly smaller is still stored. DGLZ2 requires a TOC
+codec table entry, so an archive with DGLZ2 blocks carries its parameter block
+(visible in `dgm i`). The option is accepted by `a` only; another command
+rejects it with `option '--codec' is not supported by command '<name>'`.
+
+An unknown name, or a codec that is not registered in this build, is a usage
+error (exit 3):
+`unknown codec 'lzma' (expected store, dglz or dglz2)` or
+`codec 'dglz2' is not available in this build`.
 
 ---
 

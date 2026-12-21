@@ -671,7 +671,7 @@ void print_help(std::ostream& out) {
     out << "  --progress=MODE   auto, bar, plain, none or json\n";
     out << "  -bd               disable progress (same as --progress=none)\n";
     out << "  --dry-run         show what would be done (not supported yet)\n";
-    out << "  --codec=NAME      select a compression codec (not supported yet)\n";
+    out << "  --codec=NAME      compression codec for add: store, dglz or dglz2\n";
     out << "  -p[PASS]          set a password (not supported yet)\n";
     out << "  --password[=PASS] set a password (not supported yet)\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";

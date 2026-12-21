@@ -89,6 +89,11 @@ of the first unreleased version.
   CPU reference and a CUDA implementation.
 - **GPU selection in the CLI**: `--device`, `--cpu-fallback` /
   `--no-cpu-fallback`, `--gpu-max-memory`, and resource reporting in `dgm i`.
+- **codec selection in the CLI**: `dgm a --codec=<store|dglz|dglz2>` picks the
+  block codec (default DGLZ v1, so existing behaviour is unchanged) and
+  `AddOptions` carries the codec id to the writer. Unknown or unavailable
+  codecs are usage errors; the TOC codec table gets real DGLZ2 parameters from
+  the encoder configuration.
 - **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
   code 2).
 - **fs**: a saturating FILETIME/Unix-ns conversion helper

@@ -85,6 +85,28 @@ TEST(exclude_pattern) {
     REQUIRE_EQ(result.args.options.excludes.front(), std::string("*.tmp"));
 }
 
+TEST(codec_option) {
+    const ParseResult result = parse_args({"dgm", "a", "--codec=dglz2", "archive.v6", "file.txt"});
+    REQUIRE(result.ok());
+    REQUIRE(result.args.options.codec.has_value());
+    REQUIRE_EQ(result.args.options.codec.value(), std::string("dglz2"));
+
+    // Long names also work with a single dash.
+    const ParseResult alias = parse_args({"dgm", "a", "-codec=store", "archive.v6", "file.txt"});
+    REQUIRE(alias.ok());
+    REQUIRE_EQ(alias.args.options.codec.value(), std::string("store"));
+}
+
+TEST(codec_option_requires_a_name) {
+    const ParseResult empty = parse_args({"dgm", "a", "--codec=", "archive.v6", "file.txt"});
+    REQUIRE(!empty.ok());
+    REQUIRE_EQ(empty.error, ParseError::kInvalidValue);
+
+    const ParseResult missing = parse_args({"dgm", "a", "--codec", "archive.v6", "file.txt"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
 TEST(operands_after_command) {
     const ParseResult result = parse_args({"dgm", "a", "archive.v6", "file.txt"});
     REQUIRE(result.ok());

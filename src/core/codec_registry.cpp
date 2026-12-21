@@ -2,13 +2,16 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "digamma/codec/dglz/dglz.hpp"
 #include "digamma/codec/dglz/params.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
+#include "digamma/core/writer.hpp"
 #include "digamma/format/constants.hpp"
 #include "error_map.hpp"
 
@@ -145,8 +148,11 @@ Status dglz2_compress(std::span<const std::byte> data, bool max_preset,
 }
 
 Status dglz2_encode_params(std::vector<std::byte>& out) {
-    return codec_status(codec::dglz2::encode_params(codec::dglz2::CodecParams{}, out),
-                        "DGLZ2 parameters");
+    // Derived from the default encoder configuration through params_of(), the
+    // same mapping the decoder uses, instead of a hand-written parameter block.
+    return codec_status(
+        codec::dglz2::encode_params(codec::dglz2::params_of(codec::dglz2::Config{}), out),
+        "DGLZ2 parameters");
 }
 
 // --- Registry -------------------------------------------------------------
@@ -175,6 +181,15 @@ const std::vector<std::byte>* CodecTable::find(std::uint16_t id) const noexcept 
 const CodecEntry* find_codec(std::uint16_t id) noexcept {
     for (const CodecEntry& codec : kCodecs) {
         if (codec.id == id) {
+            return &codec;
+        }
+    }
+    return nullptr;
+}
+
+const CodecEntry* find_codec_by_name(std::string_view name) noexcept {
+    for (const CodecEntry& codec : kCodecs) {
+        if (name == codec.name) {
             return &codec;
         }
     }
@@ -214,3 +229,24 @@ Status decompress_codec(std::uint16_t codec_id, std::span<const std::byte> paylo
 }
 
 }  // namespace digamma::core::detail
+
+namespace digamma::core {
+
+std::optional<std::uint16_t> codec_id_by_name(std::string_view name) noexcept {
+    const detail::CodecEntry* codec = detail::find_codec_by_name(name);
+    if (codec == nullptr) {
+        return std::nullopt;
+    }
+    return codec->id;
+}
+
+bool codec_available_for_writing(std::uint16_t id) noexcept {
+    const detail::CodecEntry* codec = detail::find_codec(id);
+    if (codec == nullptr) {
+        return false;
+    }
+    // STORE needs no compressor: the writer copies the payload as-is.
+    return id == format::kCodecStore || codec->compress != nullptr;
+}
+
+}  // namespace digamma::core

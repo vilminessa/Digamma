@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "digamma/core/errors.hpp"
@@ -89,6 +90,10 @@ struct CodecEntry {
 
 // nullptr for codec ids this build does not know.
 [[nodiscard]] const CodecEntry* find_codec(std::uint16_t id) noexcept;
+
+// nullptr for codec names this build does not know. Used by the CLI's
+// --codec option to map a name to an id.
+[[nodiscard]] const CodecEntry* find_codec_by_name(std::string_view name) noexcept;
 
 // The codec the Compression policy uses when writing blocks (DGLZ today).
 [[nodiscard]] const CodecEntry* default_compression_codec() noexcept;

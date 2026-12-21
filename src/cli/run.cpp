@@ -63,7 +63,7 @@ struct CommandCapabilities {
 // with an explicit "not supported yet" error instead of being ignored.
 constexpr CommandCapabilities kCapabilities[] = {
     // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry   strict
-    {CommandKind::kAdd, "add", true, false, false, false, true, false, false, false, false, false},
+    {CommandKind::kAdd, "add", true, false, false, true, true, false, false, false, false, false},
     {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false, true},
     {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false, true},
     {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false, false},
@@ -626,6 +626,10 @@ ExitCode run_add(const ParsedArgs& args, Session& session) {
 
     core::AddOptions options;
     options.compression = compression_from_level(args.options.level);
+    if (args.options.codec.has_value()) {
+        // validate() resolved and checked the name already.
+        options.codec = core::codec_id_by_name(*args.options.codec);
+    }
     options.threads = thread_count(args.options);
 
     ProgressPrinter progress(session.progress, args.command, session.err);
@@ -998,8 +1002,21 @@ ValidationResult validate(const ParsedArgs& args) {
     if (options.password.has_value() && !capabilities->supports_password) {
         return make_validation_error(ParseError::kInvalidValue, "password support not implemented yet");
     }
-    if (options.codec.has_value() && !capabilities->supports_codec) {
-        return make_validation_error(ParseError::kInvalidValue, "option '--codec' is not supported yet");
+    if (options.codec.has_value()) {
+        if (!capabilities->supports_codec) {
+            return make_validation_error(ParseError::kInvalidValue,
+                                         "option '--codec' is not supported by command '" + command + "'");
+        }
+        const std::optional<std::uint16_t> codec_id = core::codec_id_by_name(*options.codec);
+        if (!codec_id.has_value()) {
+            return make_validation_error(ParseError::kInvalidValue,
+                                         "unknown codec '" + *options.codec +
+                                             "' (expected store, dglz or dglz2)");
+        }
+        if (!core::codec_available_for_writing(*codec_id)) {
+            return make_validation_error(ParseError::kInvalidValue,
+                                         "codec '" + *options.codec + "' is not available in this build");
+        }
     }
     if (options.threads.has_value() && !capabilities->supports_threads) {
         return make_validation_error(ParseError::kInvalidValue,

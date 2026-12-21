@@ -175,6 +175,53 @@ elseif(CASE STREQUAL "overwrite_modes")
     endif()
     expect_contains("${err}" "overwrite")
 
+elseif(CASE STREQUAL "codec_selection")
+    # 64 KiB of a repeating pattern: compresses well, so a codec that works is
+    # actually invoked instead of falling back to STORE.
+    string(REPEAT "0123456789abcdef" 4096 payload)
+    file(WRITE "${work}/data.txt" "${payload}")
+
+    # Default: DGLZ v1, unchanged behaviour.
+    run_dgm(0 a default.v6 data.txt)
+    run_dgm(0 i default.v6)
+    expect_contains("${last_out}" "codec dglz (id 0x10")
+
+    # STORE: no codec table entry (STORE is implicit) and no compression.
+    run_dgm(0 a store.v6 data.txt --codec=store)
+    run_dgm(0 i --json store.v6)
+    string(JSON store_codecs LENGTH "${last_out}" codecs)
+    if(NOT store_codecs EQUAL 0)
+        fail("expected no codec table entries with --codec=store, got ${store_codecs}")
+    endif()
+    string(JSON store_size GET "${last_out}" size)
+    string(JSON store_compressed GET "${last_out}" compressed_size)
+    if(NOT store_size EQUAL store_compressed)
+        fail("--codec=store did not store blocks: ${store_compressed} of ${store_size} bytes")
+    endif()
+
+    # DGLZ2: the TOC gets its parameter block and the archive round-trips.
+    run_dgm(0 a dglz2.v6 data.txt --codec=dglz2)
+    run_dgm(0 i --json dglz2.v6)
+    string(JSON dglz2_id GET "${last_out}" codecs 0 id)
+    if(NOT dglz2_id EQUAL 17)
+        fail("expected the DGLZ2 codec (0x11) in the TOC, got id ${dglz2_id}")
+    endif()
+    string(JSON dglz2_size GET "${last_out}" size)
+    string(JSON dglz2_compressed GET "${last_out}" compressed_size)
+    if(dglz2_compressed GREATER_EQUAL dglz2_size)
+        fail("DGLZ2 did not compress the block: ${dglz2_compressed} of ${dglz2_size} bytes")
+    endif()
+    run_dgm(0 t dglz2.v6)
+    run_dgm(0 x dglz2.v6 -o out -y)
+    expect_content("${work}/out/data.txt" "${payload}")
+
+    # Unknown codec: usage error with a clear message. A codec on a command
+    # other than add is rejected too.
+    run_dgm(3 a bad.v6 data.txt --codec=lzma)
+    expect_contains("${last_err}" "unknown codec 'lzma'")
+    run_dgm(3 l dglz2.v6 --codec=dglz2)
+    expect_contains("${last_err}" "--codec")
+
 elseif(CASE STREQUAL "checksum_mismatch")
     # 16 KiB of text, stored uncompressed, then one payload byte is flipped.
     string(REPEAT "0123456789abcdef" 1024 payload)
