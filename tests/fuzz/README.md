@@ -18,6 +18,7 @@
 |-------------------|------------------------------------------------------------|----------------------------------------------|
 | `format_reader`   | `format::ArchiveReader::open(span)` + обход TOC/BLKX/PATHX/META | размер входа                               |
 | `dglz_decompress` | `dglz::decompress(payload, expected_size, Config)`          | `max_block_size` = 16 MiB                    |
+| `dglz2_decode`    | `dglz2::decompress(payload, expected_size, params, max)`    | `max_block_size` = 16 MiB                    |
 | `lz_decode`       | `lz::decode_from_streams(streams, header)`                  | `uncompressed_size` ≤ 4 MiB                  |
 | `rans_frame`      | `rans::read_frame` + `rans::decode`                          | `max_output` = 16 MiB                       |
 | `uleb128`         | `util::decode_varint` и `lz::decode_uleb128`                 | размер входа                                |
@@ -32,6 +33,9 @@
 - `dglz_decompress`: первые 4 байта (LE) задают `expected_size`; значение
   маскируется в `[1, 16 MiB]`, чтобы почти любой вход доходил до декодера, а не
   отбрасывался по размеру. Остальное — DGLZ payload.
+- `dglz2_decode`: 24 байта codec-параметров DGLZ2 (`params.hpp`; невалидный
+  блок заменяется значениями по умолчанию), затем `u32 expected_size` (LE,
+  маскируется в `[1, 16 MiB]`) и DGLZ2 payload.
 - `lz_decode`: преамбула `fuzz_inputs.hpp` — `u8` селектор `segment_shift`,
   `u8` флаги, `u32 uncompressed_size`, шесть `u32` длин потоков, затем байты
   потоков LIT, LL, ML, D0, D1, D2.
@@ -93,6 +97,9 @@ build\agent-fuzz\bin\dgm_fuzz_corpus tests/fuzz/corpus
   одним каталогом в TOC;
 - `dglz_decompress`: сжатые DGLZ payload'ы (текст, случайные данные, паттерн,
   повторяющийся байт) с корректным префиксом размера и один усечённый payload;
+- `dglz2_decode`: сжатые DGLZ2 payload'ы (текст, случайные данные, паттерн,
+  повторяющийся байт) с корректной преамбулой параметров и размера и
+  усечённые копии тех же payload'ов;
 - `lz_decode`: LZ-векторы A–G и текст, закодированные `lz::encode`;
 - `rans_frame`: валидный дескриптор + frame для текста, одного символа и
   случайных данных, плюс вход без дескриптора;
