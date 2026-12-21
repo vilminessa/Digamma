@@ -125,12 +125,13 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
 
     std::uint32_t last = 0;  // last symbol this thread decoded (chain value)
     for (std::uint32_t round = 0; round < warp_rounds; ++round) {
+        const std::uint32_t round_base = round * lanes;
         for (std::uint32_t step = 0; step < lanes; ++step) {
             // The previous index of the chain belongs to lane step-1, or to the
             // last lane of the previous round for step 0 (the carry).
-            const std::uint32_t source = group_base + (step + lanes - 1u) % lanes;
+            const std::uint32_t source = group_base + (step == 0 ? lanes - 1u : step - 1u);
             const std::uint32_t previous = __shfl_sync(0xffffffffu, last, source);
-            const std::uint64_t index64 = static_cast<std::uint64_t>(round) * lanes + step;
+            const std::uint64_t index64 = static_cast<std::uint64_t>(round_base) + step;
             if (!active || lane != step || index64 >= raw_size || error_index != kNoErrorIndex) {
                 continue;  // no shuffle inside this branch
             }
