@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "digamma/codec/dglz2/common.hpp"
+#include "digamma/codec/detail/rans/encode_model.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "digamma/codec/rans/common.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
@@ -32,7 +33,10 @@ struct LitModel {
 // Encodes one LIT segment. The context of symbol i is the high ctx_bits bits
 // of symbol i-1 (0 for the first symbol of the segment). The encoder walks
 // backwards and reads the previous byte from the input, so no state is needed.
+// `encode_models` holds one precomputed encoder model per LIT context (only
+// contexts present in `model` are used).
 [[nodiscard]] Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
+                               const std::array<rans::EncodeModel, kMaxContexts>& encode_models,
                                const rans::CoderParams& params, std::uint32_t lanes,
                                rans::EncoderOutput& out);
 

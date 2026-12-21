@@ -20,6 +20,7 @@
 #include "digamma/codec/detail/dglz2/token_block.hpp"
 #include "digamma/codec/detail/lz/varint.hpp"
 #include "digamma/codec/rans/codec.hpp"
+#include "digamma/codec/detail/rans/encode_model.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "rans_ctx.hpp"
@@ -393,6 +394,35 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
         }
     }
 
+    // Encoder models depend only on a table and the parameters, so they are
+    // built once per stream (once per LIT context) instead of per segment.
+    // This is also the single table-validation point of the frame loop.
+    std::array<rans::EncodeModel, kStreamCount> encode_models{};
+    std::array<rans::EncodeModel, kMaxContexts> lit_encode_models{};
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        if (index == 0 && lit_ctx) {
+            continue;  // LIT is coded per context below
+        }
+        if (rans::build_encode_model(tables[index], params, encode_models[index]) !=
+            rans::Status::kOk) {
+            return Status::kInvalid;
+        }
+    }
+    if (lit_ctx) {
+        for (std::size_t context = 0; context < kMaxContexts; ++context) {
+            if ((lit_model.presence & (1u << context)) == 0) {
+                continue;
+            }
+            if (rans::build_encode_model(lit_model.tables[context], params,
+                                         lit_encode_models[context]) != rans::Status::kOk) {
+                return Status::kInvalid;
+            }
+        }
+    }
+
     // Fixed prefix: header, optional LIT presence bitmap, frequency tables and
     // a zeroed directory that is patched once each frame is encoded.
     const std::vector<std::byte> header_bytes = encode_block_header(header);
@@ -451,10 +481,10 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
                 const std::span<const std::byte> slice(stream.data() + offset, raw_size);
                 Status status = Status::kInvalid;
                 if (index == 0 && lit_ctx) {
-                    status = encode_lit(slice, lit_model, params, lanes, encoded);
+                    status = encode_lit(slice, lit_model, lit_encode_models, params, lanes, encoded);
                 } else {
                     status = from_rans_status(
-                        rans::encode(slice, tables[index], params, lanes, encoded));
+                        rans::encode_with_model(slice, encode_models[index], lanes, encoded));
                 }
                 if (!ok(status)) {
                     return status;
