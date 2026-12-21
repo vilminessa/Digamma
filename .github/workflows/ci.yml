@@ -30,6 +30,41 @@ jobs:
       - name: Test
         run: ctest --preset msvc-debug --output-on-failure
 
+  # CUDA build: compiles the optional GPU backend with nvcc. GitHub runners
+  # have no NVIDIA device, so the CUDA tests print [ SKIP ] and pass; this job
+  # is a compile gate. It stays best effort until a runner with a host toolset
+  # supported by CUDA (see cmake/CudaSupport.cmake: nvcc 12.9 + MSVC) is
+  # confirmed, then continue-on-error can be removed.
+  cuda:
+    name: Windows / MSVC / CUDA (compile only)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      # Puts cl.exe and the Windows SDK on PATH for nvcc's host compiler.
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda-toolkit
+        with:
+          cuda: '12.9.0'
+          method: 'network'
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/cuda -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_COMPILER=cl
+          -DDIGAMMA_WITH_CUDA=ON
+          -DCMAKE_CUDA_ARCHITECTURES=86
+
+      - name: Build
+        run: cmake --build build/cuda
+
+      - name: Test (CUDA tests skip without a GPU)
+        run: ctest --test-dir build/cuda --output-on-failure
+
   # Best effort: Windows is the primary platform and the Linux build has not
   # been verified yet. Sanitizers catch what the Debug tests cannot. Once a
   # real Linux run is green, remove continue-on-error.

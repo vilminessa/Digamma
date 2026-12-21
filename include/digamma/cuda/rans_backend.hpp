@@ -22,6 +22,10 @@ namespace digamma::cuda {
 // first failed frame is reported as a data status - never as a backend error,
 // so DGLZ does not retry a broken payload on the CPU. A job whose worst-case
 // device footprint does not fit the VRAM budget is declined before any copy.
+//
+// Not thread-safe: use one instance per thread and device. Every call switches
+// to the instance's device and restores the caller's current device before it
+// returns, so callers do not have to pin one themselves.
 class CudaRansBackend final : public codec::dglz::RansBackend {
 public:
     // vram_budget_bytes == 0 means "no budget"; device_index < 0 keeps the

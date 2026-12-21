@@ -211,6 +211,84 @@ TEST(cuda_rans_first_failed_frame) {
     REQUIRE_EQ(stats.value().status, RansStatus::kCorrupt);
 }
 
+TEST(cuda_rans_low_state_slow_path) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    // States below L are accepted by the CPU decoder (unbounded while for the
+    // renormalisation). The kernel's two unrolled iterations must continue on
+    // the slow path and agree with the CPU, whatever the resulting status.
+    const FrequencyTable table = make_table(TableKind::kUniform);
+    const std::vector<std::byte> data = make_data(DataKind::kRandom, 512, 99);
+    constexpr std::uint32_t lanes = 2;
+    const EncodedFrame frame = encode_frame(data, table, lanes);
+
+    for (const std::uint32_t state : {1u, 100u, (1u << 23) / 2, (1u << 23) - 1}) {
+        EncodedFrame mutated = frame;
+        header_words(mutated).state[0] = state;
+        const CpuDecode cpu = cpu_decode(mutated, table);
+        REQUIRE(cpu.status != Status::kInvalid);  // in range, so the host accepts it
+
+        const RansFrameView view = gpu_view(mutated, 0);
+        std::vector<std::byte> output(mutated.raw_size);
+        auto stream = Stream::create();
+        REQUIRE(stream.ok());
+        auto result = digamma::cuda::rans_decode_frames(table.freq.data(), lanes, one_view(view),
+                                                        output, stream.value());
+        REQUIRE(result.ok());
+        REQUIRE_EQ(result.value().status, map_status(cpu.status));
+        if (cpu.status == Status::kOk) {
+            REQUIRE(output == cpu.output);
+        }
+    }
+}
+
+TEST(cuda_rans_first_failed_truncated) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    constexpr std::uint32_t lanes = 4;
+    const FrequencyTable table = make_table(TableKind::kUniform);
+    constexpr std::size_t frame_count = 6;
+    std::vector<EncodedFrame> frames;
+    frames.reserve(frame_count);
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        frames.push_back(encode_frame(
+            make_data(DataKind::kRandom, 600, static_cast<std::uint32_t>(index + 1)), table,
+            lanes));
+    }
+
+    // Frame 1 is truncated, frame 4 is corrupt: the first failure is frame 1
+    // and its status is truncated even though corrupt came later.
+    {
+        const HeaderWords header = header_words(frames[1]);
+        REQUIRE(header.lane_len[0] > 0);
+        header.lane_len[1] += header.lane_len[0];
+        header.lane_len[0] = 0;
+    }
+    frames[4].bytes.push_back(std::byte{0});
+    header_words(frames[4]).lane_len[lanes - 1] += 1;
+
+    std::vector<RansFrameView> views;
+    views.reserve(frame_count);
+    std::uint32_t offset = 0;
+    for (const EncodedFrame& frame : frames) {
+        views.push_back(gpu_view(frame, offset));
+        offset += frame.raw_size;
+    }
+
+    std::vector<std::byte> output(offset);
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+    auto stats = digamma::cuda::rans_decode_frames(table.freq.data(), lanes, views, output,
+                                                   stream.value());
+    REQUIRE(stats.ok());
+    REQUIRE_EQ(stats.value().failed_frames, std::uint64_t{2});
+    REQUIRE_EQ(stats.value().first_failed_frame, std::uint32_t{1});
+    REQUIRE_EQ(stats.value().first_failed_status, RansStatus::kTruncated);
+    REQUIRE_EQ(stats.value().status, RansStatus::kTruncated);
+}
+
 TEST(cuda_rans_deterministic) {
     if (!require_gpu(__func__)) {
         return;
@@ -257,13 +335,22 @@ TEST(cuda_rans_statuses_match_cpu) {
         check_status_matches_cpu(mutated, table, Status::kCorrupt);
     }
 
-    // A zero initial state is rejected by the CPU decoder as invalid and is
-    // reported as corrupt on the device.
-    {
+    // Initial states outside [1, 2^31) are rejected on the host before the
+    // kernel, matching the CPU decoder's kInvalid (no kInvalid -> kCorrupt
+    // mismatch any more).
+    for (const std::uint32_t invalid_state : {0u, 1u << 31}) {
         EncodedFrame mutated = frame;
-        const HeaderWords header = header_words(mutated);
-        header.state[0] = 0;
-        check_status_matches_cpu(mutated, table, Status::kInvalid);
+        header_words(mutated).state[0] = invalid_state;
+        REQUIRE_EQ(cpu_decode(mutated, table).status, Status::kInvalid);
+
+        const RansFrameView view = gpu_view(mutated, 0);
+        std::vector<std::byte> output(mutated.raw_size);
+        auto stream = Stream::create();
+        REQUIRE(stream.ok());
+        auto result = digamma::cuda::rans_decode_frames(table.freq.data(), lanes, one_view(view),
+                                                        output, stream.value());
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error(), digamma::core::ResourceError::kInvalidArgument);
     }
 
     // A flipped state bit that the CPU decoder reports as corrupt must give

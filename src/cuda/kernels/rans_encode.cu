@@ -85,8 +85,13 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_encode_kernel(
             region = region_start + length;
         }
         if (active) {
+            // u64 arithmetic: raw_size - lane + lanes - 1 overflows u32 at the top.
             const std::uint32_t count =
-                desc.raw_size > lane ? (desc.raw_size - lane + lanes - 1u) / lanes : 0u;
+                desc.raw_size > lane
+                    ? static_cast<std::uint32_t>((static_cast<std::uint64_t>(desc.raw_size) -
+                                                  lane + lanes - 1u) /
+                                                 lanes)
+                    : 0u;
             // Walk the frame backwards; symbol index of step k is lane + N*k.
             for (std::uint32_t step = count; step-- > 0;) {
                 const std::uint32_t symbol = symbols[desc.symbol_offset + lane + lanes * step];

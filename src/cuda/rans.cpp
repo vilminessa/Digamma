@@ -29,6 +29,8 @@ namespace {
 constexpr std::uint32_t kScaleBits = 12;
 constexpr std::uint32_t kScale = 1u << kScaleBits;  // M = 4096
 constexpr std::uint32_t kMaxLanes = 32;
+constexpr std::uint32_t kLowerBound = 1u << 23;   // L
+constexpr std::uint32_t kStateLimit = kLowerBound << 8;  // states must be < 2^31
 
 // Local little-endian helpers, matching the codec layer's frame layout.
 [[nodiscard]] std::uint32_t load_u32_le(const std::byte* data) noexcept {
@@ -118,15 +120,18 @@ public:
         if (enabled_) {
             for (cudaEvent_t& event : events_) {
                 if (cudaEventCreate(&event) != cudaSuccess) {
-                    enabled_ = false;
+                    enabled_ = false;  // the already created events stay for the destructor
+                    break;
                 }
             }
         }
     }
 
     ~StreamTimer() {
-        if (enabled_) {
-            for (cudaEvent_t event : events_) {
+        // Destroy whatever was created, even after a partial failure (enabled_
+        // is false then but earlier events still exist).
+        for (cudaEvent_t event : events_) {
+            if (event != nullptr) {
                 cudaEventDestroy(event);
             }
         }
@@ -344,6 +349,11 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
         std::uint64_t lane_total = 0;
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
             lane_total += load_u32_le(frame.header.data() + 4 + 4 * lanes + 4 * lane);
+            // Same range check as the CPU decoder: states are in [1, 2^31).
+            const std::uint32_t state = load_u32_le(frame.header.data() + 4 + 4 * lane);
+            if (state == 0 || state >= kStateLimit) {
+                return core::ResourceError::kInvalidArgument;
+            }
         }
         if (lane_total != frame.payload.size()) {
             return core::ResourceError::kInvalidArgument;
@@ -467,6 +477,9 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
 
     // --- Transfers, launch, read-back --------------------------------------
     StreamTimer timer(stream.handle(), timings != nullptr);
+    // Best effort: wait for the queued work before returning an error, so no
+    // buffer is reused or freed while the stream still references it.
+    const auto drain = [&]() noexcept { cudaStreamSynchronize(stream.handle()); };
     timer.mark(0);
     const auto copy_up = [&](void* destination, const void* source, std::size_t bytes) {
         return copy_h2d_async(destination, source, bytes, stream.handle());
@@ -474,28 +487,33 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     if (core::Result<void, core::ResourceError> status =
             copy_up(frequency_buffer, freq, table_bytes);
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(header_buffer, header_arena.data(), header_bytes);
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(block_buffer, plan.blocks.data(),
                     plan.blocks.size() * sizeof(detail::RansBlockDesc));
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(descriptor_buffer, descriptors.data(),
                     descriptors.size() * sizeof(detail::RansFrameDesc));
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(payload_buffer, payload_arena.data(), payload_arena.size());
         !status) {
+        drain();
         return status.error();
     }
     timer.mark(1);
@@ -513,6 +531,7 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     args.stream = stream.handle();
     args.block_size = RansWorkspaceAccess::block_size(workspace);
     if (const cudaError_t status = detail::rans_decode_launch(args); status != cudaSuccess) {
+        drain();
         return detail::to_resource_error(status);
     }
     timer.mark(2);
@@ -520,16 +539,18 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     if (core::Result<void, core::ResourceError> status =
             copy_d2h_async(status_buffer, status_host, frames.size(), stream.handle());
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_d2h_async(output_buffer, output.data(), output.size(), stream.handle());
         !status) {
+        drain();
         return status.error();
     }
     timer.mark(3);
     if (core::Result<void, core::ResourceError> status = stream.synchronize(); !status) {
-        return status.error();
+        return status.error();  // the failing synchronise already drained the stream
     }
     if (timings != nullptr) {
         *timings = timer.elapsed();
@@ -765,6 +786,9 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
 
     // --- Transfers, launch, read-back --------------------------------------
     StreamTimer timer(stream.handle(), timings != nullptr);
+    // Best effort: wait for the queued work before returning an error, so no
+    // buffer is reused or freed while the stream still references it.
+    const auto drain = [&]() noexcept { cudaStreamSynchronize(stream.handle()); };
     timer.mark(0);
     const auto copy_up = [&](void* destination, const void* source, std::size_t bytes) {
         return copy_h2d_async(destination, source, bytes, stream.handle());
@@ -773,33 +797,39 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     if (core::Result<void, core::ResourceError> status =
             copy_up(frequency_buffer, freq, table_bytes);
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(magic_buffer, magic.data(), magic_bytes);
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(symbol_buffer, symbol_arena.data(), symbol_arena.size());
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(block_buffer, plan.blocks.data(),
                     plan.blocks.size() * sizeof(detail::RansBlockDesc));
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(descriptor_buffer, descriptors.data(),
                     descriptors.size() * sizeof(detail::RansEncodeDesc));
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_up(error_buffer, &zero, sizeof(zero));
         !status) {
+        drain();
         return status.error();
     }
     timer.mark(1);
@@ -819,6 +849,7 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     args.stream = stream.handle();
     args.block_size = RansWorkspaceAccess::block_size(workspace);
     if (const cudaError_t status = detail::rans_encode_launch(args); status != cudaSuccess) {
+        drain();
         return detail::to_resource_error(status);
     }
     timer.mark(2);
@@ -826,19 +857,23 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
     if (core::Result<void, core::ResourceError> status =
             copy_d2h_async(states_buffer, states_host, lane_bytes, stream.handle());
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_d2h_async(lengths_buffer, lengths_host, lane_bytes, stream.handle());
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status =
             copy_d2h_async(error_buffer, error_host, sizeof(std::uint32_t), stream.handle());
         !status) {
+        drain();
         return status.error();
     }
     if (core::Result<void, core::ResourceError> status = stream.synchronize(); !status) {
+        drain();
         return status.error();
     }
 
@@ -867,12 +902,13 @@ core::Result<RansEncodeStats, core::ResourceError> rans_encode_frames(
                 static_cast<const std::uint8_t*>(payload_buffer) + start,
                 payload_out.data() + start, region_total, stream.handle());
             !status) {
+            drain();
             return status.error();
         }
     }
     timer.mark(3);
     if (core::Result<void, core::ResourceError> status = stream.synchronize(); !status) {
-        return status.error();
+        return status.error();  // the failing synchronise already drained the stream
     }
     if (timings != nullptr) {
         *timings = timer.elapsed();

@@ -105,8 +105,12 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
         }
 
         const std::uint32_t raw_size = desc.raw_size;
+        // u64 arithmetic: raw_size - lane + lanes - 1 overflows u32 at the top.
         const std::uint32_t symbols =
-            raw_size > lane ? (raw_size - lane + lanes - 1u) / lanes : 0u;
+            raw_size > lane ? static_cast<std::uint32_t>(
+                                  (static_cast<std::uint64_t>(raw_size) - lane + lanes - 1u) /
+                                  lanes)
+                            : 0u;
         std::uint8_t* out = output + desc.out_offset + lane;
         for (std::uint32_t index = 0; state_valid && index < symbols; ++index) {
             const std::uint32_t slot_index = x & kScaleMask;
@@ -115,8 +119,9 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
             x = (((entry >> kScaleBits) & kScaleMask) + 1u) * (x >> kScaleBits) + slot_index -
                 (entry & kScaleMask);
 
-            // At most two renormalisation bytes: the state is at least L before
-            // a step (M is 12 bits, L is 2^23). Predicated, no divergent branch.
+            // At most two renormalisation bytes when the state is at least L
+            // before a step (M is 12 bits, L is 2^23). Predicated, no divergent
+            // branch in the common case.
 #pragma unroll
             for (int iteration = 0; iteration < 2; ++iteration) {
                 const bool needs = x < kLowerBound;
@@ -126,6 +131,17 @@ __global__ __launch_bounds__(Threads, 1536 / Threads) void rans_decode_kernel(
                 x = needs ? ((x << 8) | byte) : x;
                 cursor += (needs && has) ? 1 : 0;
                 truncated = truncated || (needs && !has);
+            }
+            // Slow path for a state below L (the CPU decoder's unbounded while):
+            // keep pulling bytes until the state is normalised, bounded by the
+            // lane region. The encoder never produces such states, but a
+            // hand-built or corrupted frame may, and the CPU accepts them.
+            if (!truncated) {
+                while (x < kLowerBound && cursor < end) {
+                    x = (x << 8) | static_cast<std::uint32_t>(__ldg(cursor));
+                    ++cursor;
+                }
+                truncated = x < kLowerBound;
             }
         }
 

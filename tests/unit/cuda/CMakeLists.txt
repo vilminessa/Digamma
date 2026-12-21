@@ -19,6 +19,8 @@ target_link_libraries(digamma_cuda_rans_test PRIVATE
     digamma_test_support)
 digamma_set_warnings(digamma_cuda_rans_test)
 
+# Memory checking (needs a CUDA install and a GPU; the tests skip without one):
+#   compute-sanitizer --tool memcheck build/<preset>/bin/digamma_cuda_rans_test.exe
 add_test(NAME unit.cuda.rans COMMAND digamma_cuda_rans_test)
 
 # The DGLZ adapter test uses the codec layer as its reference.

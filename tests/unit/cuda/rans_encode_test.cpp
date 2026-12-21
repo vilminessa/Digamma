@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <span>
 #include <thread>
 #include <utility>
@@ -20,6 +21,10 @@ using namespace rans_test;
 
 namespace {
 
+using digamma::cuda::copy_d2h;
+using digamma::cuda::copy_h2d;
+using digamma::cuda::DeviceBuffer;
+using digamma::cuda::PinnedBuffer;
 using digamma::cuda::RansEncodeInput;
 using digamma::cuda::RansEncodeStats;
 using digamma::cuda::RansTimings;
@@ -376,13 +381,14 @@ TEST(cuda_rans_encode_matches_cpu) {
     if (!require_gpu(__func__)) {
         return;
     }
-    for (const std::uint32_t lanes : {1u, 2u, 8u, 32u}) {
+    for (const std::uint32_t lanes : {1u, 2u, 3u, 5u, 8u, 16u, 31u, 32u}) {
         std::vector<std::size_t> sizes{1, lanes, lanes + 1, 1000, 64 * 1024};
         std::sort(sizes.begin(), sizes.end());
         sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
         for (const TableKind table : {TableKind::kUniform, TableKind::kSingle,
                                       TableKind::kSkewed}) {
-            for (const DataKind data : {DataKind::kRandom, DataKind::kText, DataKind::kZeros}) {
+            for (const DataKind data :
+                 {DataKind::kRandom, DataKind::kText, DataKind::kZeros, DataKind::kMixed}) {
                 for (const std::size_t size : sizes) {
                     check_encode_matches_cpu(table, data, lanes, size);
                 }
@@ -465,6 +471,57 @@ TEST(cuda_rans_encode_multi_table) {
                                                     expected[index].bytes.size());
         REQUIRE(std::equal(frame_bytes.begin(), frame_bytes.end(), expected[index].bytes.begin()));
     }
+}
+
+TEST(cuda_rans_staging_experiment) {
+    // Does staging bulk copies through pinned memory pay off? The h2d staging
+    // costs an extra host memcpy and the d2h one an extra copy back, so both
+    // are measured with the copy included.
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    constexpr std::size_t bytes = 24u << 20;
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+    auto device = DeviceBuffer::allocate(bytes);
+    REQUIRE(device.ok());
+    std::vector<std::byte> pageable = make_data(DataKind::kRandom, bytes, 3);
+    auto pinned = PinnedBuffer::allocate(bytes);
+    REQUIRE(pinned.ok());
+
+    const auto measure = [&](auto&& operation) {
+        double best = 0.0;
+        for (int repeat = 0; repeat < 5; ++repeat) {
+            const auto start = std::chrono::steady_clock::now();
+            operation();
+            const auto stop = std::chrono::steady_clock::now();
+            const double seconds = std::chrono::duration<double>(stop - start).count();
+            if (repeat == 0 || seconds < best) {
+                best = seconds;
+            }
+        }
+        return best;
+    };
+
+    const double h2d_pageable = measure([&] {
+        REQUIRE(copy_h2d(device.value().data(), pageable.data(), bytes).ok());
+    });
+    const double h2d_pinned = measure([&] {
+        std::memcpy(pinned.value().data(), pageable.data(), bytes);
+        REQUIRE(copy_h2d(device.value().data(), pinned.value().data(), bytes).ok());
+    });
+    const double d2h_pageable = measure([&] {
+        REQUIRE(copy_d2h(device.value().data(), pageable.data(), bytes).ok());
+    });
+    const double d2h_pinned = measure([&] {
+        REQUIRE(copy_d2h(device.value().data(), pinned.value().data(), bytes).ok());
+        std::memcpy(pageable.data(), pinned.value().data(), bytes);
+    });
+
+    const auto rate = [](double seconds) { return static_cast<double>(bytes) / seconds / 1e9; };
+    std::printf("[ INFO ] 24 MiB copy experiment: h2d pageable %.2f GB/s | h2d pinned+memcpy "
+                "%.2f GB/s | d2h pageable %.2f GB/s | d2h pinned+memcpy %.2f GB/s\n",
+                rate(h2d_pageable), rate(h2d_pinned), rate(d2h_pageable), rate(d2h_pinned));
 }
 
 TEST(cuda_rans_workspace_reuse) {

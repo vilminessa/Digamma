@@ -51,6 +51,34 @@ constexpr std::uint32_t kMaxLanes = 32;
     return static_cast<std::uint64_t>(milliseconds * 1'000'000.0);
 }
 
+// Saves the current device, switches to `device` and restores it on exit.
+class DeviceGuard {
+public:
+    explicit DeviceGuard(int device) : device_(device) {
+        if (device_ < 0 || cudaGetDevice(&previous_) != cudaSuccess) {
+            return;
+        }
+        if (previous_ == device_) {
+            return;
+        }
+        active_ = cudaSetDevice(device_) == cudaSuccess;
+    }
+
+    ~DeviceGuard() {
+        if (active_) {
+            cudaSetDevice(previous_);
+        }
+    }
+
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+
+private:
+    int device_ = -1;
+    int previous_ = -1;
+    bool active_ = false;
+};
+
 }  // namespace
 
 struct CudaRansBackend::Impl {
@@ -66,7 +94,17 @@ struct CudaRansBackend::Impl {
 
 CudaRansBackend::CudaRansBackend(std::uint64_t vram_budget_bytes, int device_index)
     : impl_(std::make_unique<Impl>(vram_budget_bytes, device_index)) {
-    if (device_index >= 0 && cudaSetDevice(device_index) != cudaSuccess) {
+    if (device_index < 0) {
+        int current = 0;
+        if (cudaGetDevice(&current) == cudaSuccess) {
+            impl_->device = current;
+        }
+    }
+    // The guard restores the caller's device on every exit path.
+    const DeviceGuard guard(impl_->device);
+    int active_device = -1;
+    if (impl_->device >= 0 &&
+        (cudaGetDevice(&active_device) != cudaSuccess || active_device != impl_->device)) {
         impl_->init_error = RansBackendError::kDeviceError;
         return;
     }
@@ -123,6 +161,7 @@ RansDecodeOutcome CudaRansBackend::decode(const RansDecodeJob& job, std::span<st
     if (impl_->init_error != RansBackendError::kOk) {
         return {impl_->init_error, Status::kOk};
     }
+    const DeviceGuard guard(impl_->device);
     if (job.lanes == 0 || job.lanes > kMaxLanes || job.tables.size() != codec::lz::kStreamCount ||
         out.size() != job.total_raw) {
         return {RansBackendError::kOk, Status::kInvalid};
@@ -176,11 +215,22 @@ RansDecodeOutcome CudaRansBackend::decode(const RansDecodeJob& job, std::span<st
         }
     }
 
-    // Worst-case device footprint before anything is copied.
+    // Device footprint of this call before anything is copied: header arena,
+    // frame and block descriptors, frequency tables, statuses, payload and
+    // output. The workspace already keeps its buffers allocated, so only the
+    // part beyond cached_device_bytes() counts against the budget.
     if (impl_->vram_budget != 0) {
-        const std::uint64_t estimate = payload_bytes + out.size() +
-                                       static_cast<std::uint64_t>(job.frames.size()) * 32u;
-        if (estimate > impl_->vram_budget) {
+        const std::uint64_t frame_count = job.frames.size();
+        const std::uint64_t header_arena = frame_count * header_size;
+        const std::uint64_t descriptors = frame_count * (20u + 16u);  // upper bound
+        const std::uint64_t statuses = frame_count;
+        const std::uint64_t tables =
+            static_cast<std::uint64_t>(codec::lz::kStreamCount) * 256u * sizeof(std::uint16_t);
+        const std::uint64_t requirement =
+            header_arena + descriptors + statuses + tables + payload_bytes + out.size();
+        const std::uint64_t cached = impl_->workspace.cached_device_bytes();
+        const std::uint64_t additional = requirement > cached ? requirement - cached : 0;
+        if (additional > impl_->vram_budget) {
             return {RansBackendError::kDeclined, Status::kOk};
         }
     }

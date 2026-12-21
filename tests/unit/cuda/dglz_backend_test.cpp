@@ -236,6 +236,16 @@ TEST(cuda_dglz_backend_status_parity) {
     // state[0]
     require_status_parity(with_u32(view, frame + 4, load_u32(view, frame + 4) ^ 0x1000u), size,
                           *cuda_backend);
+    // States outside [1, 2^31): kInvalid on the CPU, and the CUDA path must
+    // report the same data status through the host validation.
+    for (const std::uint32_t invalid_state : {0u, 1u << 31}) {
+        const std::vector<std::byte> mutated = with_u32(view, frame + 4, invalid_state);
+        TokenBlock block;
+        REQUIRE_EQ(digamma::codec::dglz::decode_token_streams(
+                       mutated, size, accelerated_config(cuda_backend.get()), block),
+                   Status::kInvalid);
+        require_status_parity(mutated, size, *cuda_backend);
+    }
     // lane_len: balanced change (sum stays the same)
     {
         const std::size_t lengths = frame + 4 + 4 * lanes;
