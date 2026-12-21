@@ -17,7 +17,7 @@ bench/
   matrix.json           tool command templates and tier definitions
   gen_corpora.py        deterministic corpus generation and verification
   run_bench.py          the single entry point
-  tools.py              tool adapters (dgm, gzip, zstd)
+  tools.py              tool adapters (dgm, gzip, zstd, 7za)
   timer.py              QPC-backed wall timer, spawn-overhead measurement
   memwatch.py           peak RSS via PSAPI (Windows)
   stats.py              median, p10/p90, MAD, bootstrap CI, A/A noise, MDE
@@ -36,8 +36,9 @@ bench/
 - A built `dgm` (see the top-level README; on Windows the `msvc-release`
   preset is what benchmarks should use).
 - Windows for peak-RSS numbers (PSAPI). Everything else is portable.
-- Optional: `gzip`, `zstd` on `PATH`; missing tools are recorded as
-  `status=skipped`, never as errors.
+- Optional: `gzip`, `zstd` and `7za` on `PATH`; missing tools are recorded as
+  `status=skipped`, never as errors. `7za` is an external tool (7-Zip's
+  standalone LZMA2 CLI).
 
 ## Quick start
 
@@ -66,6 +67,12 @@ Tiers are defined in `matrix.json`:
 tool configuration keeps running (up to `max_runs`) while the relative
 half-width of the bootstrap CI of its median ratio exceeds `target_rel_ci`
 (0.05).
+
+Not in any tier: the 7za-LZMA2 configurations from `matrix.json` -
+`7za-lzma2` (`lzma2 mx=9`), `7za-lzma2-16m` (`lzma2 mx=9 md=16m`) and
+`7za-lzma2-fast` (`lzma2 mx=1`). They drive the external `7za` tool, so they
+are selected by hand through `--tools`, e.g.
+`python bench/run_bench.py --tools dgm-max,7za-lzma2 --corpora text-big-8m`.
 
 ## Corpora
 
