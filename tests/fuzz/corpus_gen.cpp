@@ -184,6 +184,47 @@ void write_dglz_seeds(const fs::path& root) {
     }
 }
 
+// The DGLZ2 harness reads a codec parameter block, then expected_size, then
+// the payload.
+void write_dglz2_seeds(const fs::path& root) {
+    using namespace digamma::codec;
+    const fs::path dir = root / "dglz2_decode";
+
+    const dglz2::Config config;
+    const dglz2::CodecParams params = dglz2::params_of(config);
+    std::vector<std::byte> preamble;
+    if (dglz2::encode_params(params, preamble) != dglz2::Status::kOk) {
+        return;
+    }
+
+    std::vector<std::pair<std::string, std::vector<std::byte>>> inputs;
+    inputs.emplace_back("single_byte", std::vector<std::byte>{std::byte{0x5A}});
+    inputs.emplace_back("text_5000", text_bytes(5000));
+    inputs.emplace_back("random_64k", random_bytes(64 * 1024, 0xC0FFEEu));
+    inputs.emplace_back("pattern_64k", pattern_bytes(64 * 1024));
+    inputs.emplace_back("a_64k", std::vector<std::byte>(64 * 1024, std::byte{0x61}));
+
+    for (const auto& [name, data] : inputs) {
+        const dglz2::Result compressed = dglz2::compress(data, config);
+        if (!compressed.ok()) {
+            continue;
+        }
+        std::vector<std::byte> seed = preamble;
+        const auto expected = static_cast<std::uint32_t>(data.size());
+        for (int index = 0; index < 4; ++index) {
+            seed.push_back(static_cast<std::byte>((expected >> (8 * index)) & 0xFFu));
+        }
+        seed.insert(seed.end(), compressed.bytes.begin(), compressed.bytes.end());
+        write_file(dir / name, seed);
+        // Same payload with the tail cut off: the size field no longer matches.
+        if (compressed.bytes.size() > 8) {
+            std::vector<std::byte> truncated = seed;
+            truncated.resize(truncated.size() - 8);
+            write_file(dir / (name + "_truncated"), truncated);
+        }
+    }
+}
+
 void write_lz_seeds(const fs::path& root) {
     using namespace digamma::codec;
     const fs::path dir = root / "lz_decode";
@@ -363,6 +404,7 @@ int main(int argc, char** argv) {
     const fs::path root = argc > 1 ? fs::path(argv[1]) : fs::path("corpus");
     write_format_seeds(root);
     write_dglz_seeds(root);
+    write_dglz2_seeds(root);
     write_lz_seeds(root);
     write_rans_seeds(root);
     write_uleb128_seeds(root);

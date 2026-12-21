@@ -28,6 +28,7 @@ endif()
 set(DIGAMMA_FUZZ_TARGETS
     format_reader
     dglz_decompress
+    dglz2_decode
     lz_decode
     rans_frame
     uleb128
@@ -40,6 +41,7 @@ set(DIGAMMA_FUZZ_TARGETS
 set(DIGAMMA_FUZZ_ENTRIES
     format_reader=FuzzFormatReader
     dglz_decompress=FuzzDglzDecompress
+    dglz2_decode=FuzzDglz2Decode
     lz_decode=FuzzLzDecode
     rans_frame=FuzzRansFrame
     uleb128=FuzzUleb128

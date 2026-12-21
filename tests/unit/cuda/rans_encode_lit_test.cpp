@@ -117,7 +117,8 @@ TEST(cuda_rans_encode_lit_rejects_missing_context) {
     const std::vector<std::byte> data = rans_test::make_data(DataKind::kRandom, 1000, 3);
 
     EncoderOutput unused;
-    REQUIRE_EQ(digamma::codec::dglz2::encode_lit(data, model, kDefaultParams, 8, unused),
+    REQUIRE_EQ(digamma::codec::dglz2::encode_lit(data, model, encode_models_of(model),
+                                                 kDefaultParams, 8, unused),
                Status::kInvalid);
 
     const PackedLitModel packed = pack_model(model);
@@ -146,7 +147,8 @@ TEST(cuda_rans_encode_lit_rejects_zero_frequency) {
     data[0] = std::byte{1};  // context 0, symbol 1: no frequency
 
     EncoderOutput unused;
-    REQUIRE_EQ(digamma::codec::dglz2::encode_lit(data, model, kDefaultParams, 8, unused),
+    REQUIRE_EQ(digamma::codec::dglz2::encode_lit(data, model, encode_models_of(model),
+                                                 kDefaultParams, 8, unused),
                Status::kInvalid);
 
     const PackedLitModel packed = pack_model(model);

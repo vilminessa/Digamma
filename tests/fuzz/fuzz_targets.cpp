@@ -7,6 +7,7 @@
 
 extern "C" int FuzzFormatReader(const std::uint8_t*, std::size_t);
 extern "C" int FuzzDglzDecompress(const std::uint8_t*, std::size_t);
+extern "C" int FuzzDglz2Decode(const std::uint8_t*, std::size_t);
 extern "C" int FuzzLzDecode(const std::uint8_t*, std::size_t);
 extern "C" int FuzzRansFrame(const std::uint8_t*, std::size_t);
 extern "C" int FuzzUleb128(const std::uint8_t*, std::size_t);
@@ -18,6 +19,7 @@ namespace {
 
 constexpr Target kTargets[] = {
     {"dglz_decompress", &FuzzDglzDecompress},
+    {"dglz2_decode", &FuzzDglz2Decode},
     {"format_reader", &FuzzFormatReader},
     {"lz_decode", &FuzzLzDecode},
     {"lz_header", &FuzzLzHeader},
