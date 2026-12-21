@@ -65,6 +65,18 @@ digamma_set_warnings(digamma_cuda_dglz2_block_test)
 
 add_test(NAME unit.cuda.dglz2_block COMMAND digamma_cuda_dglz2_block_test)
 
+# Token-level parity of the GPU DGLZ2 parser with the CPU reference.
+add_executable(digamma_cuda_dglz2_parse_test dglz2_parse_test.cpp)
+target_include_directories(digamma_cuda_dglz2_parse_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+target_link_libraries(digamma_cuda_dglz2_parse_test PRIVATE
+    digamma_core
+    digamma_codec_dglz2
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_dglz2_parse_test)
+
+add_test(NAME unit.cuda.dglz2_parse COMMAND digamma_cuda_dglz2_parse_test)
+
 # GPU model building and the GPU encode path of DGLZ2.
 add_executable(digamma_cuda_rans_model_test rans_model_test.cpp)
 target_include_directories(digamma_cuda_rans_model_test PRIVATE

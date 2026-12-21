@@ -13,11 +13,13 @@ set(DIGAMMA_CUDA_SOURCES
     dglz2_backend.cpp
     dglz2_block_backend.cpp
     device.cpp
+    lz_parse.cpp
     rans.cpp
     rans_backend.cpp
     rans_lit.cpp
     resources.cpp
     kernels/checksum.cu
+    kernels/lz_parse.cu
     kernels/rans_decode.cu
     kernels/rans_decode_lit.cu
     kernels/rans_encode.cu
