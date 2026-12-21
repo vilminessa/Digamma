@@ -30,12 +30,25 @@ struct Token {
         kMatch,
     };
 
+    // 16 bytes: the three 32-bit fields first, then the two small ones. The
+    // order is part of the aggregate layout; use the factories below.
+    std::uint32_t position = 0;      // start position of the token
+    std::uint32_t length = 0;        // literal-run length or match length
+    std::uint32_t distance = 0;      // match distance, 0 for a literal run
+    std::int8_t rep_index = -1;      // 0..3 reused rep distance, -1 new distance / literal run
     Kind kind = Kind::kLiteralRun;
-    std::uint32_t position = 0;  // start position of the token
-    std::uint32_t length = 0;    // literal-run length or match length
-    std::uint32_t distance = 0;  // match distance, 0 for a literal run
-    int rep_index = -1;         // 0..3 reused rep distance, -1 new distance / literal run
+
+    [[nodiscard]] static Token literal(std::uint32_t position, std::uint32_t length) noexcept {
+        return Token{position, length, 0, -1, Kind::kLiteralRun};
+    }
+
+    [[nodiscard]] static Token match(std::uint32_t position, std::uint32_t length,
+                                    std::uint32_t distance, std::int8_t rep_index) noexcept {
+        return Token{position, length, distance, rep_index, Kind::kMatch};
+    }
 };
+
+static_assert(sizeof(Token) == 16, "Token is the hot per-token type: keep it at 16 bytes");
 
 struct ParseOptions {
     MatchFinderParams match_finder = kFastParams;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -217,9 +218,11 @@ struct Features {
 // What the token streams look like, before any feature decision.
 struct BlockStats {
     std::uint32_t size = 0;
-    std::uint64_t literals = 0;
+    std::uint64_t literals = 0;   // literal bytes
+    std::uint64_t match_bytes = 0;  // bytes covered by matches
     std::uint32_t matches = 0;
     std::uint32_t rep_matches = 0;
+    std::uint32_t short_matches = 0;  // matches shorter than kMinMatchEnc (repeat-only)
 };
 
 [[nodiscard]] BlockStats stats_of(const std::vector<Token>& tokens, std::uint32_t size) noexcept {
@@ -230,20 +233,45 @@ struct BlockStats {
             stats.literals += token.length;
         } else {
             ++stats.matches;
+            stats.match_bytes += token.length;
             if (token.rep_index >= 0) {
                 ++stats.rep_matches;
+            }
+            if (token.length < lz::kMinMatchEnc) {
+                ++stats.short_matches;
             }
         }
     }
     return stats;
 }
 
+// Clears `streams` for a new token list and reserves what that list can need:
+// every byte is a literal or part of a match, so LIT is exactly
+// size - match_bytes, and each match contributes at most one value to
+// LL/ML/D*/REP. The nine vectors keep their capacity across calls.
+void reset_streams(TokenStreams& streams, std::uint32_t segments, const BlockStats& stats) {
+    for (std::vector<std::byte>& stream : streams.data) {
+        stream.clear();
+    }
+    for (std::vector<std::uint32_t>& sizes : streams.segment_sizes) {
+        sizes.assign(segments, 0);
+    }
+    const std::size_t literal_bytes = static_cast<std::size_t>(stats.size - stats.match_bytes);
+    streams.stream(StreamIndex::kLit).reserve(literal_bytes);
+    streams.stream(StreamIndex::kLl).reserve(stats.matches + 1);
+    for (const StreamIndex index :
+         {StreamIndex::kMl, StreamIndex::kD0, StreamIndex::kD1, StreamIndex::kD2, StreamIndex::kRep}) {
+        streams.stream(index).reserve(stats.matches);
+    }
+}
+
 // Distributes the tokens over the eight streams. With `rep` false every match
 // writes its distance bytes, whatever the parser recorded.
 [[nodiscard]] Status build_streams(const std::vector<Token>& tokens, std::span<const std::byte> data,
-                                   const Config& config, bool rep, TokenStreams& streams) {
-    streams = TokenStreams{};
-    streams.resize_segments(num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift));
+                                   const Config& config, bool rep, TokenStreams& streams,
+                                   const BlockStats& stats) {
+    reset_streams(streams, num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift),
+                  stats);
     for (const Token& token : tokens) {
         const std::uint32_t segment = segment_of(token.position, config.segment_shift);
         if (token.kind == Token::Kind::kLiteralRun) {
@@ -281,9 +309,10 @@ struct BlockStats {
 // Only the LIT stream and its per-segment sizes: the context heuristic needs
 // the literal order and the segment bounds, not the other seven streams.
 void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> data,
-                 std::uint8_t segment_shift, std::uint32_t segments,
+                 std::uint8_t segment_shift, std::uint32_t segments, std::uint64_t literal_bytes,
                  std::vector<std::byte>& literals, std::vector<std::uint32_t>& segment_sizes) {
     literals.clear();
+    literals.reserve(static_cast<std::size_t>(literal_bytes));
     segment_sizes.assign(segments, 0);
     for (const Token& token : tokens) {
         if (token.kind != Token::Kind::kLiteralRun) {
@@ -303,27 +332,34 @@ void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> da
 // the surrounding literal runs. Every kept match keeps exactly one preceding
 // literal run (possibly empty), because the decoder expects one LL value per
 // match.
-[[nodiscard]] std::vector<Token> expand_short_matches(const std::vector<Token>& tokens) {
-    std::vector<Token> out;
+//
+// Writes into `out` (reused across calls) and returns true when anything was
+// expanded, so the caller can skip the pass when no short match exists.
+[[nodiscard]] bool expand_short_matches(const std::vector<Token>& tokens, std::vector<Token>& out) {
+    out.clear();
+    out.reserve(tokens.size());
+    bool changed = false;
     std::uint32_t literal_start = 0;
     std::uint32_t literal_end = 0;
     for (const Token& token : tokens) {
         if (token.kind == Token::Kind::kLiteralRun || token.length < lz::kMinMatchEnc) {
+            changed = changed || token.kind == Token::Kind::kMatch;
             literal_end = std::max(literal_end, token.position + token.length);
             continue;
         }
-        out.push_back(Token{Token::Kind::kLiteralRun, literal_start, literal_end - literal_start, 0, -1});
+        out.push_back(Token::literal(literal_start, literal_end - literal_start));
         out.push_back(token);
         literal_start = token.position + token.length;
         literal_end = literal_start;
     }
     if (literal_end > literal_start) {
-        out.push_back(Token{Token::Kind::kLiteralRun, literal_start, literal_end - literal_start, 0, -1});
+        out.push_back(Token::literal(literal_start, literal_end - literal_start));
     }
-    return out;
+    return changed;
 }
 
-// Heuristic for blocks above kAutoTrialLimit.
+// Heuristic for blocks above kAutoTrialLimit, used when the entropy estimate
+// below is not decisive.
 //
 // REP pays when it replaces the three D streams by one REP stream. That needs
 // either enough repeated distances to amortise the extra table and frames, or
@@ -352,11 +388,237 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     return features;
 }
 
+// --- entropy estimate of a feature combination ------------------------------
+//
+// For a block above kAutoTrialLimit all four REP x LIT_CTX combinations are
+// compared by their estimated payload size instead of trusting the heuristic:
+// the Shannon entropy of every stream histogram plus the fixed costs the real
+// packer pays anyway - one 512-byte table per present table, a frame header
+// (4 + 8*lanes) per non-empty (stream, segment), an 8-byte directory record per
+// (stream, segment), and the LIT presence bitmap. The histograms are
+// accumulated straight from the token list, so no stream is built and no rANS
+// frame is encoded for a losing candidate; the winner is packed exactly once.
+
+inline constexpr std::uint32_t kNoSegment = 0xFFFFFFFFu;
+
+// The winner replaces the heuristic only when it is cheaper by at least this
+// fraction: below it the estimate is not trusted over the heuristic.
+inline constexpr double kEstimateMargin = 0.003;  // 0.3%
+
+struct StreamEstimate {
+    std::array<std::array<std::uint64_t, rans::kSymbols>, kStreamCount> symbols{};
+    std::array<std::uint32_t, kStreamCount> non_empty_segments{};
+    std::array<std::uint32_t, kStreamCount> last_segment{};
+    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> lit{};
+    std::array<std::uint64_t, kMaxContexts> lit_totals{};
+    std::uint64_t lit_total = 0;
+    std::uint32_t lit_non_empty_segments = 0;
+    std::uint32_t lit_last_segment = kNoSegment;
+
+    StreamEstimate() {
+        last_segment.fill(kNoSegment);
+    }
+};
+
+void add_stream_symbol(StreamEstimate& estimate, std::size_t stream, std::uint32_t segment,
+                       std::uint8_t value) {
+    ++estimate.symbols[stream][value];
+    if (estimate.last_segment[stream] != segment) {
+        estimate.last_segment[stream] = segment;
+        ++estimate.non_empty_segments[stream];
+    }
+}
+
+void add_lz_stream(StreamEstimate& estimate, std::size_t stream, std::uint32_t segment,
+                   std::uint32_t value) {
+    if (value < 255) {
+        add_stream_symbol(estimate, stream, segment, static_cast<std::uint8_t>(value));
+        return;
+    }
+    add_stream_symbol(estimate, stream, segment, 255);
+    std::uint32_t rest = value - 255;
+    while (rest >= 0x80) {
+        add_stream_symbol(estimate, stream, segment, static_cast<std::uint8_t>((rest & 0x7Fu) | 0x80u));
+        rest >>= 7;
+    }
+    add_stream_symbol(estimate, stream, segment, static_cast<std::uint8_t>(rest));
+}
+
+// Histograms of the streams build_streams() would produce for `tokens`.
+void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::byte> data,
+                         bool rep, std::uint8_t segment_shift, std::uint8_t ctx_bits,
+                         StreamEstimate& estimate) {
+    std::uint8_t previous = 0;
+    std::uint32_t lit_segment = kNoSegment;
+    for (const Token& token : tokens) {
+        const std::uint32_t segment = segment_of(token.position, segment_shift);
+        if (token.kind == Token::Kind::kLiteralRun) {
+            if (segment != lit_segment) {
+                lit_segment = segment;
+                previous = 0;
+            }
+            for (std::uint32_t offset = 0; offset < token.length; ++offset) {
+                const std::uint8_t value = byte_value(data[token.position + offset]);
+                const std::uint8_t context =
+                    ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
+                ++estimate.lit[context][value];
+                ++estimate.lit_totals[context];
+                ++estimate.lit_total;
+                if (estimate.lit_last_segment != segment) {
+                    estimate.lit_last_segment = segment;
+                    ++estimate.lit_non_empty_segments;
+                }
+                previous = value;
+            }
+            add_lz_stream(estimate, to_index(StreamIndex::kLl), segment, token.length);
+        } else {
+            add_lz_stream(estimate, to_index(StreamIndex::kMl), segment, token.length - lz::kMinMatch);
+            const std::uint32_t dcode = token.distance - 1;
+            const std::uint8_t d0 = static_cast<std::uint8_t>(dcode & 0xFFu);
+            const std::uint8_t d1 = static_cast<std::uint8_t>((dcode >> 8) & 0xFFu);
+            const std::uint8_t d2 = static_cast<std::uint8_t>((dcode >> 16) & 0xFFu);
+            if (rep) {
+                const std::uint8_t code =
+                    static_cast<std::uint8_t>(token.rep_index >= 0 ? token.rep_index : 4);
+                add_stream_symbol(estimate, to_index(StreamIndex::kRep), segment, code);
+                if (token.rep_index < 0) {
+                    add_stream_symbol(estimate, to_index(StreamIndex::kD0), segment, d0);
+                    add_stream_symbol(estimate, to_index(StreamIndex::kD1), segment, d1);
+                    add_stream_symbol(estimate, to_index(StreamIndex::kD2), segment, d2);
+                }
+            } else {
+                add_stream_symbol(estimate, to_index(StreamIndex::kD0), segment, d0);
+                add_stream_symbol(estimate, to_index(StreamIndex::kD1), segment, d1);
+                add_stream_symbol(estimate, to_index(StreamIndex::kD2), segment, d2);
+            }
+        }
+    }
+}
+
+[[nodiscard]] double entropy_bytes(std::span<const std::uint64_t> histogram, std::uint64_t total) {
+    if (total == 0) {
+        return 0.0;
+    }
+    double bits = 0.0;
+    for (const std::uint64_t count : histogram) {
+        if (count != 0) {
+            bits += static_cast<double>(count) * std::log2(static_cast<double>(total) / static_cast<double>(count));
+        }
+    }
+    return bits / 8.0;
+}
+
+[[nodiscard]] bool histogram_empty(const std::array<std::uint64_t, rans::kSymbols>& histogram) {
+    return std::all_of(histogram.begin(), histogram.end(), [](std::uint64_t count) { return count == 0; });
+}
+
+// Estimated payload of one variant, in bytes.
+[[nodiscard]] double estimate_payload(const StreamEstimate& estimate, bool lit_ctx,
+                                      std::uint8_t ctx_bits, std::uint32_t lanes,
+                                      std::uint32_t segments) {
+    const double frame = 4.0 + 8.0 * static_cast<double>(lanes);
+    std::size_t present_streams = 0;
+    double bytes = static_cast<double>(kHeaderSize);
+
+    if (estimate.lit_total > 0) {
+        ++present_streams;
+        if (lit_ctx) {
+            bytes += static_cast<double>((std::size_t{1} << ctx_bits) + 7) / 8.0;
+            for (std::size_t context = 0; context < kMaxContexts; ++context) {
+                if (estimate.lit_totals[context] == 0) {
+                    continue;
+                }
+                bytes += entropy_bytes(estimate.lit[context], estimate.lit_totals[context]) +
+                         static_cast<double>(kTableBytes);
+            }
+        } else {
+            std::array<std::uint64_t, rans::kSymbols> pooled{};
+            for (std::size_t context = 0; context < kMaxContexts; ++context) {
+                for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
+                    pooled[symbol] += estimate.lit[context][symbol];
+                }
+            }
+            bytes += entropy_bytes(pooled, estimate.lit_total) + static_cast<double>(kTableBytes);
+        }
+        bytes += static_cast<double>(estimate.lit_non_empty_segments) * frame;
+    }
+
+    for (std::size_t stream = 1; stream < kStreamCount; ++stream) {
+        const auto& histogram = estimate.symbols[stream];
+        if (histogram_empty(histogram)) {
+            continue;
+        }
+        ++present_streams;
+        std::uint64_t total = 0;
+        for (const std::uint64_t count : histogram) {
+            total += count;
+        }
+        bytes += entropy_bytes(histogram, total) + static_cast<double>(kTableBytes) +
+                 static_cast<double>(estimate.non_empty_segments[stream]) * frame;
+    }
+    // Directory: one 8-byte record per (present stream, segment).
+    bytes += static_cast<double>(present_streams * segments * 8);
+    return bytes;
+}
+
+// Chooses among the four REP x LIT_CTX combinations (restricted to what the
+// configuration allows) by estimate_payload(). The heuristic wins unless the
+// estimate prefers a combination by at least kEstimateMargin.
+[[nodiscard]] Features choose_features_estimated(const std::vector<Token>& tokens,
+                                                 const std::vector<Token>& expanded,
+                                                 bool expansion_differs,
+                                                 std::span<const std::byte> data,
+                                                 const BlockStats& stats, const Config& config,
+                                                 std::uint8_t presence, std::uint32_t segments) {
+    const Features heuristic = choose_features(stats, presence, config);
+
+    StreamEstimate rep_estimate;
+    accumulate_estimate(tokens, data, true, config.segment_shift, config.lit_ctx_bits, rep_estimate);
+    StreamEstimate plain_estimate;
+    accumulate_estimate(expansion_differs ? expanded : tokens, data, false, config.segment_shift,
+                        config.lit_ctx_bits, plain_estimate);
+
+    double best_cost = std::numeric_limits<double>::infinity();
+    double second_cost = std::numeric_limits<double>::infinity();
+    Features best_features{};
+    for (const bool rep : {false, true}) {
+        if (rep && !config.rep) {
+            continue;
+        }
+        for (const bool lit_ctx : {false, true}) {
+            if (lit_ctx && config.lit_ctx_bits == 0) {
+                continue;
+            }
+            const double cost = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
+                                                 config.lit_ctx_bits, config.lanes, segments);
+            if (cost < best_cost) {
+                second_cost = best_cost;
+                best_cost = cost;
+                best_features = Features{rep, lit_ctx};
+            } else if (cost < second_cost) {
+                second_cost = cost;
+            }
+        }
+    }
+    if (best_cost * (1.0 + kEstimateMargin) <= second_cost) {
+        return best_features;
+    }
+    return heuristic;
+}
+
+// Buffers reused across pack_block calls: the per-lane encoder regions and the
+// assembled frame keep their capacity instead of being reallocated per
+// segment and per candidate.
+struct PackScratch {
+    EncoderOutput encoded;
+    std::vector<std::byte> frame;
+};
+
 // Entropy-codes one block: tables (LIT per context when lit_ctx), directory and
 // frames. The feature choice only affects this stage; the token streams come
 // from the LZ parse.
 [[nodiscard]] Status pack_block(const TokenStreams& streams, const BlockHeader& base, bool lit_ctx,
-                                std::uint8_t ctx_bits, std::uint32_t lanes,
+                                std::uint8_t ctx_bits, std::uint32_t lanes, PackScratch& scratch,
                                 std::vector<std::byte>& out) {
     BlockHeader header = base;
     header.stream_mask = stream_mask_of(streams);
@@ -463,10 +725,10 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     const std::size_t directory_offset = out.size();
     out.resize(directory_offset + entry_count * 8, std::byte{0});
 
-    // Reused across segments: the per-lane regions and the frame buffer keep
-    // their capacity instead of being reallocated for every segment.
-    EncoderOutput encoded;
-    std::vector<std::byte> frame;
+    // Reused across segments and calls: the per-lane regions and the frame
+    // buffer keep their capacity instead of being reallocated.
+    EncoderOutput& encoded = scratch.encoded;
+    std::vector<std::byte>& frame = scratch.frame;
     std::size_t entry_index = 0;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -540,8 +802,23 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
     base.segment_shift = config.segment_shift;
     base.num_segments = num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
 
+    // A match of length 3 (only a repeated match can be that short) has no
+    // representation once REP is dropped: it is expanded into literals only
+    // for a candidate that actually drops REP, and at most once.
+    std::vector<Token> expanded;
+    BlockStats expanded_stats;
+    bool expanded_ready = false;
+    const auto expanded_view = [&]() -> const std::vector<Token>& {
+        if (!expanded_ready) {
+            expanded_ready = true;
+            (void)expand_short_matches(tokens, expanded);
+            expanded_stats = stats_of(expanded, stats.size);
+        }
+        return expanded;
+    };
+
     // Candidate feature sets: forced, an exact two-way trial for small blocks,
-    // or the heuristic for large ones.
+    // or the estimate (with the heuristic as its fallback) for large ones.
     std::vector<Features> candidates;
     if (!config.adaptive) {
         candidates.push_back({config.rep, config.lit_ctx_bits > 0});
@@ -553,34 +830,36 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         // only, not a full token-stream build.
         std::vector<std::byte> literals;
         std::vector<std::uint32_t> lit_segments;
-        collect_lit(tokens, data, config.segment_shift, base.num_segments, literals, lit_segments);
+        collect_lit(tokens, data, config.segment_shift, base.num_segments, stats.literals, literals,
+                    lit_segments);
         const std::uint8_t presence =
             config.lit_ctx_bits > 0 ? lit_presence(literals, lit_segments, config.lit_ctx_bits) : 0;
-        candidates.push_back(choose_features(stats, presence, config));
+        const bool has_short = stats.short_matches > 0;
+        candidates.push_back(choose_features_estimated(tokens, has_short ? expanded_view() : tokens,
+                                                       has_short, data, stats, config, presence,
+                                                       base.num_segments));
     }
-
-    // A match of length 3 (only a repeated match can be that short) has no
-    // representation once REP is dropped: expand it into literals.
-    const std::vector<Token> expanded = expand_short_matches(tokens);
-    const bool expansion_differs = expanded.size() != tokens.size();
 
     TokenStreams streams;
     std::vector<std::byte> best;
     std::vector<std::byte> packed;
+    PackScratch pack_scratch;
     Features packed_features{};
     bool have_best = false;
     for (const Features& features : candidates) {
         if (have_best && features == packed_features) {
             continue;
         }
-        const bool use_expanded = !features.rep && expansion_differs;
+        const bool use_expanded = !features.rep && stats.short_matches > 0;
+        const std::vector<Token>& token_list = use_expanded ? expanded_view() : tokens;
+        const BlockStats& token_stats = use_expanded ? expanded_stats : stats;
         const Status stream_status =
-            build_streams(use_expanded ? expanded : tokens, data, config, features.rep, streams);
+            build_streams(token_list, data, config, features.rep, streams, token_stats);
         if (!ok(stream_status)) {
             return {stream_status, {}};
         }
-        const Status pack_status =
-            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes, packed);
+        const Status pack_status = pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits,
+                                              config.lanes, pack_scratch, packed);
         if (!ok(pack_status)) {
             return {pack_status, {}};
         }
