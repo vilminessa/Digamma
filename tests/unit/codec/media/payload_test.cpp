@@ -528,6 +528,13 @@ TEST(corrupt_zero_raw_with_bytes) {
     entry.streams.push_back({0, bytes_from("abc")});
     const std::vector<std::byte> payload = build_payload(std::span<const TestEntry>(&entry, 1));
     REQUIRE_EQ(decode_status(payload, 3), Status::kInvalid);
+
+    // The reverse: a stream that promises output but carries no bytes.
+    TestEntry empty_with_comp;
+    empty_with_comp.original_size = 3;
+    empty_with_comp.streams.push_back({3, {}, 0});
+    REQUIRE_EQ(decode_status(build_payload(std::span<const TestEntry>(&empty_with_comp, 1)), 3),
+               Status::kInvalid);
 }
 
 TEST(corrupt_inner_stream) {

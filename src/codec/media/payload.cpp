@@ -144,6 +144,11 @@ Status parse_layout(std::span<const std::byte> payload, std::uint32_t max_block_
             return Status::kTruncated;
         }
         entry.stream_count = std::to_integer<std::uint8_t>(payload[cursor++]);
+        // Bound the count before indexing the fixed stream array; recipe 0
+        // narrows it to exactly one stream.
+        if (entry.stream_count == 0 || entry.stream_count > kMaxStreamsPerEntry) {
+            return Status::kInvalid;
+        }
         if (entry.stream_count != kRecipeDglz2StreamCount) {
             return Status::kInvalid;
         }
@@ -159,8 +164,8 @@ Status parse_layout(std::span<const std::byte> payload, std::uint32_t max_block_
             if (failed(status)) {
                 return status;
             }
-            if (stream.raw_size == 0 && stream.comp_size != 0) {
-                return Status::kInvalid;
+            if ((stream.raw_size == 0) != (stream.comp_size == 0)) {
+                return Status::kInvalid;  // an empty stream has nothing to decode
             }
             if (stream.raw_size > entry.original_size) {
                 return Status::kInvalid;
