@@ -22,6 +22,7 @@ set(DIGAMMA_CUDA_SOURCES
     kernels/rans_decode_lit.cu
     kernels/rans_encode.cu
     kernels/rans_encode_lit.cu
+    kernels/rans_model.cu
     kernels/rans_reconstruct.cu)
 
 add_library(digamma_cuda OBJECT ${DIGAMMA_CUDA_SOURCES})

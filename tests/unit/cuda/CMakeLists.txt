@@ -65,6 +65,18 @@ digamma_set_warnings(digamma_cuda_dglz2_block_test)
 
 add_test(NAME unit.cuda.dglz2_block COMMAND digamma_cuda_dglz2_block_test)
 
+# GPU model building and the GPU encode path of DGLZ2.
+add_executable(digamma_cuda_rans_model_test rans_model_test.cpp)
+target_include_directories(digamma_cuda_rans_model_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+target_link_libraries(digamma_cuda_rans_model_test PRIVATE
+    digamma_core
+    digamma_codec_dglz2
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_rans_model_test)
+
+add_test(NAME unit.cuda.rans_model COMMAND digamma_cuda_rans_model_test)
+
 # GPU decode wired into the archiver: uses the private core registry header,
 # the DGLZ2 corpus helpers and the fs temp-dir helper.
 add_executable(digamma_cuda_archiver_test archiver_gpu_test.cpp)

@@ -102,6 +102,29 @@ struct RansEncodeLitLaunchArgs {
 // Launches the LIT encode kernel. Returns the CUDA status of the launch.
 [[nodiscard]] cudaError_t rans_encode_lit_launch(const RansEncodeLitLaunchArgs& args);
 
+// Entropy model building of one DGLZ2 block: per-stream and per-context
+// histograms (kernel 1), then the exact CPU normalize() over them (kernel 2).
+struct RansModelLaunchArgs {
+    const std::uint8_t* streams[8] = {};          // device token streams
+    std::uint32_t stream_sizes[8] = {};
+    const std::uint32_t* lit_segments = nullptr;  // device, per-segment literal counts
+    std::uint32_t lit_segment_count = 0;
+    std::uint8_t ctx_bits = 0;
+    std::uint64_t* stream_histogram = nullptr;    // device [8][256]
+    std::uint64_t* context_histogram = nullptr;   // device [8][256]
+    std::uint16_t* stream_freq = nullptr;         // device [8][256]
+    std::uint16_t* context_freq = nullptr;        // device [8][256]
+    cudaStream_t stream = nullptr;
+};
+
+// Histograms: one CTA per stream and one CTA per LIT segment. The histograms
+// must be zeroed by the caller; integer atomics make the counts independent of
+// the CTA order.
+[[nodiscard]] cudaError_t rans_model_histogram_launch(const RansModelLaunchArgs& args);
+
+// Normalizes the histograms into frequency tables with the CPU algorithm.
+[[nodiscard]] cudaError_t rans_model_normalize_launch(const RansModelLaunchArgs& args);
+
 struct RansDecodeLitLaunchArgs {
     const std::uint16_t* freq = nullptr;    // present contexts only, 256 u16 each
     std::uint8_t ctx_bits = 0;              // 0..3

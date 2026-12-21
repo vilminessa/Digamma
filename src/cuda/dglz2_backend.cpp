@@ -18,8 +18,10 @@
 #include <cuda_runtime.h>
 
 #include "cuda_util.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/cuda/rans.hpp"
 #include "digamma/cuda/rans_lit.hpp"
+#include "rans_internal.hpp"
 
 namespace digamma::cuda {
 namespace {
@@ -34,6 +36,12 @@ using codec::dglz2::Metrics;
 
 constexpr std::uint32_t kMaxLanes = 32;
 constexpr std::uint32_t kScale = 1u << 12;
+constexpr std::size_t kStreamCount = 8;
+constexpr std::size_t kAlign = 256;
+
+[[nodiscard]] std::size_t align_up(std::size_t value) noexcept {
+    return (value + kAlign - 1) & ~(kAlign - 1);
+}
 
 using detail::DeviceGuard;
 
@@ -259,6 +267,152 @@ public:
         metrics_.raw_bytes += job.total_symbols;
         ++metrics_.accelerated_calls;
         return {BackendError::kOk, codec::dglz2::Status::kOk};
+    }
+
+    // Model building after the CPU parser: histograms and normalize on the
+    // device, exactly the CPU rANS algorithm.
+    [[nodiscard]] codec::dglz2::ModelOutcome build_models(
+        const codec::dglz2::ModelJob& job, std::span<codec::rans::FrequencyTable> tables,
+        codec::dglz2::LitTables& lit) override {
+        using codec::dglz2::BackendError;
+        using codec::dglz2::ModelOutcome;
+        using codec::dglz2::Status;
+        ++metrics_.model_calls;
+        if (job.streams.size() != kStreamCount || tables.size() != kStreamCount ||
+            job.ctx_bits > 3) {
+            return {BackendError::kOk, Status::kInvalid};
+        }
+        std::uint64_t stream_bytes = 0;
+        for (const std::vector<std::byte>& stream : job.streams) {
+            stream_bytes += stream.size();
+        }
+        const std::uint64_t segment_bytes = job.lit_segments.size() * sizeof(std::uint32_t);
+        constexpr std::uint64_t kHistogramBytes =
+            2 * kStreamCount * 256 * sizeof(std::uint64_t);
+        constexpr std::uint64_t kFrequencyBytes = 2 * kStreamCount * 256 * sizeof(std::uint16_t);
+        const std::uint64_t estimate =
+            stream_bytes + segment_bytes + kHistogramBytes + kFrequencyBytes;
+        if (!budget_allows(estimate)) {
+            return {BackendError::kDeclined, Status::kOk};
+        }
+
+        const DeviceGuard guard(device_);
+        const std::size_t stream_offset = 0;
+        const std::size_t segment_offset = align_up(stream_offset + stream_bytes);
+        const std::size_t histogram_offset = align_up(segment_offset + segment_bytes);
+        const std::size_t frequency_offset = align_up(histogram_offset + kHistogramBytes);
+        const std::size_t total_bytes = frequency_offset + kFrequencyBytes;
+        core::Result<DeviceBuffer, core::ResourceError> scratch =
+            DeviceBuffer::allocate(total_bytes);
+        if (!scratch) {
+            return {BackendError::kOutOfMemory, Status::kOk};
+        }
+        DeviceBuffer buffer = std::move(scratch).value();
+        auto* const base = static_cast<std::uint8_t*>(buffer.data());
+        auto* const stream_data = reinterpret_cast<std::uint8_t*>(base + stream_offset);
+        auto* const segments = reinterpret_cast<std::uint32_t*>(base + segment_offset);
+        auto* const stream_histogram = reinterpret_cast<std::uint64_t*>(base + histogram_offset);
+        auto* const context_histogram = stream_histogram + kStreamCount * 256;
+        auto* const stream_freq = reinterpret_cast<std::uint16_t*>(base + frequency_offset);
+        auto* const context_freq = stream_freq + kStreamCount * 256;
+
+        std::uint64_t offset = 0;
+        for (const std::vector<std::byte>& stream : job.streams) {
+            if (!stream.empty()) {
+                if (const core::Result<void, core::ResourceError> copied = copy_h2d_async(
+                        stream_data + offset, stream.data(), stream.size(), stream_.handle());
+                    !copied) {
+                    return {BackendError::kDeviceError, Status::kOk};
+                }
+            }
+            offset += stream.size();
+        }
+        if (segment_bytes > 0) {
+            if (const core::Result<void, core::ResourceError> copied = copy_h2d_async(
+                    segments, job.lit_segments.data(), static_cast<std::size_t>(segment_bytes),
+                    stream_.handle());
+                !copied) {
+                return {BackendError::kDeviceError, Status::kOk};
+            }
+        }
+        // Zero both the histograms and the frequency tables: an empty context
+        // keeps a zero table (its presence bit must stay clear), and the
+        // normalize kernel only writes contexts with samples.
+        if (const cudaError_t status = cudaMemsetAsync(base + histogram_offset, 0,
+                                                      kHistogramBytes + kFrequencyBytes,
+                                                      stream_.handle());
+            status != cudaSuccess) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+
+        detail::RansModelLaunchArgs args;
+        offset = 0;
+        for (std::size_t index = 0; index < kStreamCount; ++index) {
+            args.streams[index] = stream_data + offset;
+            args.stream_sizes[index] = static_cast<std::uint32_t>(job.streams[index].size());
+            offset += job.streams[index].size();
+        }
+        args.lit_segments = segments;
+        args.lit_segment_count = static_cast<std::uint32_t>(job.lit_segments.size());
+        args.ctx_bits = job.ctx_bits;
+        args.stream_histogram = stream_histogram;
+        args.context_histogram = context_histogram;
+        args.stream_freq = stream_freq;
+        args.context_freq = context_freq;
+        args.stream = stream_.handle();
+        if (const cudaError_t status = detail::rans_model_histogram_launch(args);
+            status != cudaSuccess) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+        if (const cudaError_t status = detail::rans_model_normalize_launch(args);
+            status != cudaSuccess) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+        if (const core::Result<void, core::ResourceError> synchronized = stream_.synchronize();
+            !synchronized) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+
+        std::vector<std::uint16_t> frequencies(2 * kStreamCount * 256);
+        if (const core::Result<void, core::ResourceError> copied = copy_d2h(
+                stream_freq, frequencies.data(), kStreamCount * 256 * sizeof(std::uint16_t));
+            !copied) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+        if (const core::Result<void, core::ResourceError> copied = copy_d2h(
+                context_freq, frequencies.data() + kStreamCount * 256,
+                kStreamCount * 256 * sizeof(std::uint16_t));
+            !copied) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+
+        for (std::size_t index = 0; index < kStreamCount; ++index) {
+            tables[index] = codec::rans::FrequencyTable{};
+            if (job.streams[index].empty()) {
+                continue;
+            }
+            std::copy(frequencies.begin() + static_cast<std::ptrdiff_t>(index * 256),
+                      frequencies.begin() + static_cast<std::ptrdiff_t>((index + 1) * 256),
+                      tables[index].freq.begin());
+            codec::rans::build_cum(tables[index].freq, tables[index].cum);
+        }
+        lit = codec::dglz2::LitTables{};
+        lit.ctx_bits = job.ctx_bits;
+        const std::size_t context_count = std::size_t{1} << job.ctx_bits;
+        for (std::size_t context = 0; context < context_count; ++context) {
+            const std::size_t base_index = kStreamCount * 256 + context * 256;
+            std::uint32_t sum = 0;
+            for (std::size_t symbol = 0; symbol < 256; ++symbol) {
+                lit.tables[context].freq[symbol] = frequencies[base_index + symbol];
+                sum += frequencies[base_index + symbol];
+            }
+            if (sum == 0) {
+                continue;  // empty context: no table, the presence bit stays clear
+            }
+            lit.presence = static_cast<std::uint8_t>(lit.presence | (1u << context));
+            codec::rans::build_cum(lit.tables[context].freq, lit.tables[context].cum);
+        }
+        return {BackendError::kOk, Status::kOk};
     }
 
     [[nodiscard]] Metrics take_metrics() noexcept override {

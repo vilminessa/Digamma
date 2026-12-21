@@ -399,6 +399,55 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     return features;
 }
 
+// Builds the per-stream and per-context tables of one block. With an entropy
+// backend the model stage runs there (the CUDA adapter does the histograms and
+// normalize on the device); the direct CPU code is the reference and the
+// fallback when the backend declines.
+[[nodiscard]] ModelOutcome build_block_models(Backend* backend, const TokenStreams& streams,
+                                              std::uint8_t ctx_bits, bool lit_ctx,
+                                              std::uint8_t stream_mask,
+                                              std::array<FrequencyTable, kStreamCount>& tables,
+                                              LitModel& lit) {
+    if (backend != nullptr) {
+        LitTables lit_tables;
+        const ModelJob job{std::span<const std::vector<std::byte>>(streams.data),
+                           std::span<const std::uint32_t>(streams.segment_sizes[0]), ctx_bits,
+                           lit_ctx};
+        const ModelOutcome outcome = backend->build_models(job, tables, lit_tables);
+        if (outcome.error == BackendError::kOk) {
+            lit.ctx_bits = lit_tables.ctx_bits;
+            lit.presence = lit_tables.presence;
+            lit.tables = lit_tables.tables;
+            return outcome;
+        }
+        tables = {};
+        lit = LitModel{};
+    }
+    for (std::size_t index = 1; index < kStreamCount; ++index) {
+        if ((stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        const Status status = build_table(streams.data[index], tables[index]);
+        if (!ok(status)) {
+            return {BackendError::kOk, status};
+        }
+    }
+    if ((stream_mask & stream_bit(0)) != 0) {
+        if (lit_ctx) {
+            const Status status = build_lit_model(streams, ctx_bits, lit);
+            if (!ok(status)) {
+                return {BackendError::kOk, status};
+            }
+        } else {
+            const Status status = build_table(streams.data[0], tables[0]);
+            if (!ok(status)) {
+                return {BackendError::kOk, status};
+            }
+        }
+    }
+    return {BackendError::kOk, Status::kOk};
+}
+
 // Entropy-codes one block: tables (LIT per context when lit_ctx), directory and
 // frames. The feature choice only affects this stage; the token streams come
 // from the LZ parse.
@@ -418,27 +467,10 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
 
     std::array<FrequencyTable, kStreamCount> tables{};
     LitModel lit_model;
-    for (std::size_t index = 1; index < kStreamCount; ++index) {
-        if ((header.stream_mask & stream_bit(index)) == 0) {
-            continue;
-        }
-        const Status status = build_table(streams.data[index], tables[index]);
-        if (!ok(status)) {
-            return status;
-        }
-    }
-    if ((header.stream_mask & stream_bit(0)) != 0) {
-        if (lit_ctx) {
-            const Status status = build_lit_model(streams, ctx_bits, lit_model);
-            if (!ok(status)) {
-                return status;
-            }
-        } else {
-            const Status status = build_table(streams.data[0], tables[0]);
-            if (!ok(status)) {
-                return status;
-            }
-        }
+    const ModelOutcome model_outcome = build_block_models(
+        entropy_backend, streams, ctx_bits, lit_ctx, header.stream_mask, tables, lit_model);
+    if (!ok(model_outcome.status)) {
+        return model_outcome.status;
     }
 
     // Fixed prefix: header, optional LIT presence bitmap, frequency tables and

@@ -9,10 +9,12 @@
 // must produce the same bytes and the same statuses. A backend that cannot take
 // a job returns kDeclined and the codec redoes the block on the CPU.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/dglz2/params.hpp"
@@ -89,6 +91,31 @@ struct Metrics {
     std::uint64_t accelerated_calls = 0;
     std::uint64_t frames = 0;
     std::uint64_t raw_bytes = 0;
+    std::uint64_t model_calls = 0;  // build_models() calls
+};
+
+// One block's token streams plus the LIT configuration: the input of the
+// model-building stage that follows the LZ parser. `lit_segments` holds the
+// per-segment literal counts (the context chain restarts at every segment).
+struct ModelJob {
+    std::span<const std::vector<std::byte>> streams;  // eight token streams
+    std::span<const std::uint32_t> lit_segments;
+    std::uint8_t ctx_bits = 0;
+    bool lit_ctx = false;
+};
+
+// The LIT tables of a block: table c belongs to context c (absent contexts
+// stay zero). Mirrors the codec's LitModel without its decoder LUTs.
+struct LitTables {
+    std::uint8_t ctx_bits = 0;
+    std::uint8_t presence = 0;
+    std::array<rans::FrequencyTable, 8> tables{};
+};
+
+// Result of one build_models() call.
+struct ModelOutcome {
+    BackendError error = BackendError::kOk;
+    Status status = Status::kOk;
 };
 
 class Backend {
@@ -99,6 +126,15 @@ public:
     virtual ~Backend() = default;
 
     [[nodiscard]] virtual const char* name() const noexcept = 0;
+
+    // Builds the entropy models of one block from its token streams: one
+    // table per non-empty stream and, when lit_ctx is set, one per LIT
+    // context. `tables` has eight entries; `lit` is filled when lit_ctx is
+    // set. The reference algorithm is the CPU normalize() of the rANS layer,
+    // so an accelerated backend must produce exactly the same frequencies.
+    [[nodiscard]] virtual ModelOutcome build_models(const ModelJob& job,
+                                                    std::span<rans::FrequencyTable> tables,
+                                                    LitTables& lit) = 0;
 
     // Decodes every frame of the job into `out`, which has exactly
     // job.total_raw bytes. Never writes outside it. Implementations must not
