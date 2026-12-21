@@ -19,10 +19,10 @@
 #include "digamma/codec/detail/dglz2/token_block.hpp"
 #include "digamma/codec/detail/lz/copy_match.hpp"
 #include "digamma/codec/detail/lz/varint.hpp"
-#include "digamma/codec/rans/codec.hpp"
 #include "digamma/codec/detail/rans/encode_model.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
+#include "digamma/codec/rans/codec.hpp"
 #include "rans_ctx.hpp"
 
 namespace digamma::codec::dglz2 {
@@ -398,7 +398,7 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     // built once per stream (once per LIT context) instead of per segment.
     // This is also the single table-validation point of the frame loop.
     std::array<rans::EncodeModel, kStreamCount> encode_models{};
-    std::array<rans::EncodeModel, kMaxContexts> lit_encode_models{};
+    std::optional<std::array<rans::EncodeModel, kMaxContexts>> lit_encode_models;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
@@ -412,12 +412,13 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
         }
     }
     if (lit_ctx) {
+        lit_encode_models.emplace();
         for (std::size_t context = 0; context < kMaxContexts; ++context) {
             if ((lit_model.presence & (1u << context)) == 0) {
                 continue;
             }
             if (rans::build_encode_model(lit_model.tables[context], params,
-                                         lit_encode_models[context]) != rans::Status::kOk) {
+                                         (*lit_encode_models)[context]) != rans::Status::kOk) {
                 return Status::kInvalid;
             }
         }
@@ -481,7 +482,7 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
                 const std::span<const std::byte> slice(stream.data() + offset, raw_size);
                 Status status = Status::kInvalid;
                 if (index == 0 && lit_ctx) {
-                    status = encode_lit(slice, lit_model, lit_encode_models, params, lanes, encoded);
+                    status = encode_lit(slice, lit_model, *lit_encode_models, params, lanes, encoded);
                 } else {
                     status = from_rans_status(
                         rans::encode_with_model(slice, encode_models[index], lanes, encoded));
@@ -529,9 +530,6 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
 
     ParseOptions parse_options;
     parse_options.match_finder = config.max ? kMaxParams : kFastParams;
-    // The hash table scales with the block: 16 bits for tiny blocks up to 22
-    // bits (16 MiB of head entries) for blocks of 8 MiB and more.
-    parse_options.match_finder.hash_bits = hash_bits_for_size(data.size());
     parse_options.max_window = config.max_window;
     parse_options.max_match = lz::kMaxMatchEnc;
     parse_options.rep = config.rep;

@@ -16,18 +16,19 @@
 // that ends at the end of the block cannot overrun it.
 //
 // Strategy:
+//   - no overlap (distance >= length): one memcpy (also covers length 0 and
+//     the distance 1, length 1 case);
 //   - distance 1: memset (one repeated byte);
-//   - no overlap (distance >= length): one memcpy;
 //   - distance 2..7: the period is expanded into a u64 and stored word by
 //     word, advancing by a whole number of periods per store;
-//   - distance >= 8: 16-byte (distance >= 16) then 8-byte word copies, which
-//     only ever read bytes that were already written - or, for long matches,
-//     the doubling memcpy, which the C runtime vectorises;
+//   - distance >= 8: long matches use the doubling memcpy (the C runtime
+//     vectorises it); shorter ones use 16-byte copies only while distance is
+//     at least 16 (a 16-byte load must not read unwritten bytes), then 8-byte
+//     word copies, which only ever read bytes that were already written;
 //   - far sources of long matches are prefetched first;
 //   - the tail is always copied byte by byte, so no read or write goes past
 //     the match (a wild copy near the end of the block would overrun it).
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -63,9 +64,11 @@ inline void store_u64(std::byte* dst, uint64_t value) noexcept {
     std::memcpy(dst, &value, sizeof(value));
 }
 
-// Two independent 8-byte moves instead of an overlapping 16-byte memcpy
-// (which would be undefined for distance < 16). SSE2, guaranteed on x64,
-// moves the pair in one load and one store.
+// Copies 16 bytes from src to dst. Valid only when src + 16 <= dst (distance
+// >= 16 at the call site): a 16-byte load that overlaps the destination would
+// read bytes that are not written yet, so shorter distances use 8-byte word
+// copies instead. SSE2, guaranteed on x64, moves it in one load and one
+// store; elsewhere it is two independent 8-byte moves.
 inline void copy_16(std::byte* dst, const std::byte* src) noexcept {
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
     const __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
@@ -78,27 +81,23 @@ inline void copy_16(std::byte* dst, const std::byte* src) noexcept {
 #endif
 }
 
-// The `distance`-byte period before dst, repeated to fill a u64. Byte i of the
-// pattern is the i-th period byte (normalised to little-endian order), so a
-// store of the pattern always starts at phase 0.
+// The `distance`-byte period before dst, repeated to fill a u64. The pattern
+// is built in memory order: byte i of the stored word is the i-th period byte,
+// so a store of the pattern always starts at phase 0, on any endianness.
 inline uint64_t period_pattern(const std::byte* dst, uint32_t distance) noexcept {
-    uint64_t pattern = 0;
-    if constexpr (std::endian::native == std::endian::little) {
-        std::memcpy(&pattern, dst - distance, distance);
-    } else {
-        for (uint32_t index = 0; index < distance; ++index) {
-            pattern |= static_cast<uint64_t>(
-                           std::to_integer<uint8_t>(dst[static_cast<std::ptrdiff_t>(index) -
-                                                       static_cast<std::ptrdiff_t>(distance)]))
-                       << (8 * index);
-        }
+    std::byte bytes[8]{};
+    for (uint32_t index = 0; index < distance; ++index) {
+        bytes[index] = dst[static_cast<std::ptrdiff_t>(index) - static_cast<std::ptrdiff_t>(distance)];
     }
     // Double the valid bytes until the whole word is periodic.
-    uint32_t filled = distance;
-    while (filled < 8) {
-        pattern |= pattern << (filled * 8);
-        filled *= 2;
+    for (uint32_t filled = distance; filled < 8; filled *= 2) {
+        const uint32_t copy = filled < 8 - filled ? filled : 8 - filled;
+        for (uint32_t index = 0; index < copy; ++index) {
+            bytes[filled + index] = bytes[index];
+        }
     }
+    uint64_t pattern = 0;
+    std::memcpy(&pattern, bytes, sizeof(pattern));
     return pattern;
 }
 

@@ -141,6 +141,34 @@ TEST(rans_golden_multilane_renormalisation) {
     REQUIRE(decoded == input);
 }
 
+// A frequency-1 symbol forces a second renormalisation byte: the lane region
+// starts at one byte per symbol and must grow on demand. Hand-computed for
+// M = 4096, L = 2^23 and the table {'A': 4095, 'a': 1} (limit of 'a' = 2^19):
+// from x = 2^23 the first 'a' emits 0x00 (x = 2^15) and ends in 2^27 + 4095;
+// the second emits 0xFF (x = 2^19 + 15) and 0x0F (x = 2^11), ending in
+// 2^23 + 4095. Three bytes for two symbols: the one-byte-per-symbol
+// reservation is exhausted and the region doubles.
+TEST(rans_golden_second_renormalisation_byte) {
+    const auto table = rans_test::table_of({{'A', 4095}, {'a', 1}});
+    const auto input = rans_test::bytes_of("aa");
+
+    EncoderOutput encoded;
+    REQUIRE_EQ(encode(input, table, kDefaultParams, 1, encoded), Status::kOk);
+    REQUIRE_EQ(encoded.state.size(), std::size_t{1});
+    REQUIRE_EQ(encoded.state[0], std::uint32_t{0x00800FFF});
+    REQUIRE_EQ(encoded.regions[0].size(), std::size_t{3});
+    REQUIRE_EQ(std::to_integer<std::uint8_t>(encoded.regions[0][0]), std::uint8_t{0x0F});
+    REQUIRE_EQ(std::to_integer<std::uint8_t>(encoded.regions[0][1]), std::uint8_t{0xFF});
+    REQUIRE_EQ(std::to_integer<std::uint8_t>(encoded.regions[0][2]), std::uint8_t{0x00});
+
+    const auto lengths = rans_test::lane_lengths(encoded);
+    const auto payload = rans_test::concat_regions(encoded);
+    const auto lut = rans_test::lut_of(table, kDefaultParams.scale);
+    const auto decoded =
+        rans_test::decode_all(encoded.state, lengths, payload, 2, 2, lut, kDefaultParams);
+    REQUIRE(decoded == input);
+}
+
 // Exact on-disk bytes of a single-lane frame for the V2 table ("banana").
 TEST(rans_frame_golden_bytes_v2) {
     const auto table = rans_test::table_of({{'a', 2048}, {'b', 683}, {'n', 1365}});

@@ -16,6 +16,7 @@
 
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
 #include "test.hpp"
 
 namespace dglz2_test {
@@ -24,6 +25,7 @@ using digamma::codec::dglz2::CodecParams;
 using digamma::codec::dglz2::compress;
 using digamma::codec::dglz2::Config;
 using digamma::codec::dglz2::decompress;
+using digamma::codec::dglz2::kStreamCount;
 using digamma::codec::dglz2::params_of;
 using digamma::codec::dglz2::Result;
 using digamma::codec::dglz2::Status;
@@ -249,7 +251,7 @@ inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx
         cursor += out.bitmap_bytes;
     }
     out.tables_offset = cursor;
-    for (std::size_t stream = 0; stream < 8; ++stream) {
+    for (std::size_t stream = 0; stream < kStreamCount; ++stream) {
         if ((out.stream_mask & (1u << stream)) == 0) {
             continue;
         }
@@ -267,11 +269,11 @@ inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx
 }
 
 // Per-stream sums of the directory raw sizes.
-inline std::array<std::uint64_t, 8> stream_raw_totals(std::span<const std::byte> payload,
-                                                     const Layout& layout) {
-    std::array<std::uint64_t, 8> totals{};
+inline std::array<std::uint64_t, kStreamCount> stream_raw_totals(std::span<const std::byte> payload,
+                                                                 const Layout& layout) {
+    std::array<std::uint64_t, kStreamCount> totals{};
     std::size_t entry = 0;
-    for (std::size_t stream = 0; stream < 8; ++stream) {
+    for (std::size_t stream = 0; stream < kStreamCount; ++stream) {
         if ((layout.stream_mask & (1u << stream)) == 0) {
             continue;
         }
@@ -286,14 +288,14 @@ inline std::array<std::uint64_t, 8> stream_raw_totals(std::span<const std::byte>
 // Per-stream directory totals: raw is the number of symbols the stream
 // carries, comp is what its frames occupy ("cooked") after rANS.
 struct StreamTotals {
-    std::array<std::uint64_t, 8> raw{};
-    std::array<std::uint64_t, 8> comp{};
+    std::array<std::uint64_t, kStreamCount> raw{};
+    std::array<std::uint64_t, kStreamCount> comp{};
 };
 
 inline StreamTotals stream_totals(std::span<const std::byte> payload, const Layout& layout) {
     StreamTotals totals;
     std::size_t entry = 0;
-    for (std::size_t stream = 0; stream < 8; ++stream) {
+    for (std::size_t stream = 0; stream < kStreamCount; ++stream) {
         if ((layout.stream_mask & (1u << stream)) == 0) {
             continue;
         }
@@ -306,9 +308,10 @@ inline StreamTotals stream_totals(std::span<const std::byte> payload, const Layo
     return totals;
 }
 
-// The eight DGLZ2 streams in wire order (docs/DGLZ2.md §4.1).
+// The DGLZ2 streams in wire order (docs/DGLZ2.md §4.1).
 inline const char* stream_name(std::size_t index) {
-    static constexpr const char* kNames[8] = {"LIT", "LL", "ML", "D0", "D1", "D2", "REP", "SLOT"};
+    static constexpr const char* kNames[kStreamCount] = {"LIT", "LL", "ML", "D0",
+                                                         "D1",  "D2", "REP", "SLOT"};
     return kNames[index];
 }
 

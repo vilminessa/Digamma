@@ -1,6 +1,5 @@
 #include "digamma/codec/rans/codec.hpp"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -48,7 +47,7 @@ struct DecoderContext {
 
 // A byte the decoder never reads: it only backs the empty-payload case so the
 // region pointers are never formed from a null pointer.
-inline constexpr std::byte kUnusedByte{};
+constexpr std::byte kUnusedByte{};
 
 // Renormalises one lane with pointers. A well-formed frame needs at most two
 // bytes here (scale_bits <= 12); the trailing loop only runs for hostile
@@ -251,15 +250,15 @@ Status encode_with_model(std::span<const std::byte> symbols, const EncodeModel& 
     out.state.assign(lanes, model.lower_bound);
     out.regions.assign(lanes, {});
 
-    // Worst case per lane is two renormalisation bytes per symbol
-    // (docs/RANS.md §5.5: scale_bits <= 12), so the regions are reserved once
-    // and written through raw pointers; they are trimmed at the end.
+    // One byte per symbol per lane; a low-frequency symbol can need a second
+    // renormalisation byte, which LaneBuffer grows on demand (reserving the
+    // two-byte worst case up front would double the encoder's memory).
     const std::size_t count = symbols.size();
-    std::array<std::byte*, kMaxLanes> cursor{};
+    std::array<LaneBuffer, kMaxLanes> buffers{};
     for (std::uint32_t index = 0; index < lanes; ++index) {
         const std::size_t lane_symbols = count / lanes + ((count % lanes) > index ? 1 : 0);
-        out.regions[index].resize(lane_symbols * 2);
-        cursor[index] = out.regions[index].data();
+        out.regions[index].resize(lane_symbols);
+        buffers[index] = LaneBuffer(out.regions[index]);
     }
 
     // Symbol i belongs to lane i mod N; walking backwards the lane counter
@@ -267,36 +266,14 @@ Status encode_with_model(std::span<const std::byte> symbols, const EncodeModel& 
     std::size_t lane = symbols.empty() ? 0 : (symbols.size() - 1) % lanes;
     for (std::size_t index = symbols.size(); index-- > 0;) {
         const std::uint8_t symbol = std::to_integer<std::uint8_t>(symbols[index]);
-        const std::uint64_t limit = model.limits[symbol];
-        if (limit == 0) {
+        if (!encode_step(out.state[lane], model, symbol, buffers[lane])) {
             return Status::kInvalid;  // zero frequency
         }
-
-        std::uint32_t state = out.state[lane];
-        if (static_cast<std::uint64_t>(state) >= limit) {
-            *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
-            state >>= 8;
-            if (static_cast<std::uint64_t>(state) >= limit) {
-                *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
-                state >>= 8;
-            }
-        }
-        const Division division = divide(state, model.reciprocals[symbol]);
-        state = division.quotient * model.scale + division.remainder + model.cum[symbol];
-        out.state[lane] = state;
-
         lane = lane == 0 ? lanes - 1 : lane - 1;
     }
 
-    // Bytes were emitted last-to-first, so each region is reversed at the end.
     for (std::uint32_t index = 0; index < lanes; ++index) {
-        std::vector<std::byte>& region = out.regions[index];
-        // cursor is null only for a lane that never allocated (and got no
-        // symbols); subtracting two null pointers would be undefined.
-        const std::size_t written =
-            cursor[index] == nullptr ? 0 : static_cast<std::size_t>(cursor[index] - region.data());
-        region.resize(written);
-        std::reverse(region.begin(), region.end());
+        buffers[index].finish();
     }
     return Status::kOk;
 }
