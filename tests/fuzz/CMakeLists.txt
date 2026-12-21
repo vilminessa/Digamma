@@ -33,6 +33,7 @@ set(DIGAMMA_FUZZ_TARGETS
     rans_frame
     uleb128
     lz_header
+    media_payload
     stream)
 
 # Entry point names for the replay driver: one binary cannot hold one
@@ -46,6 +47,7 @@ set(DIGAMMA_FUZZ_ENTRIES
     rans_frame=FuzzRansFrame
     uleb128=FuzzUleb128
     lz_header=FuzzLzHeader
+    media_payload=FuzzMediaPayload
     stream=FuzzStream)
 
 # Seed corpus: generated from real encoder output, never committed.
