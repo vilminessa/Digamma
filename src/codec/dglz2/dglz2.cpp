@@ -529,7 +529,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         return {Status::kInvalid, {}};
     }
 
-    const ParseOptions parse_options = parse_options_for(config, data.size());
+    const ParseOptions parse_options = parse_options_for(config);
     const std::vector<Token> tokens = parse(data, parse_options);
     const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
 

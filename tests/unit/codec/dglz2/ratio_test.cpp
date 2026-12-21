@@ -94,7 +94,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
 
     // The production option assembly, shared with compress_impl: the probe
     // cannot drift from the codec's parse settings (hash table included).
-    const ParseOptions parse_options = parse_options_for(config, data.size());
+    const ParseOptions parse_options = parse_options_for(config);
 
     Clock::time_point start = Clock::now();
     const std::vector<Token> tokens = parse(data, parse_options);
