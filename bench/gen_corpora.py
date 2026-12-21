@@ -27,11 +27,13 @@ from __future__ import annotations
 import argparse
 import array
 import hashlib
+import io
 import json
 import math
 import os
 import random
 import shutil
+import struct
 import sys
 import tarfile
 import urllib.parse
@@ -113,6 +115,95 @@ DEFAULT_CORPORA = [
         "kind": "generated",
         "generator": "precompressed",
         "params": {"size": 2 * MIB, "seed": 99},
+    },
+    {
+        "name": "media-raster",
+        "kind": "generated",
+        "generator": "media_raster",
+        "params": {
+            "seed": 611,
+            "photo_width": 1024,
+            "photo_height": 768,
+            "screenshot_width": 640,
+            "screenshot_height": 512,
+            "palette_width": 512,
+            "palette_height": 512,
+            "gray16_width": 512,
+            "gray16_height": 512,
+        },
+    },
+    {
+        "name": "media-pcm",
+        "kind": "generated",
+        "generator": "media_pcm",
+        "params": {
+            "seed": 612,
+            "music_rate": 44100,
+            "speech_rate": 22050,
+            "music_seconds": 10.0,
+            "silence_seconds": 4.0,
+            "speech_seconds": 6.0,
+            "music8_seconds": 8.0,
+            "speech24_seconds": 4.0,
+            "music24_seconds": 3.0,
+        },
+    },
+    {
+        "name": "media-meta",
+        "kind": "generated",
+        "generator": "media_meta",
+        "params": {
+            "png": {
+                "seed": 613,
+                "width": 256,
+                "height": 192,
+                "text_bytes": 280000,
+                "ztext_bytes": 140000,
+            },
+            "tiff": {
+                "seed": 614,
+                "width": 320,
+                "height": 240,
+                "maker_note_bytes": 180000,
+                "comment_bytes": 90000,
+            },
+            "wav": {"seed": 615, "seconds": 2.0},
+        },
+    },
+    {
+        "name": "media-mixed",
+        "kind": "generated",
+        "generator": "media_mixed",
+        "params": {
+            "seed": 616,
+            "text_bytes": 2 * MIB,
+            "json_bytes": 128 * 1024,
+            "random_bytes": 2560 * 1024,
+            "zip_text_bytes": 2 * MIB,
+            "zip_random_bytes": 512 * 1024,
+            "raster": {
+                "seed": 617,
+                "photo_width": 512,
+                "photo_height": 384,
+                "screenshot_width": 320,
+                "screenshot_height": 240,
+                "palette_width": 256,
+                "palette_height": 256,
+                "gray16_width": 256,
+                "gray16_height": 256,
+            },
+            "pcm": {
+                "seed": 618,
+                "music_rate": 44100,
+                "speech_rate": 22050,
+                "music_seconds": 3.0,
+                "silence_seconds": 1.0,
+                "speech_seconds": 2.0,
+                "music8_seconds": 2.0,
+                "speech24_seconds": 1.0,
+                "music24_seconds": 1.0,
+            },
+        },
     },
     {
         "name": "enwik8",
@@ -495,6 +586,504 @@ def gen_precompressed(params: dict) -> dict[str, bytes]:
     return {"data.z": zlib.compress(rng.randbytes(int(params["size"])), 9)}
 
 
+# -- media: raster planes ---------------------------------------------------
+
+
+def _clamp_u8(value: float) -> int:
+    if value <= 0:
+        return 0
+    if value >= 255:
+        return 255
+    return int(value)
+
+
+def _pack_u16(values) -> bytes:
+    data = array.array("H", values)
+    if data.itemsize != 2:
+        return b"".join(int(value).to_bytes(2, "little") for value in values)
+    if sys.byteorder != "little":
+        data.byteswap()
+    return data.tobytes()
+
+
+def _noise_tile(rng: random.Random, size: int = 64) -> list[int]:
+    return [rng.randint(-16, 16) for _ in range(size * size)]
+
+
+def _raster_photo(width: int, height: int, rng: random.Random) -> bytes:
+    """Smooth 2-D gradients with a little grain: photo-like RGB."""
+    noise = _noise_tile(rng)
+    columns = []
+    for x in range(width):
+        u = x / max(1, width - 1)
+        columns.append((u, math.sin(u * 9.4 + 0.4), math.cos(u * 5.1 - 1.3)))
+    out = bytearray(width * height * 3)
+    pos = 0
+    for y in range(height):
+        v = y / max(1, height - 1)
+        glow = 0.5 + 0.5 * math.sin(v * 6.0)
+        for x in range(width):
+            u, sx, cx = columns[x]
+            grain = noise[((x * 13 + y * 7) & 63) * 64 + ((x * 5 + y * 11) & 63)] * 0.5
+            r = 96 + 70 * (0.5 + 0.5 * math.sin(6.0 * u + 2.4 * v)) + 30 * sx + grain
+            g = 88 + 80 * (0.5 + 0.5 * math.sin(5.0 * v + 1.7 * u + 1.0)) + 24 * cx + grain
+            b = 116 + 60 * (0.5 + 0.5 * math.sin(4.0 * (u + v))) + 20 * (u - v) + 24 * glow + grain
+            out[pos] = _clamp_u8(r)
+            out[pos + 1] = _clamp_u8(g)
+            out[pos + 2] = _clamp_u8(b)
+            pos += 3
+    return bytes(out)
+
+
+def _raster_screenshot(width: int, height: int, rng: random.Random) -> bytes:
+    """Flat UI panels and text-like runs: screenshot-like RGB."""
+    image = bytearray(b"\xec\xee\xf1" * (width * height))
+
+    def rect(x0: int, y0: int, w: int, h: int, color: tuple[int, int, int]) -> None:
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(width, x0 + w), min(height, y0 + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        row = bytes(color) * (x1 - x0)
+        for y in range(y0, y1):
+            start = (y * width + x0) * 3
+            image[start : start + len(row)] = row
+
+    rect(0, 0, width, 28, (32, 32, 38))
+    rect(0, 28, 92, height - 28, (246, 246, 248))
+    for index, color in enumerate(((214, 88, 80), (222, 196, 84), (92, 186, 104))):
+        rect(10 + index * 14, 10, 9, 9, color)
+    for index in range((height - 40) // 24):
+        shade = (206, 210, 220) if index % 3 else (176, 198, 240)
+        rect(8, 42 + index * 24, 78, 16, shade)
+    margin = 104
+    rect(margin, 44, width - margin - 12, 118, (255, 255, 255))
+    panel = (width - margin - 18) // 2
+    rect(margin, 174, panel, 96, (250, 250, 252))
+    rect(margin + panel + 6, 174, panel, 96, (250, 250, 252))
+    y = 52
+    while y < 150:
+        x = margin + 8
+        while x < width - 24:
+            run = rng.randint(18, 84)
+            rect(x, y, min(run, width - 20 - x), 6, (58, 58, 68))
+            x += run + rng.randint(5, 14)
+        y += rng.randint(10, 16)
+    for row in range(4):
+        rect(margin + 8, 182 + row * 20, rng.randint(40, 120), 8, (120, 120, 132))
+    return bytes(image)
+
+
+def _raster_palette(width: int, height: int, rng: random.Random) -> bytes:
+    """8-bit palette indices: flat colour fields, a dithered ramp and speckle."""
+    bayer = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
+    out = bytearray(width * height)
+    pos = 0
+    for y in range(height):
+        band = (y * 6) // height
+        for x in range(width):
+            if band < 2:
+                value = 0 if x < width // 3 else 7 if x < 2 * width // 3 else 15
+                if height // 4 < y < height // 2 and x > width // 4:
+                    value = 3
+            elif band < 4:
+                value = ((x * 24) // width + (y * 3) // height) & 31
+            else:
+                threshold = ((x * 7 + y * 3) % 32) / 32.0
+                value = 40 + int(threshold * 20)
+                if bayer[y & 3][x & 3] / 16.0 < threshold % 0.25:
+                    value += 1
+                if rng.random() < 0.02:
+                    value = rng.randrange(256)
+            out[pos] = value
+            pos += 1
+    return bytes(out)
+
+
+def _raster_gray16(width: int, height: int, rng: random.Random) -> bytes:
+    """16-bit grayscale: smooth field plus texture, little-endian samples."""
+    values = array.array("H")
+    for y in range(height):
+        for x in range(width):
+            field = 30000 + 12000 * math.sin(x / 41.0) * math.cos(y / 57.0)
+            texture = 1800 * math.sin((x + 2 * y) / 7.0) + rng.randint(-700, 700)
+            values.append(max(0, min(65535, int(field + texture))))
+    return _pack_u16(values)
+
+
+def gen_media_raster(params: dict) -> dict[str, bytes]:
+    """Photo-like, screenshot-like, palette and 16-bit grayscale rasters."""
+    rng = random.Random(int(params["seed"]))
+    return {
+        "photo-rgb.raw": _raster_photo(
+            int(params["photo_width"]), int(params["photo_height"]), rng
+        ),
+        "screenshot-rgb.raw": _raster_screenshot(
+            int(params["screenshot_width"]), int(params["screenshot_height"]), rng
+        ),
+        "palette-idx.raw": _raster_palette(
+            int(params["palette_width"]), int(params["palette_height"]), rng
+        ),
+        "gray16.raw": _raster_gray16(
+            int(params["gray16_width"]), int(params["gray16_height"]), rng
+        ),
+    }
+
+
+# -- media: PCM audio -------------------------------------------------------
+
+
+def _wav_chunk(kind: bytes, payload: bytes) -> bytes:
+    chunk = kind + struct.pack("<I", len(payload)) + payload
+    return chunk + b"\0" if len(payload) & 1 else chunk
+
+
+def _wav_file(channels: int, rate: int, bits: int, data: bytes, extra_chunks=()) -> bytes:
+    """Canonical PCM RIFF/WAVE: fmt, optional extra chunks, padded data chunk."""
+    block_align = channels * (bits // 8)
+    fmt = struct.pack("<HHIIHH", 1, channels, rate, rate * block_align, block_align, bits)
+    body = _wav_chunk(b"fmt ", fmt)
+    for chunk in extra_chunks:
+        body += chunk
+    body += _wav_chunk(b"data", data)
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
+
+
+def _music_samples(frames: int, rate: int) -> list[float]:
+    """Sum of harmonics under a per-beat envelope: music-like."""
+    notes = (0, 4, 7, 5, 9, 4, 0, 7)
+    beat = max(1, rate // 2)
+    samples: list[float] = []
+    phase1 = phase2 = phase3 = 0.0
+    for index in range(frames):
+        chord = notes[(index // beat) % len(notes)]
+        base = 110.0 * (2.0 ** (chord / 12.0))
+        tick = (index % beat) / beat
+        envelope = (1.0 - math.exp(-40.0 * tick)) * math.exp(-3.0 * tick)
+        vibrato = 1.0 + 0.006 * math.sin(2.0 * math.pi * 5.2 * index / rate)
+        step = 2.0 * math.pi * base * vibrato / rate
+        phase1 += step
+        phase2 += step * 1.5
+        phase3 += step * 2.0
+        samples.append(
+            envelope * (0.5 * math.sin(phase1) + 0.28 * math.sin(phase2) + 0.16 * math.sin(phase3))
+        )
+    return samples
+
+
+def _speech_samples(frames: int, rate: int, rng: random.Random) -> list[float]:
+    """Formant-ish tones under a syllable envelope: speech-like."""
+    samples: list[float] = []
+    syllable = max(1, int(rate * 0.18))
+    phase1 = phase2 = phase3 = 0.0
+    for index in range(frames):
+        t = index / rate
+        f0 = 120.0 + 30.0 * math.sin(2.0 * math.pi * 0.7 * t) + 10.0 * math.sin(2.0 * math.pi * 3.1 * t)
+        position = index % syllable
+        envelope = math.sin(math.pi * position / syllable) ** 2
+        if (index // syllable) % 7 == 6:
+            envelope *= 0.08
+        step = 2.0 * math.pi * f0 / rate
+        phase1 += step
+        phase2 += step * 2.4
+        phase3 += step * 5.1
+        samples.append(
+            envelope
+            * (
+                0.55 * math.sin(phase1)
+                + 0.25 * math.sin(phase2)
+                + 0.08 * math.sin(phase3)
+                + 0.02 * rng.uniform(-1.0, 1.0)
+            )
+        )
+    return samples
+
+
+def _pcm_bytes(samples: list[float], bits: int) -> bytes:
+    """Quantize [-1, 1] floats: 8-bit unsigned, 16/24-bit signed little-endian."""
+    if bits == 8:
+        return bytes(max(0, min(255, int(round(128 + value * 127)))) for value in samples)
+    if bits == 16:
+        data = array.array(
+            "h", (max(-32768, min(32767, int(round(value * 32767)))) for value in samples)
+        )
+        if sys.byteorder != "little":
+            data.byteswap()
+        return data.tobytes()
+    if bits == 24:
+        out = bytearray()
+        for value in samples:
+            signed = max(-8388608, min(8388607, int(round(value * 8388607))))
+            out += (signed & 0xFFFFFF).to_bytes(3, "little")
+        return bytes(out)
+    raise ValueError(f"unsupported PCM width: {bits}")
+
+
+def _stereo(samples: list[float], delay: int = 220, gain: float = 0.92) -> list[float]:
+    """Interleave a channel and a delayed, slightly quieter copy: stereo width."""
+    out: list[float] = []
+    for index, value in enumerate(samples):
+        out.append(value)
+        out.append(samples[index - delay] * gain if index >= delay else 0.0)
+    return out
+
+
+def gen_media_pcm(params: dict) -> dict[str, bytes]:
+    """WAV variants: stereo music, silence, mono speech, 8/16/24-bit."""
+    rng = random.Random(int(params["seed"]))
+    music_rate = int(params.get("music_rate", 44100))
+    speech_rate = int(params.get("speech_rate", 22050))
+
+    music = _music_samples(int(float(params["music_seconds"]) * music_rate), music_rate)
+    silence_frames = int(float(params["silence_seconds"]) * music_rate)
+    speech = _speech_samples(int(float(params["speech_seconds"]) * speech_rate), speech_rate, rng)
+    # Odd sample count on purpose: the data chunk needs a pad byte.
+    music8 = _music_samples((int(float(params["music8_seconds"]) * speech_rate) + 1) | 1, speech_rate)
+    speech24 = _speech_samples(int(float(params["speech24_seconds"]) * speech_rate), speech_rate, rng)
+    music24 = _music_samples(int(float(params["music24_seconds"]) * music_rate), music_rate)
+
+    return {
+        "music-stereo-16.wav": _wav_file(2, music_rate, 16, _pcm_bytes(_stereo(music), 16)),
+        "silence-stereo-16.wav": _wav_file(2, music_rate, 16, b"\0" * (silence_frames * 4)),
+        "speech-mono-16.wav": _wav_file(1, speech_rate, 16, _pcm_bytes(speech, 16)),
+        "music-mono-8.wav": _wav_file(1, speech_rate, 8, _pcm_bytes(music8, 8)),
+        "speech-mono-24.wav": _wav_file(1, speech_rate, 24, _pcm_bytes(speech24, 24)),
+        "music-stereo-24.wav": _wav_file(2, music_rate, 24, _pcm_bytes(_stereo(music24), 24)),
+    }
+
+
+# -- media: metadata containers ---------------------------------------------
+
+
+def _prose_bytes(rng: random.Random, target: int, words: list[str] | None = None) -> bytes:
+    parts: list[str] = []
+    total = 0
+    while total < target:
+        chunk = _paragraph(rng, words or (_EN_WORDS if rng.random() < 0.7 else _RU_WORDS))
+        parts.append(chunk)
+        total += len(chunk.encode("utf-8"))
+    return "".join(parts).encode("utf-8")
+
+
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(payload))
+        + kind
+        + payload
+        + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+    )
+
+
+def _png_file(params: dict) -> bytes:
+    """A valid PNG with tEXt, iTXt and zTXt chunks plus a noisy gradient."""
+    rng = random.Random(int(params["seed"]))
+    width, height = int(params["width"]), int(params["height"])
+    rows = []
+    for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+            row += bytes(
+                (
+                    _clamp_u8(120 + 90 * math.sin(x / 24.0) + rng.randint(-4, 4)),
+                    _clamp_u8(110 + 80 * math.sin(y / 19.0 + 1.0) + rng.randint(-4, 4)),
+                    _clamp_u8(140 + 60 * math.sin((x + y) / 31.0) + rng.randint(-4, 4)),
+                )
+            )
+        rows.append(bytes(row))
+    image = zlib.compress(b"".join(rows), 6)
+    text = _prose_bytes(rng, int(params["text_bytes"]))
+    ztext = zlib.compress(_prose_bytes(rng, int(params["ztext_bytes"])), 6)
+    chunks = [
+        _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)),
+        _png_chunk(b"tEXt", b"Software\0digamma-bench media generator"),
+        _png_chunk(b"tEXt", b"Author\0Digamma benchmark harness"),
+        _png_chunk(b"iTXt", b"Comment\0\0\0en\0Comment\0" + text),
+        _png_chunk(b"zTXt", b"Description\0\0" + ztext),
+    ]
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks) + _png_chunk(b"IDAT", image) + _png_chunk(b"IEND", b"")
+
+
+_TIFF_ASCII, _TIFF_SHORT, _TIFF_LONG, _TIFF_UNDEFINED = 2, 3, 4, 7
+_TIFF_SIZES = {_TIFF_ASCII: 1, _TIFF_SHORT: 2, _TIFF_LONG: 4, _TIFF_UNDEFINED: 1}
+
+
+def _tiff_ifd(entries: list[tuple[int, int, bytes]], start: int) -> tuple[bytes, int]:
+    """Serialize an IFD at *start*; (tag, type, payload) entries.
+
+    The element count is derived from the payload length; values longer than
+    four bytes move to the value area behind the directory.
+    """
+    directory = bytearray(struct.pack("<H", len(entries)))
+    values = bytearray()
+    for tag, typ, payload in entries:
+        count = len(payload) // _TIFF_SIZES[typ]
+        if len(payload) <= 4:
+            directory += struct.pack("<HHI", tag, typ, count) + payload.ljust(4, b"\0")
+        else:
+            offset = start + 2 + 12 * len(entries) + 4 + len(values)
+            directory += struct.pack("<HHII", tag, typ, count, offset)
+            values += payload
+            if len(values) & 1:
+                values += b"\0"
+    directory += struct.pack("<I", 0)
+    return bytes(directory) + bytes(values), start + len(directory) + len(values)
+
+
+def _exif_blob(rng: random.Random, size: int) -> bytes:
+    parts = [b"DIGAMMA\0", struct.pack("<II", 1, 0), b"media-corpus\0"]
+    total = sum(len(part) for part in parts)
+    while total < size:
+        roll = rng.random()
+        if roll < 0.3:
+            piece = struct.pack("<I", rng.randrange(1 << 32))
+        elif roll < 0.5:
+            piece = rng.randbytes(rng.randint(4, 32))
+        else:
+            piece = _sentence(rng, _EN_WORDS).encode("ascii", "ignore")
+        parts.append(piece)
+        total += len(piece)
+    return b"".join(parts)[:size]
+
+
+def _tiff_file(params: dict) -> bytes:
+    """Little-endian TIFF with an EXIF sub-IFD, MakerNote and UserComment."""
+    rng = random.Random(int(params["seed"]))
+    width, height = int(params["width"]), int(params["height"])
+    strip = bytearray()
+    for y in range(height):
+        for x in range(width):
+            strip += bytes(
+                (
+                    _clamp_u8(100 + 80 * math.sin(x / 18.0) + rng.randint(-6, 6)),
+                    _clamp_u8(110 + 70 * math.cos(y / 23.0) + rng.randint(-6, 6)),
+                    _clamp_u8(130 + 50 * math.sin((x - y) / 29.0) + rng.randint(-6, 6)),
+                )
+            )
+    strip = bytes(strip)
+    maker_note = _exif_blob(rng, int(params["maker_note_bytes"]))
+    user_comment = b"ASCII\0\0\0" + _prose_bytes(rng, int(params["comment_bytes"]), _EN_WORDS)
+    date_time = b"2024:05:17 12:34:56\0"
+
+    def ifd0(exif_offset: int, strip_offset: int) -> list[tuple[int, int, bytes]]:
+        return [
+            (0x0100, _TIFF_LONG, struct.pack("<I", width)),
+            (0x0101, _TIFF_LONG, struct.pack("<I", height)),
+            (0x0102, _TIFF_SHORT, struct.pack("<HHH", 8, 8, 8)),
+            (0x0103, _TIFF_SHORT, struct.pack("<H", 1)),
+            (0x0106, _TIFF_SHORT, struct.pack("<H", 2)),
+            (0x010E, _TIFF_ASCII, b"raster strip with EXIF metadata\0"),
+            (0x0111, _TIFF_LONG, struct.pack("<I", strip_offset)),
+            (0x0115, _TIFF_SHORT, struct.pack("<H", 3)),
+            (0x0116, _TIFF_LONG, struct.pack("<I", height)),
+            (0x0117, _TIFF_LONG, struct.pack("<I", len(strip))),
+            (0x011C, _TIFF_SHORT, struct.pack("<H", 1)),
+            (0x0131, _TIFF_ASCII, b"Digamma media corpus\0"),
+            (0x0132, _TIFF_ASCII, date_time),
+            (0x8769, _TIFF_LONG, struct.pack("<I", exif_offset)),
+        ]
+
+    exif_entries = [
+        (0x9000, _TIFF_UNDEFINED, b"0232"),
+        (0x9003, _TIFF_ASCII, b"2024:05:17 12:30:00\0"),
+        (0x9004, _TIFF_ASCII, b"2024:05:17 12:31:11\0"),
+        (0x927C, _TIFF_UNDEFINED, maker_note),
+        (0x9286, _TIFF_UNDEFINED, user_comment),
+        (0xA002, _TIFF_LONG, struct.pack("<I", width)),
+        (0xA003, _TIFF_LONG, struct.pack("<I", height)),
+    ]
+
+    # IFD0 first: its size fixes the EXIF offset, the EXIF size fixes the strip.
+    _, exif_start = _tiff_ifd(ifd0(0, 0), 8)
+    _, strip_start = _tiff_ifd(exif_entries, exif_start)
+    ifd0_bytes, _ = _tiff_ifd(ifd0(exif_start, strip_start), 8)
+    exif_bytes, _ = _tiff_ifd(exif_entries, exif_start)
+    return b"II" + struct.pack("<HI", 42, 8) + ifd0_bytes + exif_bytes + strip
+
+
+def _wav_info_chunk(fields: list[tuple[bytes, bytes]]) -> bytes:
+    payload = b"INFO"
+    for key, text in fields:
+        payload += key + struct.pack("<I", len(text)) + text
+        if len(text) & 1:
+            payload += b"\0"
+    return _wav_chunk(b"LIST", payload)
+
+
+def _wav_meta_file(params: dict) -> bytes:
+    """A WAV with a LIST/INFO metadata chunk (one odd-sized field)."""
+    rate = 22050
+    samples = _music_samples(int(float(params["seconds"]) * rate), rate)
+    info = _wav_info_chunk(
+        [
+            (b"INAM", b"Media corpus metadata sample"),
+            (b"IART", b"Digamma benchmark"),
+            (b"ICMT", b"odd length comment!"),
+            (b"ICRD", b"2024-05-17"),
+            (b"ISFT", b"bench/gen_corpora.py"),
+            (b"IGNR", b"generated"),
+        ]
+    )
+    return _wav_file(1, rate, 16, _pcm_bytes(samples, 16), extra_chunks=[info])
+
+
+def gen_media_meta(params: dict) -> dict[str, bytes]:
+    """Metadata-heavy containers: PNG text chunks, TIFF/EXIF, WAV LIST/INFO."""
+    return {
+        "text-chunks.png": _png_file(params["png"]),
+        "exif-image.tif": _tiff_file(params["tiff"]),
+        "info-music.wav": _wav_meta_file(params["wav"]),
+    }
+
+
+# -- media: mixed directory -------------------------------------------------
+
+
+def gen_media_mixed(params: dict) -> dict[str, bytes]:
+    """Text, raster, PCM and already-compressed payloads in one tree."""
+    seed = int(params["seed"])
+    rng = random.Random(seed)
+    out: dict[str, bytes] = {}
+
+    text = b"".join(
+        gen_mixed_text({"size": int(params["text_bytes"]), "seed": seed + 1, "lang": "mixed"}).values()
+    )
+    out["text/notes.md"] = text
+
+    json_parts: list[bytes] = []
+    total = 0
+    index = 0
+    while total < int(params["json_bytes"]):
+        block = _json_block(rng, index).encode("utf-8")
+        json_parts.append(block)
+        total += len(block)
+        index += 1
+    out["text/records.json"] = b"".join(json_parts)
+
+    for name, payload in gen_media_raster(params["raster"]).items():
+        out[f"raster/{name}"] = payload
+    for name, payload in gen_media_pcm(params["pcm"]).items():
+        out[f"pcm/{name}"] = payload
+
+    out["compressed/random.bin"] = rng.randbytes(int(params["random_bytes"]))
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        info = zipfile.ZipInfo("notes.txt", date_time=(2024, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 0
+        bundle.writestr(
+            info,
+            b"".join(
+                gen_mixed_text({"size": int(params["zip_text_bytes"]), "seed": seed + 2, "lang": "mixed"}).values()
+            ),
+        )
+        info = zipfile.ZipInfo("random.bin", date_time=(2024, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_STORED
+        info.create_system = 0
+        bundle.writestr(info, rng.randbytes(int(params["zip_random_bytes"])))
+    out["compressed/archive.zip"] = archive.getvalue()
+    return out
+
+
 # -- local binaries ---------------------------------------------------------
 
 
@@ -533,6 +1122,10 @@ GENERATORS = {
     "numeric_tables": gen_numeric_tables,
     "mixed_binary": gen_mixed_binary,
     "precompressed": gen_precompressed,
+    "media_raster": gen_media_raster,
+    "media_pcm": gen_media_pcm,
+    "media_meta": gen_media_meta,
+    "media_mixed": gen_media_mixed,
     "local_binaries": gen_local_binaries,
 }
 
