@@ -49,7 +49,7 @@ std::uint32_t MatchFinder::hash5(std::uint32_t position) const noexcept {
     return mixed >> (32 - hash_bits_);
 }
 
-void MatchFinder::insert_upto(std::uint32_t position) {
+std::optional<std::uint32_t> MatchFinder::insert_upto_and_hash(std::uint32_t position) {
     const std::uint32_t n = static_cast<std::uint32_t>(data_.size());
     if (position > n) {
         position = n;
@@ -63,6 +63,14 @@ void MatchFinder::insert_upto(std::uint32_t position) {
         prev_[current] = head_[hash];
         head_[hash] = current;
     }
+    if (static_cast<std::size_t>(position) + 5 > data_.size()) {
+        return std::nullopt;  // no full 5-gram at the searched position either
+    }
+    return hash5(position);
+}
+
+void MatchFinder::insert_upto(std::uint32_t position) {
+    (void)insert_upto_and_hash(position);
 }
 
 std::uint32_t MatchFinder::match_length(std::uint32_t candidate, std::uint32_t position,
@@ -105,12 +113,20 @@ std::optional<Match> MatchFinder::find_best(std::uint32_t position, std::uint32_
     if (static_cast<std::size_t>(position) + 5 > data_.size()) {
         return std::nullopt;
     }
+    return find_best(position, hash5(position), max_len);
+}
+
+std::optional<Match> MatchFinder::find_best(std::uint32_t position, std::uint32_t hash,
+                                            std::uint32_t max_len) const {
+    if (static_cast<std::size_t>(position) + 5 > data_.size()) {
+        return std::nullopt;
+    }
     const std::uint32_t max_length =
         static_cast<std::uint32_t>(std::min<std::size_t>(data_.size() - position, max_len));
     std::uint32_t best_length = lz::kMinMatchEnc - 1;
     std::uint32_t best_distance = 0;
     std::uint32_t depth = 0;
-    std::uint32_t candidate = head_[hash5(position)];
+    std::uint32_t candidate = head_[hash];
     while (candidate != lz::kNil && depth < params_.max_chain) {
         const std::uint32_t distance = position - candidate;
         if (distance > max_window_) {

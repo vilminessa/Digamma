@@ -108,10 +108,14 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     base.num_segments = num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
 
     start = Clock::now();
-    const std::vector<Token> expanded = expand_short_matches(tokens);
-    const bool use_expanded = !config.rep && expanded.size() != tokens.size();
+    const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
+    std::vector<Token> expanded;
+    const bool expansion_differs = expand_short_matches(tokens, expanded);
+    const bool use_expanded = !config.rep && expansion_differs;
     TokenStreams streams;
-    REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, data, config, config.rep, streams)));
+    REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, data, config, config.rep, streams,
+                             use_expanded ? stats_of(expanded, static_cast<std::uint32_t>(data.size()))
+                                          : stats)));
     phases.streams_ms = ms_since(start);
 
     // The same model build pack_block performs, timed on its own.
@@ -135,8 +139,10 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     phases.tables_ms = ms_since(start);
 
     std::vector<std::byte> packed;
+    PackScratch pack_scratch;
     start = Clock::now();
-    REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits, config.lanes, packed)));
+    REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits, config.lanes,
+                          pack_scratch, packed)));
     phases.pack_ms = ms_since(start);
 
     start = Clock::now();

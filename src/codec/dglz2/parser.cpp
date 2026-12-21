@@ -49,10 +49,12 @@ bool better(const Candidate& candidate, const Candidate& current) {
 
 std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps,
                                 const ParseOptions& options, std::uint32_t position,
-                                std::uint32_t total) {
+                                std::uint32_t total, std::optional<std::uint32_t> hash) {
     std::optional<Candidate> best;
-    if (const std::optional<Match> chain = finder.find_best(position, options.max_match)) {
-        best = Candidate{chain->length, chain->distance, -1};
+    if (hash) {
+        if (const std::optional<Match> chain = finder.find_best(position, *hash, options.max_match)) {
+            best = Candidate{chain->length, chain->distance, -1};
+        }
     }
     if (!options.rep) {
         return best;
@@ -92,18 +94,23 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
     RepState reps;
 
     std::vector<Token> tokens;
+    // Typical parses emit one token per few input bytes; the cap only keeps a
+    // huge block from reserving gigabytes up front. A rare reallocation is
+    // cheaper than that.
+    tokens.reserve(std::min<std::size_t>(static_cast<std::size_t>(total) / 8 + 2, std::size_t{1} << 22));
     std::uint32_t position = 0;
     std::uint32_t literal_start = 0;
     while (position < total) {
-        finder.insert_upto(position);
-        std::optional<Candidate> match = best_at(finder, reps, options, position, total);
+        const std::optional<std::uint32_t> hash = finder.insert_upto_and_hash(position);
+        std::optional<Candidate> match = best_at(finder, reps, options, position, total, hash);
 
         std::uint32_t budget = options.match_finder.lazy;
         while (match && match->length < options.match_finder.nice_len && budget > 0 &&
                position + 1 < total) {
             --budget;
-            finder.insert_upto(position + 1);
-            const std::optional<Candidate> next = best_at(finder, reps, options, position + 1, total);
+            const std::optional<std::uint32_t> next_hash = finder.insert_upto_and_hash(position + 1);
+            const std::optional<Candidate> next =
+                best_at(finder, reps, options, position + 1, total, next_hash);
             if (next && next->length > match->length) {
                 ++position;
                 match = next;
@@ -113,9 +120,9 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
         }
 
         if (match) {
-            tokens.push_back(Token{Token::Kind::kLiteralRun, literal_start, position - literal_start, 0, -1});
-            tokens.push_back(Token{Token::Kind::kMatch, position, match->length, match->distance,
-                                   match->rep_index});
+            tokens.push_back(Token::literal(literal_start, position - literal_start));
+            tokens.push_back(Token::match(position, match->length, match->distance,
+                                         static_cast<std::int8_t>(match->rep_index)));
             if (match->rep_index >= 0) {
                 reps.use(static_cast<std::size_t>(match->rep_index));
             } else {
@@ -128,7 +135,7 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
         }
     }
     if (literal_start < total) {
-        tokens.push_back(Token{Token::Kind::kLiteralRun, literal_start, total - literal_start, 0, -1});
+        tokens.push_back(Token::literal(literal_start, total - literal_start));
     }
     return tokens;
 }

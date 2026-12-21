@@ -57,11 +57,21 @@ public:
     // position that is already inserted.
     void insert_upto(std::uint32_t position);
 
+    // Inserts every position in [inserted(), position) and returns the hash
+    // bucket of `position` (nullopt when it has no full 5-gram). The hash of
+    // the searched position is then computed exactly once: hand the result to
+    // find_best(position, hash, max_len).
+    [[nodiscard]] std::optional<std::uint32_t> insert_upto_and_hash(std::uint32_t position);
+
     // Best chain match at position against the already inserted positions.
     // Matches shorter than kMinMatchEnc are not reported; the length is
     // capped at max_len.
     [[nodiscard]] std::optional<Match> find_best(std::uint32_t position,
                                                 std::uint32_t max_len = lz::kMaxMatchEnc) const;
+
+    // Same search with the hash bucket of `position` already known.
+    [[nodiscard]] std::optional<Match> find_best(std::uint32_t position, std::uint32_t hash,
+                                                std::uint32_t max_len) const;
 
     // Length of the match between candidate and position (overlap included),
     // capped at max_len. `best_len` is the length already found at position:

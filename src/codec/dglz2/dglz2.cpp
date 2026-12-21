@@ -217,9 +217,11 @@ struct Features {
 // What the token streams look like, before any feature decision.
 struct BlockStats {
     std::uint32_t size = 0;
-    std::uint64_t literals = 0;
+    std::uint64_t literals = 0;   // literal bytes
+    std::uint64_t match_bytes = 0;  // bytes covered by matches
     std::uint32_t matches = 0;
     std::uint32_t rep_matches = 0;
+    std::uint32_t short_matches = 0;  // matches shorter than kMinMatchEnc (repeat-only)
 };
 
 [[nodiscard]] BlockStats stats_of(const std::vector<Token>& tokens, std::uint32_t size) noexcept {
@@ -230,20 +232,45 @@ struct BlockStats {
             stats.literals += token.length;
         } else {
             ++stats.matches;
+            stats.match_bytes += token.length;
             if (token.rep_index >= 0) {
                 ++stats.rep_matches;
+            }
+            if (token.length < lz::kMinMatchEnc) {
+                ++stats.short_matches;
             }
         }
     }
     return stats;
 }
 
+// Clears `streams` for a new token list and reserves what that list can need:
+// every byte is a literal or part of a match, so LIT is exactly
+// size - match_bytes, and each match contributes at most one value to
+// LL/ML/D*/REP. The nine vectors keep their capacity across calls.
+void reset_streams(TokenStreams& streams, std::uint32_t segments, const BlockStats& stats) {
+    for (std::vector<std::byte>& stream : streams.data) {
+        stream.clear();
+    }
+    for (std::vector<std::uint32_t>& sizes : streams.segment_sizes) {
+        sizes.assign(segments, 0);
+    }
+    const std::size_t literal_bytes = static_cast<std::size_t>(stats.size - stats.match_bytes);
+    streams.stream(StreamIndex::kLit).reserve(literal_bytes);
+    streams.stream(StreamIndex::kLl).reserve(stats.matches + 1);
+    for (const StreamIndex index :
+         {StreamIndex::kMl, StreamIndex::kD0, StreamIndex::kD1, StreamIndex::kD2, StreamIndex::kRep}) {
+        streams.stream(index).reserve(stats.matches);
+    }
+}
+
 // Distributes the tokens over the eight streams. With `rep` false every match
 // writes its distance bytes, whatever the parser recorded.
 [[nodiscard]] Status build_streams(const std::vector<Token>& tokens, std::span<const std::byte> data,
-                                   const Config& config, bool rep, TokenStreams& streams) {
-    streams = TokenStreams{};
-    streams.resize_segments(num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift));
+                                   const Config& config, bool rep, TokenStreams& streams,
+                                   const BlockStats& stats) {
+    reset_streams(streams, num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift),
+                  stats);
     for (const Token& token : tokens) {
         const std::uint32_t segment = segment_of(token.position, config.segment_shift);
         if (token.kind == Token::Kind::kLiteralRun) {
@@ -281,9 +308,10 @@ struct BlockStats {
 // Only the LIT stream and its per-segment sizes: the context heuristic needs
 // the literal order and the segment bounds, not the other seven streams.
 void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> data,
-                 std::uint8_t segment_shift, std::uint32_t segments,
+                 std::uint8_t segment_shift, std::uint32_t segments, std::uint64_t literal_bytes,
                  std::vector<std::byte>& literals, std::vector<std::uint32_t>& segment_sizes) {
     literals.clear();
+    literals.reserve(static_cast<std::size_t>(literal_bytes));
     segment_sizes.assign(segments, 0);
     for (const Token& token : tokens) {
         if (token.kind != Token::Kind::kLiteralRun) {
@@ -303,24 +331,30 @@ void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> da
 // the surrounding literal runs. Every kept match keeps exactly one preceding
 // literal run (possibly empty), because the decoder expects one LL value per
 // match.
-[[nodiscard]] std::vector<Token> expand_short_matches(const std::vector<Token>& tokens) {
-    std::vector<Token> out;
+//
+// Writes into `out` (reused across calls) and returns true when anything was
+// expanded, so the caller can skip the pass when no short match exists.
+[[nodiscard]] bool expand_short_matches(const std::vector<Token>& tokens, std::vector<Token>& out) {
+    out.clear();
+    out.reserve(tokens.size());
+    bool changed = false;
     std::uint32_t literal_start = 0;
     std::uint32_t literal_end = 0;
     for (const Token& token : tokens) {
         if (token.kind == Token::Kind::kLiteralRun || token.length < lz::kMinMatchEnc) {
+            changed = changed || token.kind == Token::Kind::kMatch;
             literal_end = std::max(literal_end, token.position + token.length);
             continue;
         }
-        out.push_back(Token{Token::Kind::kLiteralRun, literal_start, literal_end - literal_start, 0, -1});
+        out.push_back(Token::literal(literal_start, literal_end - literal_start));
         out.push_back(token);
         literal_start = token.position + token.length;
         literal_end = literal_start;
     }
     if (literal_end > literal_start) {
-        out.push_back(Token{Token::Kind::kLiteralRun, literal_start, literal_end - literal_start, 0, -1});
+        out.push_back(Token::literal(literal_start, literal_end - literal_start));
     }
-    return out;
+    return changed;
 }
 
 // Heuristic for blocks above kAutoTrialLimit.
@@ -352,11 +386,19 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     return features;
 }
 
+// Buffers reused across pack_block calls: the per-lane encoder regions and the
+// assembled frame keep their capacity instead of being reallocated per
+// segment and per candidate.
+struct PackScratch {
+    EncoderOutput encoded;
+    std::vector<std::byte> frame;
+};
+
 // Entropy-codes one block: tables (LIT per context when lit_ctx), directory and
 // frames. The feature choice only affects this stage; the token streams come
 // from the LZ parse.
 [[nodiscard]] Status pack_block(const TokenStreams& streams, const BlockHeader& base, bool lit_ctx,
-                                std::uint8_t ctx_bits, std::uint32_t lanes,
+                                std::uint8_t ctx_bits, std::uint32_t lanes, PackScratch& scratch,
                                 std::vector<std::byte>& out) {
     BlockHeader header = base;
     header.stream_mask = stream_mask_of(streams);
@@ -463,10 +505,10 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     const std::size_t directory_offset = out.size();
     out.resize(directory_offset + entry_count * 8, std::byte{0});
 
-    // Reused across segments: the per-lane regions and the frame buffer keep
-    // their capacity instead of being reallocated for every segment.
-    EncoderOutput encoded;
-    std::vector<std::byte> frame;
+    // Reused across segments and calls: the per-lane regions and the frame
+    // buffer keep their capacity instead of being reallocated.
+    EncoderOutput& encoded = scratch.encoded;
+    std::vector<std::byte>& frame = scratch.frame;
     std::size_t entry_index = 0;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -553,34 +595,48 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         // only, not a full token-stream build.
         std::vector<std::byte> literals;
         std::vector<std::uint32_t> lit_segments;
-        collect_lit(tokens, data, config.segment_shift, base.num_segments, literals, lit_segments);
+        collect_lit(tokens, data, config.segment_shift, base.num_segments, stats.literals, literals,
+                    lit_segments);
         const std::uint8_t presence =
             config.lit_ctx_bits > 0 ? lit_presence(literals, lit_segments, config.lit_ctx_bits) : 0;
         candidates.push_back(choose_features(stats, presence, config));
     }
 
     // A match of length 3 (only a repeated match can be that short) has no
-    // representation once REP is dropped: expand it into literals.
-    const std::vector<Token> expanded = expand_short_matches(tokens);
-    const bool expansion_differs = expanded.size() != tokens.size();
+    // representation once REP is dropped: it is expanded into literals only
+    // for a candidate that actually drops REP, and at most once.
+    std::vector<Token> expanded;
+    BlockStats expanded_stats;
+    bool expanded_ready = false;
+    const auto expanded_view = [&]() -> const std::vector<Token>& {
+        if (!expanded_ready) {
+            expanded_ready = true;
+            (void)expand_short_matches(tokens, expanded);
+            expanded_stats = stats_of(expanded, stats.size);
+        }
+        return expanded;
+    };
 
     TokenStreams streams;
     std::vector<std::byte> best;
     std::vector<std::byte> packed;
+    PackScratch pack_scratch;
     Features packed_features{};
     bool have_best = false;
     for (const Features& features : candidates) {
         if (have_best && features == packed_features) {
             continue;
         }
-        const bool use_expanded = !features.rep && expansion_differs;
+        const bool use_expanded = !features.rep && stats.short_matches > 0;
+        const std::vector<Token>& token_list = use_expanded ? expanded_view() : tokens;
+        const BlockStats& token_stats = use_expanded ? expanded_stats : stats;
         const Status stream_status =
-            build_streams(use_expanded ? expanded : tokens, data, config, features.rep, streams);
+            build_streams(token_list, data, config, features.rep, streams, token_stats);
         if (!ok(stream_status)) {
             return {stream_status, {}};
         }
-        const Status pack_status =
-            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes, packed);
+        const Status pack_status = pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits,
+                                              config.lanes, pack_scratch, packed);
         if (!ok(pack_status)) {
             return {pack_status, {}};
         }
