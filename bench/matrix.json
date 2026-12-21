@@ -69,19 +69,6 @@
         "test": ["zstd", "-t", "-q", "{archive}"],
         "version": ["zstd", "--version"]
       }
-    },
-    {
-      "name": "7z",
-      "kind": "external",
-      "executable": "7z",
-      "archive_suffix": ".7z",
-      "config": "-mx=5",
-      "templates": {
-        "compress": ["7z", "a", "-bd", "-y", "-mx=5", "{archive}", "{input}"],
-        "decompress": ["7z", "x", "-bd", "-y", "{archive}", "-o{outdir}"],
-        "test": ["7z", "t", "-bd", "{archive}"],
-        "version": ["7z", "i"]
-      }
     }
   ],
   "tiers": {
@@ -107,7 +94,7 @@
         "precompressed-2m",
         "bin-exe"
       ],
-      "tools": ["dgm-fast", "dgm-max", "dgm-store", "gzip", "zstd", "7z"],
+      "tools": ["dgm-fast", "dgm-max", "dgm-store", "gzip", "zstd"],
       "warmup": 1,
       "runs": 3,
       "max_runs": 8,
@@ -128,7 +115,7 @@
         "bin-exe",
         "mixed-16m"
       ],
-      "tools": ["dgm-fast", "dgm-max", "dgm-store", "gzip", "zstd", "7z"],
+      "tools": ["dgm-fast", "dgm-max", "dgm-store", "gzip", "zstd"],
       "warmup": 1,
       "runs": 3,
       "max_runs": 8,

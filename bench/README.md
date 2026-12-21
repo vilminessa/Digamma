@@ -17,7 +17,7 @@ bench/
   matrix.json           tool command templates and tier definitions
   gen_corpora.py        deterministic corpus generation and verification
   run_bench.py          the single entry point
-  tools.py              tool adapters (dgm, gzip, zstd, 7z)
+  tools.py              tool adapters (dgm, gzip, zstd)
   timer.py              QPC-backed wall timer, spawn-overhead measurement
   memwatch.py           peak RSS via PSAPI (Windows)
   stats.py              median, p10/p90, MAD, bootstrap CI, A/A noise, MDE
@@ -36,7 +36,7 @@ bench/
 - A built `dgm` (see the top-level README; on Windows the `msvc-release`
   preset is what benchmarks should use).
 - Windows for peak-RSS numbers (PSAPI). Everything else is portable.
-- Optional: `gzip`, `zstd`, `7z` on `PATH`; missing tools are recorded as
+- Optional: `gzip`, `zstd` on `PATH`; missing tools are recorded as
   `status=skipped`, never as errors.
 
 ## Quick start
@@ -59,7 +59,7 @@ Tiers are defined in `matrix.json`:
 | Tier  | Corpora                                                                                  | Tools                       | warmup | runs | max runs |
 |-------|------------------------------------------------------------------------------------------|-----------------------------|--------|------|----------|
 | smoke | zeros-8m, rand-8m, text-repo                                                              | dgm-fast, dgm-max, gzip     | 1      | 1    | 1        |
-| quick | smoke + repo-src, small-files, text-ru-1m, text-big-8m, numeric-8m, precompressed-2m, bin-exe | smoke + dgm-store, zstd, 7z | 1      | 3    | 8        |
+| quick | smoke + repo-src, small-files, text-ru-1m, text-big-8m, numeric-8m, precompressed-2m, bin-exe | smoke + dgm-store, zstd | 1      | 3    | 8        |
 | full  | quick + mixed-16m                                                                        | same as quick               | 1      | 3    | 8        |
 
 `quick`/`full` extend the number of rounds adaptively: after `runs` rounds, a

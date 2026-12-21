@@ -39,7 +39,7 @@ of the first unreleased version.
 - **cuda**: optional CUDA backend - device, buffer and checksum helpers, the
   rANS encode/decode kernels covered by unit tests, and the resource backend.
   The kernels are not connected to CLI decoding yet.
-- **cli**: the `dgm` executable with its own 7z-style argument parser,
+- **cli**: the `dgm` executable with its own command-style argument parser,
   UTF-8 argv handling, semantic validation, error mapping and exit codes,
   text/table and JSON output, progress modes (`auto`, `bar`, `plain`, `none`,
   `json`), `--strict-checksums`, and the commands `a`, `x`, `e`, `l`, `t`,
@@ -49,7 +49,7 @@ of the first unreleased version.
   integration tests. `tests/fuzz` ships decoder fuzz harnesses (libFuzzer, or a
   replay driver without it), enabled by `DIGAMMA_BUILD_FUZZ`.
 - **bench**: a dependency-free Python benchmark harness with deterministic
-  corpora, tool adapters (`dgm`, gzip, zstd, 7z), a verification gate
+  corpora, tool adapters (`dgm`, gzip, zstd), a verification gate
   (compress -> test -> decompress -> SHA-256), robust statistics (median,
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
 - **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,

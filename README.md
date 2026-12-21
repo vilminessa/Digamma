@@ -1,6 +1,6 @@
 # Digamma
 
-Digamma is an archiver in the spirit of 7-Zip. The command-line tool is `dgm`
+Digamma is a general-purpose archiver with its own block-based container format. The command-line tool is `dgm`
 and archives use the `.v6` extension.
 
 > Status: working MVP. `dgm a/x/e/l/t/i` operate on real `.v6` archives; `u`

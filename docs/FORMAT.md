@@ -775,7 +775,7 @@ seekable input.
 * sparse files
 * special files (other than `TYPE = 4`)
 * SFX
-* compatibility with ZIP / 7z / tar
+* compatibility with ZIP / tar
 * Unicode normalization
 * reading from a pipe
 * data after the Footer

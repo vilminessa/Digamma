@@ -9,8 +9,8 @@ Digamma itself is licensed under the MIT license, see [LICENSE](LICENSE).
 - A third-party component is listed here only when it is actually incorporated
   (source, headers, binaries or assets distributed with the project), together
   with its version, license and the full license text.
-- Optional tools that are merely executed (the benchmark's `gzip`, `zstd`,
-  `7z`) are not incorporated and are not listed.
+- Optional tools that are merely executed (the benchmark's `gzip`, `zstd`)
+  are not incorporated and are not listed.
 - The CUDA toolkit is an optional build dependency (`DIGAMMA_WITH_CUDA=ON`) and
   is governed by NVIDIA's license; it is never vendored or distributed with
   Digamma.
