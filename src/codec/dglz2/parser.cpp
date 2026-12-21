@@ -65,7 +65,14 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
         if (distance == 0 || distance > position || distance > options.max_window) {
             continue;
         }
-        const std::uint32_t length = finder.match_length(position - distance, position, max_length);
+        // A rep distance costs no D bytes, so an equal-length rep match still
+        // beats a chain match: allow the comparison to reach the current best.
+        std::uint32_t best_length = best ? best->length : 0;
+        if (best && best->rep_index < 0 && best_length > 0) {
+            best_length -= 1;
+        }
+        const std::uint32_t length =
+            finder.match_length(position - distance, position, max_length, best_length);
         if (length < lz::kMinMatch) {
             continue;
         }
