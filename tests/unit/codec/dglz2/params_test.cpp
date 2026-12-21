@@ -5,6 +5,7 @@
 #include <span>
 #include <vector>
 
+#include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
 #include "digamma/codec/lz/common.hpp"
 #include "digamma/codec/rans/common.hpp"
@@ -78,6 +79,25 @@ TEST(params_roundtrip) {
 TEST(params_short_buffer) {
     REQUIRE_EQ(decode_status(std::vector<std::byte>(kCodecParamsSize - 1)), Status::kTruncated);
     REQUIRE_EQ(decode_status({}), Status::kTruncated);
+    // Longer blobs are not silently accepted either.
+    std::vector<std::byte> long_blob = encode_params(CodecParams{});
+    long_blob.push_back(std::byte{0});
+    REQUIRE_EQ(decode_status(long_blob), Status::kInvalid);
+}
+
+TEST(params_of_maps_the_config) {
+    using digamma::codec::dglz2::Config;
+    using digamma::codec::dglz2::params_of;
+    // kMaxWindow maps to 0 ("no extra limit"), a tighter window is kept.
+    REQUIRE_EQ(params_of(Config{}).window, std::uint32_t{0});
+    Config tightened;
+    tightened.max_window = 1u << 16;
+    REQUIRE_EQ(params_of(tightened).window, std::uint32_t{1u << 16});
+    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{2});
+    REQUIRE_EQ(params_of(Config{}).parse_mode, std::uint8_t{0});
+    Config strong;
+    strong.max = true;
+    REQUIRE_EQ(params_of(strong).parse_mode, std::uint8_t{1});
 }
 
 TEST(params_unknown_version_is_checked_first) {
@@ -99,8 +119,8 @@ TEST(params_flags) {
     REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
 
     encoded = encode_params(CodecParams{});
-    encoded[3] = std::byte{0x08};  // unknown bit 3
-    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+    encoded[3] = std::byte{0x08};  // unknown bit 3: a later version, not corruption
+    REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
 }
 
 TEST(params_lanes_scale_shift) {

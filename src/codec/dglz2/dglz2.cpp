@@ -104,30 +104,56 @@ void append_distance(TokenStreams& streams, StreamIndex index, std::uint32_t seg
     return Status::kOk;
 }
 
-// Builds the per-context LIT models. Each segment restarts the context chain
-// (prev_literal = 0), exactly like the decoder.
-[[nodiscard]] Status build_lit_model(const TokenStreams& streams, std::uint32_t segments,
-                                     std::uint8_t ctx_bits, LitModel& out) noexcept {
-    out = LitModel{};
-    out.ctx_bits = ctx_bits;
-    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> histogram{};
-    std::array<std::uint64_t, kMaxContexts> totals{};
-
-    const std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
+// Visits every literal with its context: the high ctx_bits bits of the
+// previous literal, and the chain restarts (previous = 0) at every segment.
+// Shared by the presence scan and the model builder so both agree exactly.
+template <typename Function>
+void for_each_lit_context(std::span<const std::byte> literals, std::span<const std::uint32_t> segment_sizes,
+                          std::uint8_t ctx_bits, Function&& visit) {
     std::size_t offset = 0;
-    for (std::uint32_t segment = 0; segment < segments; ++segment) {
-        const std::uint32_t raw = streams.segments(StreamIndex::kLit)[segment];
+    for (const std::uint32_t raw : segment_sizes) {
         std::uint8_t previous = 0;
         for (std::uint32_t index = 0; index < raw; ++index) {
             const std::uint8_t value = byte_value(literals[offset + index]);
             const std::uint8_t context =
                 ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
-            ++histogram[context][value];
-            ++totals[context];
+            visit(context, value);
             previous = value;
         }
         offset += raw;
     }
+}
+
+// Contexts that hold at least one literal.
+[[nodiscard]] std::uint8_t lit_presence(std::span<const std::byte> literals,
+                                       std::span<const std::uint32_t> segment_sizes,
+                                       std::uint8_t ctx_bits) noexcept {
+    std::array<std::uint64_t, kMaxContexts> totals{};
+    for_each_lit_context(literals, segment_sizes, ctx_bits,
+                         [&totals](std::uint8_t context, std::uint8_t) { ++totals[context]; });
+    std::uint8_t presence = 0;
+    for (std::size_t context = 0; context < kMaxContexts; ++context) {
+        if (totals[context] != 0) {
+            presence = static_cast<std::uint8_t>(presence | (1u << context));
+        }
+    }
+    return presence;
+}
+
+// Builds the per-context LIT models. Each segment restarts the context chain
+// (prev_literal = 0), exactly like the decoder.
+[[nodiscard]] Status build_lit_model(const TokenStreams& streams, std::uint8_t ctx_bits,
+                                     LitModel& out) noexcept {
+    out = LitModel{};
+    out.ctx_bits = ctx_bits;
+    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> histogram{};
+    std::array<std::uint64_t, kMaxContexts> totals{};
+
+    for_each_lit_context(streams.view(StreamIndex::kLit), streams.segments(StreamIndex::kLit), ctx_bits,
+                         [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
+                             ++histogram[context][value];
+                             ++totals[context];
+                         });
 
     const std::size_t context_count = std::size_t{1} << ctx_bits;
     for (std::size_t context = 0; context < context_count; ++context) {
@@ -244,32 +270,49 @@ struct BlockStats {
     return Status::kOk;
 }
 
-// Contexts that hold at least one literal (the context chain restarts at every
-// segment, exactly like the decoder).
-[[nodiscard]] std::uint8_t lit_presence(const TokenStreams& streams, std::uint32_t segments,
-                                       std::uint8_t ctx_bits) noexcept {
-    std::array<std::uint64_t, kMaxContexts> totals{};
-    const std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
-    std::size_t offset = 0;
-    for (std::uint32_t segment = 0; segment < segments; ++segment) {
-        const std::uint32_t raw = streams.segments(StreamIndex::kLit)[segment];
-        std::uint8_t previous = 0;
-        for (std::uint32_t index = 0; index < raw; ++index) {
-            const std::uint8_t value = byte_value(literals[offset + index]);
-            const std::uint8_t context =
-                ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
-            ++totals[context];
-            previous = value;
+// Only the LIT stream and its per-segment sizes: the context heuristic needs
+// the literal order and the segment bounds, not the other seven streams.
+void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> data,
+                 std::uint8_t segment_shift, std::uint32_t segments,
+                 std::vector<std::byte>& literals, std::vector<std::uint32_t>& segment_sizes) {
+    literals.clear();
+    segment_sizes.assign(segments, 0);
+    for (const Token& token : tokens) {
+        if (token.kind != Token::Kind::kLiteralRun) {
+            continue;
         }
-        offset += raw;
-    }
-    std::uint8_t presence = 0;
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
-        if (totals[context] != 0) {
-            presence = static_cast<std::uint8_t>(presence | (1u << context));
+        const std::uint32_t segment = segment_of(token.position, segment_shift);
+        for (std::uint32_t offset = 0; offset < token.length; ++offset) {
+            literals.push_back(data[token.position + offset]);
         }
+        segment_sizes[segment] += token.length;
     }
-    return presence;
+}
+
+// A repeated match may be as short as kMinMatch (3). If REP is not used in the
+// packed block such a token gets no REP code, and a new-distance match of
+// length 3 is not representable (docs/DGLZ2.md §5.1). Merges those bytes into
+// the surrounding literal runs. Every kept match keeps exactly one preceding
+// literal run (possibly empty), because the decoder expects one LL value per
+// match.
+[[nodiscard]] std::vector<Token> expand_short_matches(const std::vector<Token>& tokens) {
+    std::vector<Token> out;
+    std::uint32_t literal_start = 0;
+    std::uint32_t literal_end = 0;
+    for (const Token& token : tokens) {
+        if (token.kind == Token::Kind::kLiteralRun || token.length < lz::kMinMatchEnc) {
+            literal_end = std::max(literal_end, token.position + token.length);
+            continue;
+        }
+        out.push_back(Token{Token::Kind::kLiteralRun, literal_start, literal_end - literal_start, 0, -1});
+        out.push_back(token);
+        literal_start = token.position + token.length;
+        literal_end = literal_start;
+    }
+    if (literal_end > literal_start) {
+        out.push_back(Token{Token::Kind::kLiteralRun, literal_start, literal_end - literal_start, 0, -1});
+    }
+    return out;
 }
 
 // Heuristic for blocks above kAutoTrialLimit.
@@ -293,8 +336,11 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
         ((stats.rep_matches >= kRepAmortiseMatches && 2ull * stats.rep_matches >= stats.matches) ||
          stats.rep_matches == stats.matches);
     features.rep = config.rep && rep_worthwhile;
+    const std::size_t contexts = popcount(presence);
+    // One context is exactly the unmodelled case (same table, plus a bitmap),
+    // so contexts are only worth it from two up to six.
     features.lit_ctx = config.lit_ctx_bits > 0 && stats.size >= (1u << 20) &&
-                       stats.literals >= (64u << 10) && popcount(presence) <= 6;
+                       stats.literals >= (64u << 10) && contexts >= 2 && contexts <= 6;
     return features;
 }
 
@@ -329,7 +375,7 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     }
     if ((header.stream_mask & stream_bit(0)) != 0) {
         if (lit_ctx) {
-            const Status status = build_lit_model(streams, segments, ctx_bits, lit_model);
+            const Status status = build_lit_model(streams, ctx_bits, lit_model);
             if (!ok(status)) {
                 return status;
             }
@@ -479,15 +525,20 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         candidates.push_back({false, false});              // tried first: wins ties
         candidates.push_back({config.rep, config.lit_ctx_bits > 0});
     } else {
-        TokenStreams probe;
-        const Status status = build_streams(tokens, data, config, config.rep, probe);
-        if (!ok(status)) {
-            return {status, {}};
-        }
+        // Context presence needs the literal order and the segment bounds
+        // only, not a full token-stream build.
+        std::vector<std::byte> literals;
+        std::vector<std::uint32_t> lit_segments;
+        collect_lit(tokens, data, config.segment_shift, base.num_segments, literals, lit_segments);
         const std::uint8_t presence =
-            config.lit_ctx_bits > 0 ? lit_presence(probe, base.num_segments, config.lit_ctx_bits) : 0;
+            config.lit_ctx_bits > 0 ? lit_presence(literals, lit_segments, config.lit_ctx_bits) : 0;
         candidates.push_back(choose_features(stats, presence, config));
     }
+
+    // A match of length 3 (only a repeated match can be that short) has no
+    // representation once REP is dropped: expand it into literals.
+    const std::vector<Token> expanded = expand_short_matches(tokens);
+    const bool expansion_differs = expanded.size() != tokens.size();
 
     TokenStreams streams;
     std::vector<std::byte> best;
@@ -498,7 +549,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         if (have_best && features == packed_features) {
             continue;
         }
-        const Status stream_status = build_streams(tokens, data, config, features.rep, streams);
+        const bool use_expanded = !features.rep && expansion_differs;
+        const Status stream_status =
+            build_streams(use_expanded ? expanded : tokens, data, config, features.rep, streams);
         if (!ok(stream_status)) {
             return {stream_status, {}};
         }
@@ -581,10 +634,6 @@ private:
     std::span<const std::byte> data_;
     std::size_t cursor_ = 0;
 };
-
-[[nodiscard]] Status reader_status(StreamReader::Error error) noexcept {
-    return error == StreamReader::Error::kTruncated ? Status::kTruncated : Status::kInvalid;
-}
 
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                                  const CodecParams& params, std::uint32_t max_block_size,
@@ -747,12 +796,16 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             }
 
             // read_frame reports the whole buffer as consumed on success;
-            // that is exactly entry.comp_size, so it needs no extra check.
+            // check it anyway so a future rANS change cannot silently leave
+            // bytes unread.
             std::size_t consumed = 0;
             const Status frame_status =
                 from_rans_status(rans::read_frame(payload.subspan(cursor, entry.comp_size), lanes, frame, consumed));
             if (!ok(frame_status)) {
                 return frame_status;
+            }
+            if (consumed != entry.comp_size) {
+                return Status::kInvalid;
             }
             if (frame.raw_size != entry.raw_size) {
                 return Status::kCorrupt;
@@ -813,15 +866,15 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         std::uint8_t b2 = 0;
         StreamReader::Error error = d0.read_byte(b0);
         if (error != StreamReader::Error::kNone) {
-            return reader_status(error);
+            return Status::kCorrupt;
         }
         error = d1.read_byte(b1);
         if (error != StreamReader::Error::kNone) {
-            return reader_status(error);
+            return Status::kCorrupt;
         }
         error = d2.read_byte(b2);
         if (error != StreamReader::Error::kNone) {
-            return reader_status(error);
+            return Status::kCorrupt;
         }
         const std::uint32_t dcode =
             static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 8) |
@@ -830,13 +883,14 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kOk;
     };
 
+    out.clear();
     out.reserve(expected_size);
     std::uint32_t position = 0;
     while (position < expected_size) {
         std::uint32_t literal_count = 0;
         StreamReader::Error error = ll.read_value(literal_count);
         if (error != StreamReader::Error::kNone) {
-            return reader_status(error);
+            return Status::kCorrupt;
         }
         if (static_cast<std::uint64_t>(position) + literal_count > expected_size) {
             return Status::kCorrupt;
@@ -844,7 +898,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         std::span<const std::byte> literals;
         error = lit.read_bytes(literal_count, literals);
         if (error != StreamReader::Error::kNone) {
-            return reader_status(error);
+            return Status::kCorrupt;
         }
         out.insert(out.end(), literals.begin(), literals.end());
         position += literal_count;
@@ -855,7 +909,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         std::uint32_t matchlen_code = 0;
         error = ml.read_value(matchlen_code);
         if (error != StreamReader::Error::kNone) {
-            return reader_status(error);
+            return Status::kCorrupt;
         }
         const std::uint64_t length64 = static_cast<std::uint64_t>(matchlen_code) + lz::kMinMatch;
         if (length64 > static_cast<std::uint64_t>(expected_size) - position) {
@@ -868,7 +922,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             std::uint8_t code = 0;
             error = rep_stream.read_byte(code);
             if (error != StreamReader::Error::kNone) {
-                return reader_status(error);
+                return Status::kCorrupt;
             }
             if (code < kRepCount) {
                 distance = reps[code];
@@ -940,7 +994,7 @@ Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_si
     if (!ok(status)) {
         return status;
     }
-    return reconstruct_impl(block, params, out);
+    return reconstruct(block, params, out);
 }
 
 }  // namespace
@@ -990,6 +1044,14 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
                             const CodecParams& params, TokenBlock& out, std::uint32_t max_block_size) {
     try {
         return decode_token_streams_impl(payload, expected_size, params, max_block_size, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status reconstruct(const TokenBlock& block, const CodecParams& params, std::vector<std::byte>& out) {
+    try {
+        return reconstruct_impl(block, params, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }

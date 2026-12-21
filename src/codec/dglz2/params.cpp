@@ -71,6 +71,10 @@ Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept
     if (data.size() < kCodecParamsSize) {
         return Status::kTruncated;
     }
+    if (data.size() > kCodecParamsSize) {
+        // v2 is exactly 24 bytes; a longer blob is not silently accepted.
+        return Status::kInvalid;
+    }
 
     CodecParams parsed;
     parsed.version = std::to_integer<std::uint8_t>(data[0]);
@@ -94,6 +98,10 @@ Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept
         return Status::kInvalid;
     }
 
+    if ((parsed.flags & static_cast<std::uint8_t>(~kKnownFlags)) != 0) {
+        // Unknown flag bits are a feature of a later version, not corruption.
+        return Status::kUnsupported;
+    }
     if (!parsed.valid()) {
         return Status::kInvalid;
     }

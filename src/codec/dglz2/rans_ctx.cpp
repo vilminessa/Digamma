@@ -32,6 +32,11 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, con
     out.regions.assign(lanes, {});
 
     const std::uint64_t renorm_base = static_cast<std::uint64_t>(params.lower_bound >> params.scale_bits) << 8;
+    // Cached multiply-shift reciprocals: magic = floor(2^32 / freq), so the
+    // quotient is at most one too small (state < 2^31, freq <= 4096) and one
+    // correction step makes it exact. The 64-bit product never overflows:
+    // state * magic < 2^31 * 2^32 = 2^63. Zero means "not computed yet".
+    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> magics{};
     for (std::size_t index = symbols.size(); index-- > 0;) {
         const std::size_t lane = index % lanes;
         const std::uint8_t symbol = symbol_at(symbols, index);
@@ -53,7 +58,16 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, con
             out.regions[lane].push_back(static_cast<std::byte>(state & 0xFFu));
             state >>= 8;
         }
-        state = (state / freq) * params.scale + (state % freq) + cum;
+        std::uint64_t& magic = magics[context][symbol];
+        if (magic == 0) {
+            magic = (1ull << 32) / freq;
+        }
+        const std::uint32_t quotient =
+            static_cast<std::uint32_t>((static_cast<std::uint64_t>(state) * magic) >> 32);
+        const std::uint32_t remainder = state - quotient * freq;
+        const std::uint32_t corrected = remainder >= freq ? quotient + 1 : quotient;
+        const std::uint32_t true_remainder = remainder >= freq ? remainder - freq : remainder;
+        state = corrected * params.scale + true_remainder + cum;
         out.state[lane] = state;
     }
 

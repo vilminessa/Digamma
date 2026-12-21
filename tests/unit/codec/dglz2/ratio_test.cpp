@@ -89,6 +89,13 @@ TEST(ratio_report) {
         std::cout << "[ratio] " << std::left << std::setw(14) << corpus.name << std::right << std::setw(9)
                   << v1 << std::setw(9) << v2_forced << std::setw(10) << v2_auto << std::setw(9)
                   << fixed(gain(v1, v2_auto), 1) << "%\n";
+
+        // The codec's own rule: auto is never worse than v1 max by more than 2%.
+        REQUIRE(v2_auto * 100 <= v1 * 102);
+        // The 1 MiB prose corpus must actually win by at least 5%.
+        if (corpus.name == "prose_1m") {
+            REQUIRE(v2_auto * 100 <= v1 * 95);
+        }
     }
 }
 

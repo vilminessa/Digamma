@@ -11,6 +11,10 @@
 // The payload layout is normative in docs/DGLZ2.md. The codec registry maps
 // id 0x11 to this module; STORE (0x00) and DGLZ v1 (0x10) are handled by their
 // own modules.
+//
+// No entry point throws: allocation failures are reported as kOutOfMemory.
+// encode_params returns a bare vector and is the only exception (it can throw
+// std::bad_alloc).
 
 #include <cstddef>
 #include <cstdint>
@@ -83,5 +87,14 @@ struct TokenBlock {
 [[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
                                           const CodecParams& params, TokenBlock& out,
                                           std::uint32_t max_block_size = kMaxBlockSize);
+
+// Rebuilds the block from entropy-decoded token streams; decompress() runs it
+// after decode_token_streams(). Exposed so tests can feed hand-built streams
+// (REP codes, out-of-range distances) that a valid payload would not contain.
+// `out` is overwritten. Every failure of this stage is kCorrupt: the entropy
+// layer already succeeded, so the streams are inconsistent data, not a
+// truncated payload.
+[[nodiscard]] Status reconstruct(const TokenBlock& block, const CodecParams& params,
+                                 std::vector<std::byte>& out);
 
 }  // namespace digamma::codec::dglz2

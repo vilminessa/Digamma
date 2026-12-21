@@ -164,8 +164,11 @@ TEST(error_global_raw_budget) {
             continue;
         }
         const std::size_t entry = layout.directory_offset + stream * 2 * 8;
+        // Each stream must be exactly N: first segment N symbols, second empty.
         store_u32(payload, entry, static_cast<std::uint32_t>(data.size()));
         store_u32(payload, entry + 4, 68);
+        store_u32(payload, entry + 8, 0);
+        store_u32(payload, entry + 12, 0);
         ++streams;
     }
     REQUIRE(streams >= 5);
@@ -188,7 +191,9 @@ TEST(error_empty_stream_mask) {
     std::vector<std::byte> payload = sample_payload();
     payload.resize(16);
     payload[9] = std::byte{0};
-    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kTruncated);
+    // The entropy layer is fine (nothing to decode); the reconstruction then
+    // reports corrupt streams, not a truncated payload.
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kCorrupt);
 }
 
 TEST(error_trailing_bytes) {
@@ -292,4 +297,37 @@ TEST(error_params_window_out_of_range) {
     auto params = params_of(Config{});
     params.window = digamma::codec::lz::kMaxWindow + 1;
     REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params).status, Status::kInvalid);
+}
+
+TEST(error_num_segments_mismatch) {
+    const std::vector<std::byte> data = sample();
+    std::vector<std::byte> payload = sample_payload();
+    store_u32(payload, 12, load_u32(payload, 12) + 1);
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_reserved_header_fields) {
+    const std::vector<std::byte> data = sample();
+    std::vector<std::byte> payload = sample_payload();
+    payload[2] = std::byte{1};  // reserved
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+
+    payload = sample_payload();
+    payload[10] = std::byte{1};  // reserved2
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_lane_len_mismatch) {
+    const std::vector<std::byte> data = sample();
+    std::vector<std::byte> payload = sample_payload();
+    const Layout layout = layout_of(payload);
+    const std::size_t entry = first_frame_entry(payload, layout);
+    REQUIRE(entry < layout.entry_count);
+    std::size_t frame_offset = layout.frames_offset;
+    for (std::size_t index = 0; index < entry; ++index) {
+        frame_offset += load_u32(payload, layout.directory_offset + index * 8 + 4);
+    }
+    const std::size_t lane_len_offset = frame_offset + 4 + 4 * 8;  // after raw_size and state[8]
+    store_u32(payload, lane_len_offset, load_u32(payload, lane_len_offset) + 1);
+    REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
 }

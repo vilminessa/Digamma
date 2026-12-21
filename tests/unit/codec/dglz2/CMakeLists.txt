@@ -4,6 +4,7 @@ add_executable(digamma_dglz2_test
     lit_ctx_test.cpp
     params_test.cpp
     ratio_test.cpp
+    reconstruct_test.cpp
     registry_test.cpp
     rep_test.cpp
     roundtrip_test.cpp)

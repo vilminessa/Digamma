@@ -9,6 +9,7 @@
 
 #include "dglz2_test_support.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
+#include "digamma/codec/dglz2/streams.hpp"
 
 namespace {
 
@@ -19,6 +20,7 @@ using dglz2_test::layout_of;
 using dglz2_test::params_of;
 using dglz2_test::prose_bytes;
 using dglz2_test::random_bytes;
+using dglz2_test::Status;
 using dglz2_test::structured_random_bytes;
 using dglz2_test::text_bytes;
 
@@ -41,7 +43,10 @@ TEST(auto_small_block_drops_features) {
 }
 
 TEST(auto_trial_picks_the_smaller_variant) {
-    const std::vector<std::byte> data = text_bytes(200000);  // below kAutoTrialLimit
+    // text_5000 has one match with a new distance, so the parser produces the
+    // same tokens with and without REP: the trial's "no features" packing is
+    // exactly the rep=false packing and the result must be the smaller one.
+    const std::vector<std::byte> data = text_bytes(5000);
     REQUIRE(data.size() <= digamma::codec::dglz2::kAutoTrialLimit);
     const Config automatic;
     Config forced;
@@ -51,8 +56,17 @@ TEST(auto_trial_picks_the_smaller_variant) {
     none.rep = false;
     none.lit_ctx_bits = 0;
 
+    const std::vector<std::byte> all_payload = compress_ok(data, forced);
+    digamma::codec::dglz2::TokenBlock block;
+    REQUIRE_EQ(digamma::codec::dglz2::decode_token_streams(
+                   all_payload, static_cast<std::uint32_t>(data.size()), params_of(forced), block),
+               Status::kOk);
+    for (const std::byte code : block.streams.view(digamma::codec::dglz2::StreamIndex::kRep)) {
+        REQUIRE_EQ(std::to_integer<std::uint8_t>(code), std::uint8_t{4});  // only new distances
+    }
+
     const std::size_t auto_size = compress_ok(data, automatic).size();
-    const std::size_t all_size = compress_ok(data, forced).size();
+    const std::size_t all_size = all_payload.size();
     const std::size_t none_size = compress_ok(data, none).size();
     REQUIRE_EQ(auto_size, std::min(all_size, none_size));
 }

@@ -58,11 +58,13 @@ TEST(roundtrip_without_rep_or_contexts) {
     const std::vector<std::byte> data = dglz2_test::mixed_bytes();
     for (const bool use_max : {false, true}) {
         for (const bool rep : {false, true}) {
-            for (const std::uint8_t ctx : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{3}}) {
+            for (const std::uint8_t ctx : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2},
+                                           std::uint8_t{3}}) {
                 Config config;
                 config.max = use_max;
                 config.rep = rep;
                 config.lit_ctx_bits = ctx;
+                config.adaptive = false;  // really force the combination
                 roundtrip(data, config);
             }
         }
@@ -72,10 +74,13 @@ TEST(roundtrip_without_rep_or_contexts) {
 TEST(roundtrip_single_segment_mode) {
     const std::vector<std::byte> data = text_bytes(70000);
     for (const bool use_max : {false, true}) {
-        Config config;
-        config.max = use_max;
-        config.segment_shift = 0;
-        roundtrip(data, config);
+        for (const bool adaptive : {false, true}) {
+            Config config;
+            config.max = use_max;
+            config.segment_shift = 0;
+            config.adaptive = adaptive;
+            roundtrip(data, config);
+        }
     }
 }
 
@@ -92,7 +97,7 @@ TEST(roundtrip_multi_segment) {
 
 TEST(roundtrip_lanes) {
     const std::vector<std::byte> data = text_bytes(20000);
-    for (const std::uint32_t lanes : {1u, 2u, 3u, 8u, 32u}) {
+    for (const std::uint32_t lanes : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 9u, 16u, 31u, 32u}) {
         Config config;
         config.lanes = lanes;
         roundtrip(data, config);
