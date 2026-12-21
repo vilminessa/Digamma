@@ -77,42 +77,63 @@ constexpr std::byte kUnusedByte{};
 }
 
 // One rANS decoder step on one lane: symbol out, state update, renormalise.
-[[nodiscard]] DIGAMMA_RANS_HOT bool decode_step(std::uint32_t& x, const DecoderContext& context,
-                                              std::byte*& out, const std::byte*& cursor,
-                                              const std::byte* end) noexcept {
-    const std::uint32_t slot = x & context.scale_mask;
-    const std::uint32_t entry = context.lut[slot];
+// ScaleBits >= 1 specialises the production scale: the shift and the mask
+// become compile-time constants. ScaleBits == 0 reads them from the arguments.
+template <std::uint32_t ScaleBits>
+[[nodiscard]] DIGAMMA_RANS_HOT bool decode_step(std::uint32_t& x, const std::uint32_t* lut,
+                                               std::uint32_t scale_bits, std::uint32_t scale_mask,
+                                               std::uint32_t lower_bound, std::byte*& out,
+                                               const std::byte*& cursor,
+                                               const std::byte* end) noexcept {
+    if constexpr (ScaleBits != 0) {
+        scale_bits = ScaleBits;
+        scale_mask = (std::uint32_t{1} << ScaleBits) - 1;
+    }
+    const std::uint32_t slot = x & scale_mask;
+    const std::uint32_t entry = lut[slot];
     *out++ = static_cast<std::byte>(entry >> 24);
-    x = (((entry >> context.scale_bits) & context.scale_mask) + 1) * (x >> context.scale_bits) +
-        slot - (entry & context.scale_mask);
-    return renorm_lane(x, cursor, end, context.lower_bound);
+    x = (((entry >> scale_bits) & scale_mask) + 1) * (x >> scale_bits) + slot -
+        (entry & scale_mask);
+    return renorm_lane(x, cursor, end, lower_bound);
 }
 
 // One step on every lane, fully unrolled. The comma fold is evaluated left to
 // right; & evaluates both operands, so a failing lane does not stall the
 // independent lanes of the same group (the group still reports kTruncated as
 // a whole, and every lane only reads its own region).
-template <std::uint32_t Lanes, std::size_t... I>
+template <std::uint32_t Lanes, std::uint32_t ScaleBits, std::size_t... I>
 [[nodiscard]] DIGAMMA_RANS_HOT bool decode_group(std::array<std::uint32_t, Lanes>& x,
                                                 std::array<const std::byte*, Lanes>& cursor,
                                                 std::array<const std::byte*, Lanes>& end,
-                                                const DecoderContext& context, std::byte*& out,
+                                                const std::uint32_t* lut,
+                                                std::uint32_t scale_bits,
+                                                std::uint32_t scale_mask,
+                                                std::uint32_t lower_bound, std::byte*& out,
                                                 std::index_sequence<I...>) noexcept {
     bool ok = true;
-    ((ok = ok & decode_step(x[I], context, out, cursor[I], end[I])), ...);
+    ((ok = ok & decode_step<ScaleBits>(x[I], lut, scale_bits, scale_mask, lower_bound, out,
+                                       cursor[I], end[I])),
+     ...);
     return ok;
 }
 
 // Fixed lane count. For the default 8 lanes the body is a fully unrolled
 // group loop with the states, cursors and region ends in registers; any other
 // instantiation degenerates to the generic one-lane-at-a-time loop.
-template <std::uint32_t Lanes>
-[[nodiscard]] Status decode_lanes(const DecoderContext& context,
-                                  std::span<const std::uint32_t> state,
-                                  std::span<const std::uint32_t> lane_len,
-                                  std::uint32_t raw_size,
-                                  std::span<std::byte> out) noexcept {
+template <std::uint32_t Lanes, std::uint32_t ScaleBits>
+[[nodiscard]] Status decode_lanes_impl(const DecoderContext& context,
+                                      std::span<const std::uint32_t> state,
+                                      std::span<const std::uint32_t> lane_len,
+                                      std::uint32_t raw_size,
+                                      std::span<std::byte> out) noexcept {
     static_assert(Lanes > 0 && Lanes <= kMaxLanes);
+    // Loop invariants as local consts: the unrolled group reloads nothing
+    // from the context struct.
+    const std::uint32_t* const lut = context.lut;
+    const std::uint32_t scale_bits = context.scale_bits;
+    const std::uint32_t scale_mask = context.scale_mask;
+    const std::uint32_t lower_bound = context.lower_bound;
+
     std::array<std::uint32_t, Lanes> x{};
     std::array<const std::byte*, Lanes> cursor{};
     std::array<const std::byte*, Lanes> end{};
@@ -128,7 +149,9 @@ template <std::uint32_t Lanes>
     std::uint32_t index = 0;
     if constexpr (Lanes == kDefaultLanes) {
         for (; index + Lanes <= raw_size; index += Lanes) {
-            if (!decode_group(x, cursor, end, context, out_ptr, std::make_index_sequence<Lanes>{})) {
+            if (!decode_group<Lanes, ScaleBits>(x, cursor, end, lut, scale_bits, scale_mask,
+                                                lower_bound, out_ptr,
+                                                std::make_index_sequence<Lanes>{})) {
                 return Status::kTruncated;
             }
         }
@@ -137,7 +160,8 @@ template <std::uint32_t Lanes>
     // Tail, or the whole stream for a non-specialised lane count.
     std::uint32_t lane = 0;
     for (; index < raw_size; ++index) {
-        if (!decode_step(x[lane], context, out_ptr, cursor[lane], end[lane])) {
+        if (!decode_step<ScaleBits>(x[lane], lut, scale_bits, scale_mask, lower_bound, out_ptr,
+                                    cursor[lane], end[lane])) {
             return Status::kTruncated;
         }
         if (++lane == Lanes) {
@@ -146,7 +170,7 @@ template <std::uint32_t Lanes>
     }
 
     for (std::size_t check = 0; check < Lanes; ++check) {
-        if (x[check] != context.lower_bound) {
+        if (x[check] != lower_bound) {
             return Status::kCorrupt;
         }
         if (cursor[check] != end[check]) {
@@ -154,6 +178,20 @@ template <std::uint32_t Lanes>
         }
     }
     return Status::kOk;
+}
+
+// Dispatches the production scale to the specialised step and every other
+// scale (tests use smaller ones) to the runtime fallback.
+template <std::uint32_t Lanes>
+[[nodiscard]] Status decode_lanes(const DecoderContext& context,
+                                  std::span<const std::uint32_t> state,
+                                  std::span<const std::uint32_t> lane_len,
+                                  std::uint32_t raw_size,
+                                  std::span<std::byte> out) noexcept {
+    if (context.scale_bits == kScaleBits) {
+        return decode_lanes_impl<Lanes, kScaleBits>(context, state, lane_len, raw_size, out);
+    }
+    return decode_lanes_impl<Lanes, 0>(context, state, lane_len, raw_size, out);
 }
 
 // Generic path for lane counts other than the default: the lane index is a
@@ -164,6 +202,11 @@ template <std::uint32_t Lanes>
                                     std::uint32_t raw_size,
                                     std::uint32_t lanes,
                                     std::span<std::byte> out) noexcept {
+    const std::uint32_t* const lut = context.lut;
+    const std::uint32_t scale_bits = context.scale_bits;
+    const std::uint32_t scale_mask = context.scale_mask;
+    const std::uint32_t lower_bound = context.lower_bound;
+
     std::array<std::uint32_t, kMaxLanes> x{};
     std::array<const std::byte*, kMaxLanes> cursor{};
     std::array<const std::byte*, kMaxLanes> end{};
@@ -178,7 +221,8 @@ template <std::uint32_t Lanes>
     std::byte* out_ptr = out.data();
     std::size_t lane = 0;
     for (std::uint32_t index = 0; index < raw_size; ++index) {
-        if (!decode_step(x[lane], context, out_ptr, cursor[lane], end[lane])) {
+        if (!decode_step<0>(x[lane], lut, scale_bits, scale_mask, lower_bound, out_ptr,
+                            cursor[lane], end[lane])) {
             return Status::kTruncated;
         }
         if (++lane == lanes) {
@@ -187,7 +231,7 @@ template <std::uint32_t Lanes>
     }
 
     for (std::size_t check = 0; check < lanes; ++check) {
-        if (x[check] != context.lower_bound) {
+        if (x[check] != lower_bound) {
             return Status::kCorrupt;
         }
         if (cursor[check] != end[check]) {
@@ -195,6 +239,26 @@ template <std::uint32_t Lanes>
         }
     }
     return Status::kOk;
+}
+
+// One full round of lanes for the encoder, fully unrolled. A round always
+// starts on lane Lanes-1 and walks down to 0, so the I-th symbol of the round
+// (index-1-I) belongs to lane Lanes-1-I. The states and lane buffers are the
+// caller's locals, indexed with compile-time constants so they can stay in
+// registers across the round.
+template <std::uint32_t Lanes, std::size_t Capacity, std::size_t... I>
+[[nodiscard]] DIGAMMA_RANS_HOT bool encode_round(std::array<std::uint32_t, Capacity>& x,
+                                                std::array<LaneBuffer, Capacity>& buffers,
+                                                const EncodeModel& model,
+                                                const std::byte* symbols, std::size_t index,
+                                                std::index_sequence<I...>) {
+    static_assert(Capacity >= Lanes);
+    bool ok = true;
+    ((ok = ok & encode_step(x[Lanes - 1 - I], model,
+                            std::to_integer<std::uint8_t>(symbols[index - 1 - I]),
+                            buffers[Lanes - 1 - I])),
+     ...);
+    return ok;
 }
 
 #undef DIGAMMA_RANS_HOT
@@ -261,19 +325,51 @@ Status encode_with_model(std::span<const std::byte> symbols, const EncodeModel& 
         buffers[index] = LaneBuffer(out.regions[index]);
     }
 
+    // Local states: the unrolled round below keeps them in registers instead
+    // of reloading them from the output vector on every step.
+    std::array<std::uint32_t, kMaxLanes> x{};
+    for (std::uint32_t index = 0; index < lanes; ++index) {
+        x[index] = model.lower_bound;
+    }
+
     // Symbol i belongs to lane i mod N; walking backwards the lane counter
     // just decrements with wrap-around.
-    std::size_t lane = symbols.empty() ? 0 : (symbols.size() - 1) % lanes;
-    for (std::size_t index = symbols.size(); index-- > 0;) {
-        const std::uint8_t symbol = std::to_integer<std::uint8_t>(symbols[index]);
-        if (!encode_step(out.state[lane], model, symbol, buffers[lane])) {
+    std::size_t index = count;
+    std::size_t lane = count == 0 ? 0 : (count - 1) % lanes;
+    if (lanes == kDefaultLanes) {
+        // Finish the partial round first: every unrolled round then starts on
+        // lane kDefaultLanes-1 and covers a whole cycle.
+        std::size_t tail = count == 0 ? 0 : (lane + 1) % kDefaultLanes;
+        for (; tail > 0; --tail) {
+            --index;
+            if (!encode_step(x[lane], model, std::to_integer<std::uint8_t>(symbols[index]),
+                             buffers[lane])) {
+                return Status::kInvalid;  // zero frequency
+            }
+            lane = lane == 0 ? lanes - 1 : lane - 1;
+        }
+        while (index >= kDefaultLanes) {
+            if (!encode_round<kDefaultLanes>(x, buffers, model, symbols.data(), index,
+                                            std::make_index_sequence<kDefaultLanes>{})) {
+                return Status::kInvalid;  // zero frequency
+            }
+            index -= kDefaultLanes;
+        }
+    }
+
+    // Tail, or the whole stream for a non-specialised lane count.
+    while (index > 0) {
+        --index;
+        if (!encode_step(x[lane], model, std::to_integer<std::uint8_t>(symbols[index]),
+                         buffers[lane])) {
             return Status::kInvalid;  // zero frequency
         }
         lane = lane == 0 ? lanes - 1 : lane - 1;
     }
 
-    for (std::uint32_t index = 0; index < lanes; ++index) {
-        buffers[index].finish();
+    for (std::uint32_t lane_index = 0; lane_index < lanes; ++lane_index) {
+        buffers[lane_index].finish();
+        out.state[lane_index] = x[lane_index];
     }
     return Status::kOk;
 }
