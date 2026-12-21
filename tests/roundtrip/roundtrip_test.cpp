@@ -731,26 +731,54 @@ TEST(resources_and_rans_metrics) {
     REQUIRE(report.value().rans_raw_bytes > 0);
     REQUIRE(!report.value().rans_backend.empty());
 
-    // Asking for a GPU index that this build cannot provide fails cleanly.
+    // Device-aware: when a CUDA device is really available, index 0 must work;
+    // without one, an explicit GPU request is refused. An index that cannot
+    // exist is refused on every machine.
+    std::vector<DeviceResources> devices;
+    const std::unique_ptr<ResourceBackend> probe = make_resource_backend();
+    REQUIRE_EQ(probe->enumerate(devices), ResourceError::kOk);
+    const bool gpu_available = !devices.empty();
+
     ExtractOptions gpu = extract;
     gpu.out_dir = tree.root() / "gpu";
     gpu.resources.device = 0;
-    const Result<void> refused = extract_archive(archive, gpu);
-    REQUIRE(!refused.ok());
-    REQUIRE_EQ(refused.error(), CoreError::kUnsupportedEntry);
+    const Result<void> selected = extract_archive(archive, gpu);
+    if (gpu_available) {
+        REQUIRE(selected.ok());
+        REQUIRE(read_file(gpu.out_dir / "text" / "data.bin") == data);
+    } else {
+        REQUIRE(!selected.ok());
+        REQUIRE_EQ(selected.error(), CoreError::kUnsupportedEntry);
+    }
 
     TestOptions gpu_test;
     gpu_test.resources.device = 0;
-    const Result<TestReport> refused_test = test_archive_report(archive, gpu_test);
-    REQUIRE(!refused_test.ok());
-    REQUIRE_EQ(refused_test.error(), CoreError::kUnsupportedEntry);
+    const Result<TestReport> selected_test = test_archive_report(archive, gpu_test);
+    if (gpu_available) {
+        REQUIRE(selected_test.ok());
+        REQUIRE(selected_test.value().rans_frames > 0);
+    } else {
+        REQUIRE(!selected_test.ok());
+        REQUIRE_EQ(selected_test.error(), CoreError::kUnsupportedEntry);
+    }
+
+    ExtractOptions missing = extract;
+    missing.out_dir = tree.root() / "gpu1000";
+    missing.resources.device = 1000;  // no machine has this many devices
+    const Result<void> refused = extract_archive(archive, missing);
+    REQUIRE(!refused.ok());
+    REQUIRE_EQ(refused.error(), CoreError::kUnsupportedEntry);
 
     AddOptions add;
     add.resources.device = 0;
-    const Result<void> refused_add = create_archive(tree.root() / "gpu.v6", items, add);
-    REQUIRE(!refused_add.ok());
-    REQUIRE_EQ(refused_add.error(), CoreError::kUnsupportedEntry);
-    REQUIRE(!std::filesystem::exists(tree.root() / "gpu.v6"));
+    const Result<void> add_result = create_archive(tree.root() / "gpu.v6", items, add);
+    if (gpu_available) {
+        REQUIRE(add_result.ok());
+    } else {
+        REQUIRE(!add_result.ok());
+        REQUIRE_EQ(add_result.error(), CoreError::kUnsupportedEntry);
+        REQUIRE(!std::filesystem::exists(tree.root() / "gpu.v6"));
+    }
 
     // Invalid limits are rejected before any work is done.
     AddOptions invalid;
