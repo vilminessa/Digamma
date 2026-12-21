@@ -2,6 +2,7 @@ add_executable(digamma_dglz2_test
     auto_test.cpp
     errors_test.cpp
     lit_ctx_test.cpp
+    match_finder_test.cpp
     params_test.cpp
     ratio_test.cpp
     reconstruct_test.cpp
