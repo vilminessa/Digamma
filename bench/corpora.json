@@ -44,123 +44,123 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "size": 4597,
-          "sha256": "05628e0cd87f3c23e1bf8691eb0fae21d040ba3e00c8b9c03e899a22ec3ad6f7"
+          "size": 7898,
+          "sha256": "bef2dd832e9a1fb23e16fc1292510627ddc3b5b57d1efce205f00582b6c068a9"
         },
         {
-          "path": "docs/FORMAT.md",
-          "size": 35203,
-          "sha256": "33318dad1ed41fa1a27da0f52865f550b2b4dcbb3227bdebb541027d538afa58"
+          "path": "docs/EMBEDDING.md",
+          "size": 21367,
+          "sha256": "18fc0067f678ea49c826fa9a7ea0fb7435335821b032121e02a20c5433563c38"
         },
         {
-          "path": "include/digamma/codec/byte_io.hpp",
+          "path": "include/digamma/codec/detail/byte_io.hpp",
           "size": 1971,
           "sha256": "e703b06b1a9d4bd4ee86ca40a08c195db3aa793d65672499341cba03f13b78ed"
         },
         {
-          "path": "include/digamma/codec/dglz2/parser.hpp",
-          "size": 1901,
-          "sha256": "58343ec8085b848f78945197095236ec5edddf8e9db3c2191a3c55691a3bf52d"
+          "path": "include/digamma/codec/detail/lz/match_finder.hpp",
+          "size": 2417,
+          "sha256": "80d34c14f43f774bd3888a173120e14a82dfa9dcd8b2d223a2290922de303c81"
         },
         {
-          "path": "include/digamma/codec/lz/streams.hpp",
-          "size": 2392,
-          "sha256": "f9f0bc896fe12d804b2820b250cdc1c6201dd168ed67cdfa8483858f52f0bd34"
+          "path": "include/digamma/codec/dglz/common.hpp",
+          "size": 1390,
+          "sha256": "09d93e10b9c82ae3d4dda727b017ea5254fdf734db502807e8f8a4a6bba406a7"
         },
         {
-          "path": "include/digamma/core/reader.hpp",
-          "size": 8387,
-          "sha256": "489dc12baf13f836fc75309734c8908353c31ac80a2b2200a1ca61c8f5918440"
+          "path": "include/digamma/codec/stream.hpp",
+          "size": 13181,
+          "sha256": "b74476cbebc22f66c2422792746f01dc386aaa8f617df6f215d4e9c61b1e9867"
         },
         {
-          "path": "include/digamma/format/block.hpp",
-          "size": 1864,
-          "sha256": "a2effebd15d1efc1dc6bdd2b6683f8fa3adb5897c8cc5c7f6a4e74394f8614de"
+          "path": "include/digamma/cuda/rans.hpp",
+          "size": 10106,
+          "sha256": "7781ab396b73fe0508c8c20dd42d9361953444c8f3d7604d3370aaff9aca3b1b"
         },
         {
-          "path": "include/digamma/format/serialize.hpp",
-          "size": 2255,
-          "sha256": "a1277553ce959100af4faa05b45c90e8c68ea6951cf3c1666118d7ae38f3d004"
+          "path": "include/digamma/format/metadata.hpp",
+          "size": 1900,
+          "sha256": "1c68555555cccd6e827031c302fa79944a93a39b44e44fa9eba56f869b5ef382"
         },
         {
-          "path": "include/digamma/util/hex.hpp",
-          "size": 478,
-          "sha256": "effb0f1afa825edc2375c7eefa7a92526e18b512c2b1d325f77846d0444fc211"
+          "path": "include/digamma/util/byte_io.hpp",
+          "size": 3893,
+          "sha256": "045c015860689faa837ae66b06637339e1b8c22f285a717a46295998a9800dd3"
         },
         {
-          "path": "src/codec/dglz/backend.cpp",
-          "size": 4040,
-          "sha256": "ed5f44148d0061529d3c9327935f6ddee322cd03e30b08746633a93ca7dec7ce"
+          "path": "src/cli/run.hpp",
+          "size": 3551,
+          "sha256": "e5bd510a7e51b11250e0197a9e18dbeaf327e3571a7f55e0907e3e48776b1403"
         },
         {
           "path": "src/codec/dglz2/rans_ctx.hpp",
-          "size": 2093,
-          "sha256": "7c0aa69ba17594b4e4427b1d8ad7edc0e5513e2ebae8ba091fd6c61f4cab0b47"
+          "size": 2115,
+          "sha256": "5487871b09ed36deae67af76a2f1ca04c6d22f8bbdbdf4ba2d5ce0b22db4f7c6"
         },
         {
-          "path": "src/codec/rans/codec.cpp",
-          "size": 6421,
-          "sha256": "f44dda515e706c262a31017a0de58c789653d3ffa1dfe784a77f0f674ce6e4c3"
+          "path": "src/codec/rans/model.cpp",
+          "size": 5781,
+          "sha256": "2d83b484137853d8dc52361ccc011eb06cd6dbb0c4a7ead4be8162e96db21804"
         },
         {
-          "path": "src/core/codec_registry.cpp",
-          "size": 8520,
-          "sha256": "08d14049dfb1846e77df3211038a9756e3afccf66e619ea339fdfe8007fd4672"
+          "path": "src/core/codec_registry.hpp",
+          "size": 4404,
+          "sha256": "4e191bc4e62c4a11128a4486d51b7d351775e18b43c8bc735c7d8856b337e69f"
         },
         {
-          "path": "src/cuda/buffer.cpp",
-          "size": 5604,
-          "sha256": "021c256c2476bb3fb8b00686e019d76a7033983d26472dd9f750255fb8d92633"
+          "path": "src/cuda/cuda_util.hpp",
+          "size": 1185,
+          "sha256": "4d80cfec8b373046215740b7fc982a2d8ace854cb7a8be5c0f3ab81b283e3caa"
         },
         {
-          "path": "src/format/byte_source.cpp",
-          "size": 2475,
-          "sha256": "ceefdc391666ab5d334d02088fc8a7909d3065892b61e117f9f0b272cadfbb96"
+          "path": "src/format/file_header.cpp",
+          "size": 4986,
+          "sha256": "754a19a4cc9569bf08cccd268889124600d3107f92ef291fe60172c2837a758e"
         },
         {
-          "path": "src/format/writer.cpp",
-          "size": 2664,
-          "sha256": "f0e1b342fead962b54a5d74cd342961981472a30214c8f042d20371e8efc02cc"
+          "path": "src/util/byte_io.cpp",
+          "size": 2172,
+          "sha256": "cc7142005c3e0254f66bd23c815e1d09ab1204fcb198cdbb17d84a670235fc7f"
         },
         {
-          "path": "tests/fuzz/README.md",
-          "size": 8321,
-          "sha256": "28fb0f4a68138157e7ca081a768f73a1b9d05c8d3935a641e1b3f04194108cde"
+          "path": "tests/fuzz/fuzz_format_reader.cpp",
+          "size": 2757,
+          "sha256": "1a48fb0961c8dea32243c9b4499045cc50ba04c7f4ef01d0b89753251b5cdbac"
         },
         {
-          "path": "tests/fuzz/fuzz_replay_main.cpp",
-          "size": 2807,
-          "sha256": "5316160bd92bb1b4f8f14d75e1ba30844136d9b40946451c56b51fc277269cf5"
+          "path": "tests/roundtrip/extract_test.cpp",
+          "size": 10656,
+          "sha256": "139c642689d0883c2ffda28a2e31dd6a919b27038a979fcb8edad0af4535f85e"
         },
         {
-          "path": "tests/support/test_main.cpp",
-          "size": 705,
-          "sha256": "cd566c3bfad6f9b96e80e5148f304cafef311bc3eef6cca3e7737c03e39c0a96"
+          "path": "tests/unit/codec/api/api_test.cpp",
+          "size": 12805,
+          "sha256": "a2e7c6b70b851987677c31ff91b76ac7016b9a9021c1b00ac1e05d42d105541d"
         },
         {
-          "path": "tests/unit/codec/dglz/ratio_test.cpp",
-          "size": 1947,
-          "sha256": "6311a52b79f0927e63594a93e81199889ecf8e00d813b1ec3381222fb69dc9d4"
+          "path": "tests/unit/codec/dglz2/errors_test.cpp",
+          "size": 21652,
+          "sha256": "9892df6e99b61dda4d10d4745e2eb9fa344999b7176b215ebe5d96786ad9fd7e"
         },
         {
-          "path": "tests/unit/codec/dglz2/registry_test.cpp",
-          "size": 3493,
-          "sha256": "23a5f005aa6d5ba469810de6df303b69d3a65c14a05b84c7cade6746abe0ec40"
+          "path": "tests/unit/codec/lz/lz_validation_test.cpp",
+          "size": 13010,
+          "sha256": "517144d1fdb6217d8a5ba1fbe7fbe7218edf7143b17da401de4e766be0b501b9"
         },
         {
-          "path": "tests/unit/codec/rans/normalize_test.cpp",
-          "size": 6513,
-          "sha256": "545f22d468d3d0e993684e8c41c4f5af85e399d7ba3c136e2f93e7d0166a9ac4"
+          "path": "tests/unit/codec/stream/compress_test.cpp",
+          "size": 15679,
+          "sha256": "f5362b2f792a3fef85fa60da024f5d989fd66fe5b9a8b6f98aeb29ec2bc44ae9"
         },
         {
-          "path": "tests/unit/cuda/dglz_backend_test.cpp",
-          "size": 14984,
-          "sha256": "0c6f7186d9e38ad0b86912ef0151f8517a238c9dcd36715106632584542cebb5"
+          "path": "tests/unit/cuda/cuda_test_util.hpp",
+          "size": 685,
+          "sha256": "aeaa4c15a05154f2842f67fe51a484dc973bfd944d148108dc68be776cf1e488"
         },
         {
-          "path": "tests/unit/format/reader_test.cpp",
-          "size": 9560,
-          "sha256": "72ca303206455d1198684caa606d3449e48fae509efa7306d895f623da3dc8e4"
+          "path": "tests/unit/format/negative_test.cpp",
+          "size": 13209,
+          "sha256": "85e358ee86216bd319d6b3300d7e791849d3dbb61990de157fc90a0c81163a9c"
         },
         {
           "path": "tests/unit/util/varint_test.cpp",
@@ -178,8 +178,8 @@
       "files": [
         {
           "path": "all.md",
-          "size": 238489,
-          "sha256": "1c43b000b6946be20b088597f6f257a68d3fdbb95df177b4c9d0107805581d23"
+          "size": 288752,
+          "sha256": "12ccd882b92ddb94f58627401e121035f87a8c4fa7c3d08dfa5882a72a74e747"
         }
       ]
     },
@@ -1207,8 +1207,8 @@
       "files": [
         {
           "path": "text.md",
-          "size": 8389532,
-          "sha256": "5daa4363e168599499da3f18a445aa83ca5c68ad037ab7ae10902f5c84f58f94"
+          "size": 8388619,
+          "sha256": "817c0489de8ec868d6c4aa7fe4520b810d2ae4f33d17935b9cd3b9bac2d31e42"
         }
       ]
     },
@@ -1224,8 +1224,8 @@
       "files": [
         {
           "path": "text.md",
-          "size": 1049175,
-          "sha256": "9a37bbb6a8c6d7f509c3bfef1c8d24f43447dd66702abab231b8fd161502843b"
+          "size": 1049309,
+          "sha256": "9b1338a9119aec0ab7d8c9dcb6064dcb9058f9b850e9d0dc687bfb48f741568b"
         }
       ]
     },
@@ -1247,8 +1247,8 @@
       "files": [
         {
           "path": "dgm.exe",
-          "size": 497664,
-          "sha256": "3c294b288957e878a5cc6e9f2b5700512e64f4bd6693a51804d0ea50c1be4854"
+          "size": 558080,
+          "sha256": "6e3edf951d54cc105d8c239d5aeb574e2d79001009bbcbed0644f9508a5b63dc"
         },
         {
           "path": "kernel32.dll",
@@ -1314,17 +1314,17 @@
         {
           "path": "variant-a.bin",
           "size": 16777216,
-          "sha256": "b77cab6422f195518fa41ec82e510db16c05e0a7fe6dcf5483dd32396722459e"
+          "sha256": "6112c529ad2f118622c7b120e03f884a8688ad7e10c89983caf94aa38beb779a"
         },
         {
           "path": "variant-b.bin",
           "size": 16777216,
-          "sha256": "796b948835817353cad5a8fbda8142308454b663e377c45506c2f48fe98072d6"
+          "sha256": "627897bfa0b945bd7933fd1ad37d11956d5cd466d58b1c9399d118c80a8b51b2"
         },
         {
           "path": "variant-c.bin",
           "size": 16777216,
-          "sha256": "b6cd83e8832b75014187f8c4fe1d0a5ba30db3b4cf4df4a8ae69a383aaac175b"
+          "sha256": "00d973958d7213bcd847dec34e853466021f137b24d76f036f434004800537e1"
         }
       ]
     },

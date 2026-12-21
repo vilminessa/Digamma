@@ -69,6 +69,45 @@
         "test": ["zstd", "-t", "-q", "{archive}"],
         "version": ["zstd", "--version"]
       }
+    },
+    {
+      "name": "7za-lzma2",
+      "kind": "external",
+      "executable": "7za",
+      "archive_suffix": ".7z",
+      "config": "lzma2 mx=9",
+      "templates": {
+        "compress": ["7za", "a", "-t7z", "-m0=lzma2", "-mx=9", "-mmt=1", "{archive}", "{input}"],
+        "decompress": ["7za", "x", "-y", "{archive}", "-so", ">", "{out}"],
+        "test": ["7za", "t", "{archive}"],
+        "version": ["7za", "i"]
+      }
+    },
+    {
+      "name": "7za-lzma2-16m",
+      "kind": "external",
+      "executable": "7za",
+      "archive_suffix": ".7z",
+      "config": "lzma2 mx=9 md=16m",
+      "templates": {
+        "compress": ["7za", "a", "-t7z", "-m0=lzma2", "-mx=9", "-md=16m", "-mmt=1", "{archive}", "{input}"],
+        "decompress": ["7za", "x", "-y", "{archive}", "-so", ">", "{out}"],
+        "test": ["7za", "t", "{archive}"],
+        "version": ["7za", "i"]
+      }
+    },
+    {
+      "name": "7za-lzma2-fast",
+      "kind": "external",
+      "executable": "7za",
+      "archive_suffix": ".7z",
+      "config": "lzma2 mx=1",
+      "templates": {
+        "compress": ["7za", "a", "-t7z", "-m0=lzma2", "-mx=1", "-mmt=1", "{archive}", "{input}"],
+        "decompress": ["7za", "x", "-y", "{archive}", "-so", ">", "{out}"],
+        "test": ["7za", "t", "{archive}"],
+        "version": ["7za", "i"]
+      }
     }
   ],
   "tiers": {
