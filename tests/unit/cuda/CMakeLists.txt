@@ -53,6 +53,18 @@ digamma_set_warnings(digamma_cuda_dglz2_seam_test)
 
 add_test(NAME unit.cuda.dglz2_seam COMMAND digamma_cuda_dglz2_seam_test)
 
+# Full block decode (entropy + LZ reconstruction) on the GPU.
+add_executable(digamma_cuda_dglz2_block_test dglz2_block_backend_test.cpp)
+target_include_directories(digamma_cuda_dglz2_block_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+target_link_libraries(digamma_cuda_dglz2_block_test PRIVATE
+    digamma_core
+    digamma_codec_dglz2
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_dglz2_block_test)
+
+add_test(NAME unit.cuda.dglz2_block COMMAND digamma_cuda_dglz2_block_test)
+
 # The DGLZ adapter test uses the codec layer as its reference.
 add_executable(digamma_cuda_dglz_backend_test dglz_backend_test.cpp)
 target_link_libraries(digamma_cuda_dglz_backend_test PRIVATE

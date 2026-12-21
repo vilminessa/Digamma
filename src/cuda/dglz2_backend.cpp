@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 
+#include "cuda_util.hpp"
 #include "digamma/cuda/rans.hpp"
 #include "digamma/cuda/rans_lit.hpp"
 
@@ -34,31 +35,7 @@ using codec::dglz2::Metrics;
 constexpr std::uint32_t kMaxLanes = 32;
 constexpr std::uint32_t kScale = 1u << 12;
 
-// Saves the current device and restores it on exit.
-class DeviceGuard {
-public:
-    explicit DeviceGuard(int device) : device_(device) {
-        if (device_ < 0 || cudaGetDevice(&previous_) != cudaSuccess) {
-            return;
-        }
-        if (previous_ == device_) {
-            return;
-        }
-        active_ = cudaSetDevice(device_) == cudaSuccess;
-    }
-    ~DeviceGuard() {
-        if (active_) {
-            cudaSetDevice(previous_);
-        }
-    }
-    DeviceGuard(const DeviceGuard&) = delete;
-    DeviceGuard& operator=(const DeviceGuard&) = delete;
-
-private:
-    int device_ = -1;
-    int previous_ = -1;
-    bool active_ = false;
-};
+using detail::DeviceGuard;
 
 [[nodiscard]] codec::dglz2::Status to_codec_status(RansStatus status) noexcept {
     switch (status) {

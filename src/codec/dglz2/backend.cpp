@@ -14,6 +14,7 @@
 #include <span>
 #include <vector>
 
+#include "digamma/codec/detail/dglz2/token_block.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/codec.hpp"
@@ -209,10 +210,62 @@ private:
     std::array<bool, 8> built_{};
 };
 
+// Reference block backend: the same decode_token_streams + reconstruct_into
+// sequence the codec runs directly.
+class CpuBlockBackend final : public BlockBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override { return "cpu"; }
+
+    [[nodiscard]] BackendError decode(std::span<const BlockDecodeJob> blocks,
+                                     std::span<std::byte> out,
+                                     std::span<Status> statuses) override {
+        ++metrics_.calls;
+        if (statuses.size() != blocks.size()) {
+            return BackendError::kDeclined;  // malformed call: let the CPU path answer
+        }
+        std::vector<std::byte> reconstructed;
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            const BlockDecodeJob& job = blocks[index];
+            if (job.out_offset > out.size() || job.expected_size > out.size() - job.out_offset) {
+                statuses[index] = Status::kInvalid;
+                continue;
+            }
+            TokenBlock block;
+            statuses[index] = decode_token_streams(job.payload, job.expected_size, job.params,
+                                                   block, job.max_block_size);
+            if (!ok(statuses[index])) {
+                continue;
+            }
+            statuses[index] = reconstruct(block, job.params, reconstructed);
+            if (!ok(statuses[index])) {
+                continue;
+            }
+            std::copy(reconstructed.begin(), reconstructed.end(),
+                      out.begin() + job.out_offset);
+            ++metrics_.accelerated_blocks;
+            metrics_.raw_bytes += job.expected_size;
+        }
+        return BackendError::kOk;
+    }
+
+    [[nodiscard]] BlockMetrics take_metrics() noexcept override {
+        const BlockMetrics result = metrics_;
+        metrics_ = BlockMetrics{};
+        return result;
+    }
+
+private:
+    BlockMetrics metrics_{};
+};
+
 }  // namespace
 
 std::unique_ptr<Backend> make_cpu_entropy_backend() {
     return std::make_unique<CpuEntropyBackend>();
+}
+
+std::unique_ptr<BlockBackend> make_cpu_block_backend() {
+    return std::make_unique<CpuBlockBackend>();
 }
 
 }  // namespace digamma::codec::dglz2

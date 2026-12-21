@@ -122,6 +122,13 @@ using Result = codec::Result;
                                      const CodecParams& params,
                                      std::uint32_t max_block_size = kMaxBlockSize) noexcept;
 
+// Same, optionally running the whole block (entropy + reconstruction) through
+// `block_backend` (nullptr = the CPU reference). A backend that declines lets
+// the CPU path answer.
+[[nodiscard]] Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                                     const CodecParams& params, std::uint32_t max_block_size,
+                                     BlockBackend* block_backend) noexcept;
+
 // Noexcept path: compresses into `out`. On success `written` is the payload
 // size. When `out` is too small, `written` is the required size and the status
 // is kInvalid.

@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include "cuda_error.hpp"
+#include "cuda_util.hpp"
 #include "digamma/codec/dglz/backend.hpp"
 #include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
@@ -31,6 +32,7 @@ using codec::dglz::RansBackendMetrics;
 using codec::dglz::RansDecodeJob;
 using codec::dglz::RansDecodeOutcome;
 using codec::dglz::Status;
+using detail::DeviceGuard;
 
 constexpr std::uint32_t kMaxLanes = 32;
 
@@ -52,34 +54,6 @@ constexpr std::uint32_t kMaxLanes = 32;
 [[nodiscard]] std::uint64_t to_nanoseconds(double milliseconds) noexcept {
     return static_cast<std::uint64_t>(milliseconds * 1'000'000.0);
 }
-
-// Saves the current device, switches to `device` and restores it on exit.
-class DeviceGuard {
-public:
-    explicit DeviceGuard(int device) : device_(device) {
-        if (device_ < 0 || cudaGetDevice(&previous_) != cudaSuccess) {
-            return;
-        }
-        if (previous_ == device_) {
-            return;
-        }
-        active_ = cudaSetDevice(device_) == cudaSuccess;
-    }
-
-    ~DeviceGuard() {
-        if (active_) {
-            cudaSetDevice(previous_);
-        }
-    }
-
-    DeviceGuard(const DeviceGuard&) = delete;
-    DeviceGuard& operator=(const DeviceGuard&) = delete;
-
-private:
-    int device_ = -1;
-    int previous_ = -1;
-    bool active_ = false;
-};
 
 // Only a real allocation failure is an OOM; everything else (no device, bad
 // driver, launch failure) is a device error.

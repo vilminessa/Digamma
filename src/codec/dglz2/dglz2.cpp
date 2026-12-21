@@ -1247,8 +1247,40 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
 
 Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
                        const CodecParams& params, std::uint32_t max_block_size) noexcept {
+    return decompress_into(payload, out, params, max_block_size, nullptr);
+}
+
+Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                       const CodecParams& params, std::uint32_t max_block_size,
+                       BlockBackend* block_backend) noexcept {
     if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
         return Status::kInvalid;
+    }
+    if (block_backend != nullptr) {
+        const BlockDecodeJob job{payload, static_cast<std::uint32_t>(out.size()), max_block_size,
+                                 params, 0};
+        std::array<Status, 1> statuses{Status::kInvalid};
+        BackendError error = BackendError::kDeviceError;
+        try {
+            error = block_backend->decode(std::span<const BlockDecodeJob>(&job, 1), out,
+                                          statuses);
+        } catch (const std::bad_alloc&) {
+            return Status::kOutOfMemory;
+        } catch (...) {
+            // The seam contract says decode() must not throw; a broken
+            // implementation is a backend failure, not an escaping exception.
+            error = BackendError::kDeviceError;
+        }
+        switch (error) {
+            case BackendError::kOk:
+                return statuses[0];
+            case BackendError::kDeclined:
+                break;  // no accelerator for this job: the CPU path below answers
+            case BackendError::kOutOfMemory:
+                return Status::kOutOfMemory;
+            case BackendError::kDeviceError:
+                return Status::kInvalid;
+        }
     }
     try {
         // Entropy decoding still builds its token streams, but the block is

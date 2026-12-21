@@ -121,4 +121,27 @@ struct RansDecodeLitLaunchArgs {
 // Launches the LIT decode kernel. Returns the CUDA status of the launch.
 [[nodiscard]] cudaError_t rans_decode_lit_launch(const RansDecodeLitLaunchArgs& args);
 
+// One block of the LZ reconstruction kernel: the eight entropy-decoded token
+// streams already live on the device.
+struct RansReconstructBlock {
+    const std::uint8_t* streams[8] = {};  // device pointers, one per stream
+    std::uint32_t stream_sizes[8] = {};
+    std::uint8_t* output = nullptr;       // device, raw_size bytes
+    std::uint32_t raw_size = 0;
+    std::uint32_t window = 0;             // effective window
+    std::uint8_t rep = 0;                 // block header REP flag
+    std::uint8_t* status = nullptr;       // device, one codec::Status byte
+};
+
+struct RansReconstructLaunchArgs {
+    const RansReconstructBlock* blocks = nullptr;  // device array, one per CTA
+    std::uint32_t block_count = 0;
+    cudaStream_t stream = nullptr;
+    int block_size = 256;  // threads per CTA: 128/256/512
+};
+
+// Launches the LZ reconstruction kernel (one CTA per block). Returns the CUDA
+// status of the launch.
+[[nodiscard]] cudaError_t rans_reconstruct_launch(const RansReconstructLaunchArgs& args);
+
 }  // namespace digamma::cuda::detail

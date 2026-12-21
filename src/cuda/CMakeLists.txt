@@ -11,6 +11,7 @@ find_package(CUDAToolkit REQUIRED)
 set(DIGAMMA_CUDA_SOURCES
     buffer.cpp
     dglz2_backend.cpp
+    dglz2_block_backend.cpp
     device.cpp
     rans.cpp
     rans_backend.cpp
@@ -20,7 +21,8 @@ set(DIGAMMA_CUDA_SOURCES
     kernels/rans_decode.cu
     kernels/rans_decode_lit.cu
     kernels/rans_encode.cu
-    kernels/rans_encode_lit.cu)
+    kernels/rans_encode_lit.cu
+    kernels/rans_reconstruct.cu)
 
 add_library(digamma_cuda OBJECT ${DIGAMMA_CUDA_SOURCES})
 

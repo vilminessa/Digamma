@@ -15,6 +15,7 @@
 #include <span>
 
 #include "digamma/codec/dglz2/common.hpp"
+#include "digamma/codec/dglz2/params.hpp"
 #include "digamma/codec/rans/common.hpp"
 
 namespace digamma::codec::dglz2 {
@@ -116,5 +117,48 @@ public:
 // The reference backend: rans::decode / decode_lit and rans::encode /
 // encode_lit, exactly the direct path the codec used before the seam.
 [[nodiscard]] std::unique_ptr<Backend> make_cpu_entropy_backend();
+
+// --- Block-level backend ---------------------------------------------------
+// A whole DGLZ2 block: entropy decoding plus LZ reconstruction. An accelerator
+// can run both stages on its device and write the final block into the
+// caller's span; the CPU backend is the reference.
+
+// One block to decode.
+struct BlockDecodeJob {
+    std::span<const std::byte> payload;
+    std::uint32_t expected_size = 0;
+    std::uint32_t max_block_size = kMaxBlockSize;
+    CodecParams params;            // the TOC codec table entry
+    std::uint32_t out_offset = 0;   // first output byte inside the call output
+};
+
+struct BlockMetrics {
+    std::uint64_t calls = 0;
+    std::uint64_t accelerated_blocks = 0;
+    std::uint64_t raw_bytes = 0;
+};
+
+class BlockBackend {
+public:
+    BlockBackend() = default;
+    BlockBackend(const BlockBackend&) = delete;
+    BlockBackend& operator=(const BlockBackend&) = delete;
+    virtual ~BlockBackend() = default;
+
+    [[nodiscard]] virtual const char* name() const noexcept = 0;
+
+    // Decodes every block into `out` at its out_offset. `statuses` has one
+    // entry per block and receives its data status (the CPU statuses).
+    // Returns kOk unless the whole call failed (a declined job lets the codec
+    // fall back to the CPU). Implementations must not throw.
+    [[nodiscard]] virtual BackendError decode(std::span<const BlockDecodeJob> blocks,
+                                             std::span<std::byte> out,
+                                             std::span<Status> statuses) = 0;
+
+    [[nodiscard]] virtual BlockMetrics take_metrics() noexcept = 0;
+};
+
+// The reference block backend: decode_token_streams + reconstruct_into.
+[[nodiscard]] std::unique_ptr<BlockBackend> make_cpu_block_backend();
 
 }  // namespace digamma::codec::dglz2
