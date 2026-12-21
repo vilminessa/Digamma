@@ -32,13 +32,13 @@ inline void prefetch(const void* address) noexcept {
 MatchFinder::MatchFinder(std::span<const std::byte> data, MatchFinderParams params,
                          std::uint32_t max_window)
     : data_(data), params_(params), max_window_(max_window) {
-    if (params_.hash_bits == 0 || params_.hash_bits > 31) {
-        throw std::invalid_argument("MatchFinder: hash_bits must be in [1, 31]");
-    }
     if (data_.size() > 0xFFFFFFFFull) {
         throw std::invalid_argument("MatchFinder: input does not fit 32-bit positions");
     }
-    head_.assign(std::size_t{1} << params_.hash_bits, lz::kNil);
+    // The head table scales with the block: 16 bits for tiny blocks up to
+    // 22 bits (16 MiB of head entries) for blocks of 8 MiB and more.
+    hash_bits_ = hash_bits_for_size(data_.size());
+    head_.assign(std::size_t{1} << hash_bits_, lz::kNil);
     prev_.assign(data_.size(), lz::kNil);
 }
 
@@ -46,7 +46,7 @@ std::uint32_t MatchFinder::hash5(std::uint32_t position) const noexcept {
     const std::uint32_t low = lz::load_u32_le(data_.data() + position);
     const std::uint32_t high = std::to_integer<std::uint32_t>(data_[position + 4]);
     const std::uint32_t mixed = (low * 0x9E3779B1u) ^ (high * 0x85EBCA77u);
-    return mixed >> (32 - params_.hash_bits);
+    return mixed >> (32 - hash_bits_);
 }
 
 void MatchFinder::insert_upto(std::uint32_t position) {
@@ -85,9 +85,12 @@ std::uint32_t MatchFinder::match_length(std::uint32_t candidate, std::uint32_t p
         std::memcpy(&right, data_.data() + position + length, sizeof(right));
         const std::uint64_t difference = left ^ right;
         if (difference != 0) {
-            const int bit = std::endian::native == std::endian::little
-                                ? std::countr_zero(difference)
-                                : std::countl_zero(difference);
+            int bit = 0;
+            if constexpr (std::endian::native == std::endian::little) {
+                bit = std::countr_zero(difference);
+            } else {
+                bit = std::countl_zero(difference);
+            }
             return length + static_cast<std::uint32_t>(static_cast<unsigned>(bit) / 8);
         }
         length += 8;
