@@ -37,9 +37,9 @@ and archives use the `.v6` extension.
 - CMake >= 3.28
 - A C++20 compiler: MSVC (primary), GCC or Clang
 - Optional: CUDA 12.x for the CUDA backend (`DIGAMMA_WITH_CUDA=ON`). The CUDA
-  resource backend is wired in and the rANS kernels are implemented and covered
-  by tests, but they are not connected to CLI decoding yet; NVML and power
-  limits are absent.
+  resource backend and the GPU rANS/DGLZ2 decode path are wired in and covered
+  by tests; the CLI selects them according to `--device` (with `--cpu-fallback`
+  controlling the CPU fallback). NVML and power limits are absent.
 
 ## Building
 

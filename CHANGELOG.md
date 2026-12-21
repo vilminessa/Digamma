@@ -43,8 +43,10 @@ of the first unreleased version.
   backend. The CUDA resource backend is wired in when `DIGAMMA_WITH_CUDA=ON`;
   NVML and power limits are not implemented yet.
 - **cuda**: optional CUDA backend - device, buffer and checksum helpers, the
-  rANS encode/decode kernels covered by unit tests, and the resource backend.
-  The kernels are not connected to CLI decoding yet.
+  rANS encode/decode kernels (plain and contextual LIT) covered by
+  differential tests against the CPU, the entropy and block backends, and the
+  resource backend. The GPU decode path is wired into the archiver and CLI
+  through `--device`, with the CPU as fallback.
 - **cli**: the `dgm` executable with its own command-style argument parser,
   UTF-8 argv handling, semantic validation, error mapping and exit codes,
   text/table and JSON output, progress modes (`auto`, `bar`, `plain`, `none`,
@@ -61,7 +63,7 @@ of the first unreleased version.
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
 - **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
   `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`,
-  the ADR log in
+  `docs/DATA-TYPES.md`, `docs/PARALLEL-DEVELOPMENT.md`, the ADR log in
   `docs/adr/` (including ADR 0006, the DGLZ2 codec), this changelog,
   `CONTRIBUTING.md` and `THIRD_PARTY_NOTICES.md`.
 - **CI**: GitHub Actions workflow - Windows/MSVC build + tests, a best-effort
@@ -75,7 +77,9 @@ of the first unreleased version.
   `DIGAMMA_BUILD_ARCHIVER`, `DIGAMMA_BUILD_CLI`, `DIGAMMA_BUILD_TESTS` and
   `DIGAMMA_INSTALL`, consumer tests and `docs/EMBEDDING.md`.
 - **rANS backend seam**: `dglz::RansBackend` with a CPU reference backend and
-  an optional CUDA backend (`CudaRansBackend`).
+  an optional CUDA backend (`CudaRansBackend`). The DGLZ2 seam
+  (`dglz2::Backend`, `dglz2::BlockBackend`) follows the same pattern with a
+  CPU reference and a CUDA implementation.
 - **GPU selection in the CLI**: `--device`, `--cpu-fallback` /
   `--no-cpu-fallback`, `--gpu-max-memory`, and resource reporting in `dgm i`.
 - **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
