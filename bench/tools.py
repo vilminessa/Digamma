@@ -9,17 +9,11 @@ returns that path separately so the runner can open the file itself.
 
 from __future__ import annotations
 
-import shlex
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 PLACEHOLDERS = ("dgm", "input", "archive", "outdir", "out", "level")
-
-
-def split_command(text: str) -> list[str]:
-    """Split a user-supplied command (e.g. --dgm "C:/tools/dgm.exe") into argv."""
-    return shlex.split(text, posix=False)
 
 
 @dataclass

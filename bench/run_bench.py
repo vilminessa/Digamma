@@ -190,7 +190,8 @@ class Runner:
         dgm: str,
         run_id: str,
         noise: bool,
-        fault_remaining: int,
+        fault: str,
+        retry_through: int,
         seed: int,
         verbose: bool,
     ) -> None:
@@ -204,7 +205,9 @@ class Runner:
         self.dgm = dgm
         self.run_id = run_id
         self.noise = noise
-        self.fault_remaining = fault_remaining
+        self.fault = fault
+        self.fault_remaining = 0 if fault == "none" else 1
+        self.retry_through = retry_through
         self.seed = seed
         self.verbose = verbose
         self.timeout = float(tier.get("timeout_s", 600))
@@ -250,6 +253,7 @@ class Runner:
             "round": round_no,
             "series": series,
             "status": "error",
+            "notes": "",
             "orig_bytes": original_bytes,
             "input_sha256": input_sha,
             "spawn_overhead_s": f"{self.spawn.get(tools_mod.shared_executable(tool, self.dgm), 0.0):.6f}",
@@ -261,9 +265,13 @@ class Runner:
             row["notes"] = "no compress template"
             return row, work
         argv, stdout_path = command
+        if record and self.fault_remaining > 0 and self.fault == "compress-fail":
+            self.fault_remaining -= 1
+            argv = argv + ["--__bench_injected_bad_option__"]
+            row["notes"] = join_notes(row.get("notes"), "injected fault: bad compress option")
         code, seconds, peak, note = run_process(argv, stdout_path, self.timeout)
         archived = archive.stat().st_size if archive.is_file() else 0
-        if record and self.fault_remaining > 0 and archived:
+        if record and self.fault_remaining > 0 and self.fault == "corrupt-archive" and archived:
             if corrupt_file(archive):
                 self.fault_remaining -= 1
                 row["notes"] = join_notes(row.get("notes"), "injected fault: corrupted archive")
@@ -274,7 +282,7 @@ class Runner:
         row["compress_mbps"] = f"{original_bytes / 1e6 / seconds:.3f}" if seconds > 0 else "0"
         if code != 0 or archived == 0:
             row["status"] = "error"
-            row["notes"] = join_notes(row["notes"], f"compress rc={code}", note)
+            row["notes"] = join_notes(row.get("notes"), f"compress rc={code}", note)
             row["total_s"] = f"{seconds:.6f}"
             return row, work
 
@@ -287,7 +295,7 @@ class Runner:
             row["test_s"] = f"{test_seconds:.6f}"
             if code != 0:
                 row["status"] = "verify_fail"
-                row["notes"] = join_notes(row["notes"], f"test rc={code}", note)
+                row["notes"] = join_notes(row.get("notes"), f"test rc={code}", note)
                 row["total_s"] = f"{seconds + test_seconds:.6f}"
                 return row, work
 
@@ -295,13 +303,18 @@ class Runner:
         command = tool.argv("decompress", values)
         if command is None:
             row["status"] = "error"
-            row["notes"] = join_notes(row["notes"], "no decompress template")
+            row["notes"] = join_notes(row.get("notes"), "no decompress template")
             return row, work
         argv, stdout_path = command
         code, seconds_d, peak_d, note_d = run_process(argv, stdout_path, self.timeout)
         row["decompress_s"] = f"{seconds_d:.6f}"
         row["decompress_peak_rss_mib"] = f"{mib(peak_d):.2f}"
         row["decompress_mbps"] = f"{original_bytes / 1e6 / seconds_d:.3f}" if seconds_d > 0 else "0"
+        if record and self.fault_remaining > 0 and self.fault == "sha-mismatch":
+            restored = sorted(path for path in outdir.rglob("*") if path.is_file())
+            if restored and corrupt_file(restored[0]):
+                self.fault_remaining -= 1
+                row["notes"] = join_notes(row.get("notes"), "injected fault: corrupted restored file")
 
         start = timer.now()
         actual = tree_hashes(outdir)
@@ -312,14 +325,14 @@ class Runner:
         expected = {input_path.name: input_sha}
         if code != 0:
             row["status"] = "verify_fail"
-            row["notes"] = join_notes(row["notes"], f"decompress rc={code}", note_d)
+            row["notes"] = join_notes(row.get("notes"), f"decompress rc={code}", note_d)
         elif actual != expected:
             missing = sorted(set(expected) - set(actual))
             extra = sorted(set(actual) - set(expected))
             bad = sorted(name for name in set(actual) & set(expected) if actual[name] != expected[name])
             row["status"] = "verify_fail"
             row["notes"] = join_notes(
-                row["notes"],
+                row.get("notes"),
                 f"sha256 mismatch (missing={missing}, extra={extra}, differing={bad})",
             )
         else:
@@ -353,6 +366,13 @@ class Runner:
             self.writer.write(row)
             self.existing.add(key)
             self.rows.append(row)
+            if self.verbose:
+                series_label = f" series {series}" if series else ""
+                print(
+                    f"[bench] {row['status']:<11} {row['corpus']}/{row['file']} "
+                    f"{row['tool']} round {round_no}{series_label}",
+                    flush=True,
+                )
         return row
 
     # -- rounds ------------------------------------------------------------
@@ -386,7 +406,11 @@ class Runner:
                 for combo in self._order(combos, 1000 + warm):
                     self.run(combo, 0, "", record=False)
         for round_no in range(1, max_runs + 1):
-            if round_no > min_runs and not self._needs_more(min_runs, target):
+            if (
+                round_no > min_runs
+                and round_no > self.retry_through
+                and not self._needs_more(min_runs, target)
+            ):
                 break
             started = time.monotonic()
             executed = 0
@@ -784,7 +808,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--tools", help="comma-separated tool names; replaces the tier selection")
     parser.add_argument("--corpora", help="comma-separated corpus names; replaces the tier selection")
     parser.add_argument("--estimate", action="store_true", help="print a time estimate for the tier and exit")
-    parser.add_argument("--resume", action="store_true", help="keep raw.csv and skip finished trials")
+    parser.add_argument("--resume", action="store_true", help="keep raw.csv; finished trials are skipped, failed ones retried")
+    parser.add_argument("--allow-empty", action="store_true", help="exit 0 even when no trial can run")
     parser.add_argument("--noise", action="store_true", help="A/A noise-floor mode (each trial twice)")
     parser.add_argument("--runs", type=int, help="override the tier's minimum number of rounds")
     parser.add_argument("--max-runs", type=int, help="override the tier's maximum number of rounds")
@@ -792,12 +817,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=SHUFFLE_SEED, help="shuffle seed")
     parser.add_argument(
         "--inject-fault",
-        choices=("none", "corrupt-archive"),
+        choices=("none", "corrupt-archive", "compress-fail", "sha-mismatch"),
         default="none",
-        help="testing only: corrupt the archive of the first recorded trial",
+        help="testing only: inject a fault into the first recorded trial",
     )
-    parser.add_argument("--verbose", action="store_true")
-    return parser.parse_args(argv)
+    parser.add_argument("--verbose", action="store_true", help="print every recorded trial")
+    args = parser.parse_args(argv)
+    if args.runs is not None and args.runs < 1:
+        parser.error("--runs must be >= 1")
+    if args.max_runs is not None and args.max_runs < 1:
+        parser.error("--max-runs must be >= 1")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -843,6 +873,11 @@ def main(argv: list[str] | None = None) -> int:
     all_tools = tools_mod.resolve_tools(matrix, args.dgm)
     selected_tools = tools_mod.select_tools(all_tools, csv_list(args.tools) or list(tier["tools"]))
 
+    dgm_tools = [tool for tool in selected_tools if tool.kind == "dgm"]
+    if dgm_tools and not any(tool.available for tool in dgm_tools) and not args.allow_empty:
+        print(f"[bench] dgm executable not found: {args.dgm} (pass --dgm PATH)", file=sys.stderr)
+        return 2
+
     if args.estimate:
         results_dir = Path(args.results_dir) if args.results_dir else RESULTS_ROOT / tier_name
         prior_rows = results.read_rows(results_dir / "raw.csv")
@@ -864,7 +899,7 @@ def main(argv: list[str] | None = None) -> int:
     results_dir = Path(args.results_dir) if args.results_dir else RESULTS_ROOT / tier_name
     results_dir.mkdir(parents=True, exist_ok=True)
     started = utc_now()
-    run_id = started.strftime("%Y%m%dT%H%M%SZ")
+    run_id = started.strftime("%Y%m%dT%H%M%SZ") + f"-p{os.getpid()}"
 
     combos = [
         (entry["name"], record["path"], tool)
@@ -894,14 +929,38 @@ def main(argv: list[str] | None = None) -> int:
     skipped = [tool.name for tool in selected_tools if not tool.available]
     meta["skipped_tools"] = skipped
     meta["skipped_corpora"] = skipped_corpora
-    results.write_json_atomic(results_dir / "meta.json", meta)
 
-    with results.Lock(results_dir / ".lock"):
+    lock = results.Lock(results_dir / ".lock")
+    try:
+        lock.__enter__()
+    except RuntimeError as exc:
+        print(f"[bench] {exc}", file=sys.stderr)
+        return 3
+    try:
         raw_path = results_dir / "raw.csv"
-        existing = results.read_keys(raw_path) if args.resume else set()
-        rows = results.read_rows(raw_path) if args.resume else []
+        results.write_json_atomic(results_dir / "meta.json", meta)
+        prior_rows = results.read_rows(raw_path) if args.resume else []
         if not args.resume and raw_path.is_file():
             raw_path.unlink()
+        prior_final = results.final_rows(prior_rows)
+        # Finished trials are ok/skipped; failed ones are retried on resume.
+        existing = {
+            results.row_key(row)
+            for row in prior_final
+            if row.get("status") in ("ok", "skipped")
+        }
+        # Force the round loop to revisit the last round that has a failed trial.
+        retry_through = max(
+            (
+                int(row["round"])
+                for row in prior_final
+                if row.get("tier") == tier_name
+                and row.get("status") in ("verify_fail", "error")
+                and str(row.get("round", "")).isdigit()
+            ),
+            default=0,
+        )
+        rows = prior_rows
         with results.RawWriter(raw_path, append=args.resume) as writer:
             runner = Runner(
                 tier_name=tier_name,
@@ -915,7 +974,8 @@ def main(argv: list[str] | None = None) -> int:
                 dgm=args.dgm,
                 run_id=run_id,
                 noise=args.noise,
-                fault_remaining=1 if args.inject_fault == "corrupt-archive" else 0,
+                fault=args.inject_fault,
+                retry_through=retry_through,
                 seed=args.seed,
                 verbose=args.verbose,
             )
@@ -928,27 +988,27 @@ def main(argv: list[str] | None = None) -> int:
         if not failures:
             shutil.rmtree(TMP_DIR / run_id, ignore_errors=True)
 
-        summary = build_summary(all_rows, tier_name)
+        final = [row for row in results.final_rows(all_rows) if row.get("tier") == tier_name]
+        summary = build_summary(final, tier_name)
         results.write_csv_atomic(results_dir / "summary.csv", results.SUMMARY_FIELDS, summary, "utf-8-sig")
         pareto = report.pareto_rows(summary)
         results.write_csv_atomic(results_dir / "pareto.csv", results.PARETO_FIELDS, pareto, "utf-8-sig")
         noise_rows = None
         if args.noise:
-            noise_rows = build_noise(all_rows, tier_name)
+            noise_rows = build_noise(final, tier_name)
             results.write_csv_atomic(results_dir / "noise.csv", results.NOISE_FIELDS, noise_rows, "utf-8-sig")
 
-        tier_rows = [row for row in all_rows if row.get("tier") == tier_name]
         rejections: dict[tuple, int] = {}
-        for row in tier_rows:
+        for row in final:
             if row["status"] in ("verify_fail", "error"):
                 key = (row["corpus"], row["tool"], row["status"])
                 rejections[key] = rejections.get(key, 0) + 1
         validity = {
-            "rows": len(tier_rows),
-            "ok": sum(1 for row in tier_rows if row["status"] == "ok"),
-            "verify_fail": sum(1 for row in tier_rows if row["status"] == "verify_fail"),
-            "error": sum(1 for row in tier_rows if row["status"] == "error"),
-            "skipped": sum(1 for row in tier_rows if row["status"] == "skipped"),
+            "rows": len(final),
+            "ok": sum(1 for row in final if row["status"] == "ok"),
+            "verify_fail": sum(1 for row in final if row["status"] == "verify_fail"),
+            "error": sum(1 for row in final if row["status"] == "error"),
+            "skipped": sum(1 for row in final if row["status"] == "skipped"),
             "skipped_tools": skipped,
             "skipped_corpora": skipped_corpora,
             "runs": min_runs,
@@ -965,12 +1025,21 @@ def main(argv: list[str] | None = None) -> int:
         results.write_json_atomic(results_dir / "meta.json", meta)
         report_text = report.build(meta, summary, validity, noise_rows)
         results.atomic_write_text(results_dir / "report.md", report_text, "utf-8")
+    finally:
+        lock.__exit__()
 
     print(f"[bench] raw:     {raw_path}")
     print(f"[bench] summary: {results_dir / 'summary.csv'}")
     print(f"[bench] report:  {results_dir / 'report.md'}")
-    if failures:
-        print(f"[bench] {failures} failed trial(s); see raw.csv and bench/tmp/{run_id}", file=sys.stderr)
+    final_failures = sum(1 for row in final if row.get("status") in ("verify_fail", "error"))
+    if not combos and not args.allow_empty:
+        print(
+            "[bench] no trial could run (no available tool or corpus); pass --allow-empty to accept",
+            file=sys.stderr,
+        )
+        return 2
+    if final_failures:
+        print(f"[bench] {final_failures} failed trial(s) in the final state; see raw.csv", file=sys.stderr)
         return 1
     return 0
 

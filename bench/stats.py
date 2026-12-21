@@ -13,7 +13,8 @@ Conventions
 * The noise floor comes from A/A runs (same tool, two series). The minimum
   detectable effect (MDE) is the smallest relative change distinguishable
   from noise: ``z * sigma_robust / (median * sqrt(n))`` with z = 2.8
-  (~95% confidence, ~80% power).
+  (~95% confidence, ~80% power). For the difference of two samples the two
+  MDEs combine as ``sqrt(mde_a^2 + mde_b^2)`` (treated as independent).
 """
 
 from __future__ import annotations
@@ -113,12 +114,20 @@ def relative_difference(a, b) -> float:
 
 
 def aa_noise(a, b) -> dict:
-    """A/A analysis: two samples that should be identical (same tool, same data)."""
+    """A/A analysis: two samples that should be identical (same tool, same data).
+
+    Both samples are truncated to the common length; the MDE of the
+    difference of their medians is ``sqrt(mde_a^2 + mde_b^2)``.
+    """
     n = min(len(a), len(b))
+    a = list(a[:n])
+    b = list(b[:n])
+    mde_a = minimum_detectable_effect(a)
+    mde_b = minimum_detectable_effect(b)
     return {
         "n": n,
         "rel_diff": relative_difference(a, b),
-        "mde_rel": max(minimum_detectable_effect(a), minimum_detectable_effect(b)),
+        "mde_rel": math.hypot(mde_a, mde_b),
     }
 
 
@@ -135,7 +144,7 @@ def compare(baseline, candidate, higher_is_better: bool = True, z: float = MDE_Z
     mb = median(candidate)
     rel = (mb - ma) / abs(ma) if ma else float("nan")
     lo, hi = bootstrap_ci_median(candidate)
-    threshold = max(minimum_detectable_effect(baseline), minimum_detectable_effect(candidate))
+    threshold = math.hypot(minimum_detectable_effect(baseline), minimum_detectable_effect(candidate))
     if higher_is_better:
         significant = hi < ma * (1 - threshold)
     else:

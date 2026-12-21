@@ -787,6 +787,14 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest = load_manifest()
     if args.check:
+        if args.corpus:
+            known = {entry["name"] for entry in manifest["corpora"]}
+            unknown = [name for name in args.corpus if name not in known]
+            if unknown:
+                raise SystemExit(
+                    f"unknown corpus '{unknown[0]}' (known: {', '.join(sorted(known))}); "
+                    "run gen_corpora.py first to materialize it"
+                )
         errors = verify_manifest(manifest, names=args.corpus)
         if errors:
             for error in errors:

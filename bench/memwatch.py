@@ -57,8 +57,3 @@ def peak_rss_bytes(popen) -> int | None:
     ):
         return None
     return int(counters.PeakWorkingSetSize)
-
-
-def peak_rss_mib(popen) -> float | None:
-    value = peak_rss_bytes(popen)
-    return None if value is None else value / (1024.0 * 1024.0)

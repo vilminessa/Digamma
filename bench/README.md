@@ -31,7 +31,8 @@ bench/
 
 ## Requirements
 
-- Python 3.10+ (3.14 is what CI/developers use).
+- Python 3.12+ (3.14 is what CI/developers use; the tar extraction of
+  download corpora needs 3.12's `tarfile` data filter).
 - A built `dgm` (see the top-level README; on Windows the `msvc-release`
   preset is what benchmarks should use).
 - Windows for peak-RSS numbers (PSAPI). Everything else is portable.
@@ -84,7 +85,7 @@ half-width of the bootstrap CI of its median ratio exceeds `target_rel_ci`
 | `numeric-8m`      | generated | 4 MiB float64 sine, 2 MiB u32 counters, 2 MiB CSV-like table             | 8 MiB    |
 | `mixed-16m`       | generated | three 16 MiB files mixing text/binary/numbers/noise in different shares  | 48 MiB   |
 | `precompressed-2m`| generated | 2 MiB of random bytes wrapped in zlib (exercises the STORE fallback)    | 2 MiB    |
-| `bin-exe`         | local     | built `dgm.exe` plus a few System32 DLLs (read in place, never copied)   | ~6 MiB   |
+| `bin-exe`         | local     | built `dgm.exe` plus a few System32 DLLs (read from their paths into the gitignored corpus, never committed) | ~6 MiB |
 | `enwik8`          | download  | 100 MB of English Wikipedia text (optional)                              | 100 MB   |
 | `silesia`         | download  | Silesia corpus, 12 files (optional)                                      | ~212 MB  |
 
@@ -122,15 +123,20 @@ python bench/run_bench.py [options]
 --tools a,b            comma-separated tool names; replaces the tier selection
 --corpora a,b          comma-separated corpus names; replaces the tier selection
 --estimate             print a time estimate for the tier and exit
---resume               keep raw.csv and skip trials that are already recorded
+--resume               keep raw.csv; finished trials are skipped, failed ones retried
+--allow-empty          exit 0 even when no trial can run
 --noise                A/A mode: every trial runs twice (series A and B)
---runs N               override the tier's minimum number of rounds
---max-runs N           override the tier's maximum number of rounds
+--runs N               override the tier's minimum number of rounds (>= 1)
+--max-runs N           override the tier's maximum number of rounds (>= 1)
 --results-dir PATH     results directory (default: bench/results/<tier>)
---seed N               shuffle seed (default: 36714)
---inject-fault MODE    testing only: corrupt-archive breaks the first trial
---verbose
+--seed N               shuffle seed (default: 3434)
+--inject-fault MODE    testing only: none, corrupt-archive, compress-fail, sha-mismatch
+--verbose              print every recorded trial
 ```
+
+Exit codes: `0` success, `1` at least one trial failed in the final state
+(also when `--resume` finds old `verify_fail`/`error` rows), `2` nothing could
+run (missing `dgm`, no available tool or corpus - unless `--allow-empty`).
 
 ## Protocol
 
@@ -152,7 +158,15 @@ keeps its scratch directory for inspection, and makes the harness exit
 non-zero.
 
 Rounds are shuffled with a fixed seed; a warmup round runs the whole matrix
-once before the recorded rounds and is never written to `raw.csv`.
+once before the recorded rounds and is never written to `raw.csv`. Warmup is
+skipped when `--resume` finds an existing `raw.csv` (the machine is already
+warm and the warmup rows are not recorded, so they cannot be resumed).
+
+With `--resume`, `ok`/`skipped` rows count as finished and are skipped;
+`verify_fail`/`error` trials are retried once when their round is visited in
+the current run range (the round loop does not stop early before the last
+failed round). An interrupted last line in `raw.csv` is truncated before
+appending.
 
 ## Metrics and units
 
@@ -178,7 +192,9 @@ the ratio is `sum(orig) / sum(comp)` over the corpus files and the speeds are
 `sum(orig) / sum(time)`. The summary then reports, per (corpus, tool, config):
 
 - median, p10/p90 and MAD over rounds;
-- 95% percentile-bootstrap CI of the median (B = 10000, fixed seed);
+- 95% percentile-bootstrap CI of the median (B = 10000, fixed seed; B is
+  capped at 2000 for groups with more than 200 samples to keep the harness
+  fast);
 - MAD-based outliers (`|x - median| > 3.5 * 1.4826 * MAD`), counted but never
   removed;
 - counts of `verify_fail` / `error` rows.
@@ -186,7 +202,19 @@ the ratio is `sum(orig) / sum(comp)` over the corpus files and the speeds are
 `report.md` has a validity section with the number of rows, rejected rows and
 skipped tools. `--noise` adds `noise.csv`: the same command measured as series
 A and B, giving the relative noise floor and the minimum detectable effect
-(MDE = `2.8 * sigma_robust / (median * sqrt(n))`).
+(MDE of the difference = `sqrt(mde_a^2 + mde_b^2)`).
+
+## Self-test
+
+```powershell
+python bench/stats_selftest.py
+```
+
+Checks the statistics on synthetic series: a known median, bootstrap CI
+coverage, A/A never reported as a regression, a real slowdown being flagged,
+MAD outlier detection and MDE ordering. It is not wired into ctest (the bench
+directory is not part of the CMake test suite), so run it explicitly before
+trusting benchmark numbers.
 
 ## Results and resume
 
@@ -259,4 +287,8 @@ is recorded as skipped.
   materialized they are skipped (`report.md` lists them), never an error.
 - `precompressed-2m` is zlib-version dependent; a zlib upgrade can change its
   hash, in which case `gen_corpora.py` regenerates it.
+- `--inject-fault` is test-only and applies to the first recorded trial:
+  `corrupt-archive` breaks the archive after compression, `compress-fail`
+  appends a bogus option to the compress command, `sha-mismatch` corrupts the
+  restored file before verification.
 - No GPU metrics and no JSON output yet.

@@ -20,26 +20,6 @@ def now() -> float:
     return time.perf_counter()
 
 
-class Stopwatch:
-    """Measure elapsed wall time (QPC) around a block of code."""
-
-    __slots__ = ("_start", "elapsed")
-
-    def __init__(self) -> None:
-        self._start = 0.0
-        self.elapsed = 0.0
-
-    def __enter__(self) -> "Stopwatch":
-        self._start = now()
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.elapsed = now() - self._start
-
-    def restart(self) -> None:
-        self._start = now()
-
-
 def measure_spawn_overhead(argv: list[str], runs: int = 20, timeout: float = 30.0) -> float:
     """Median wall time of *runs* short process launches (seconds).
 
