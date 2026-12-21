@@ -499,6 +499,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
 
     ParseOptions parse_options;
     parse_options.match_finder = config.max ? kMaxParams : kFastParams;
+    // The hash table scales with the block: 16 bits for tiny blocks up to 22
+    // bits (16 MiB of head entries) for blocks of 8 MiB and more.
+    parse_options.match_finder.hash_bits = hash_bits_for_size(data.size());
     parse_options.max_window = config.max_window;
     parse_options.max_match = lz::kMaxMatchEnc;
     parse_options.rep = config.rep;
