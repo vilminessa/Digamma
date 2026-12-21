@@ -122,6 +122,7 @@ library, so layers can be developed in parallel.
 - [docs/RANS.md](docs/RANS.md) - rANS entropy layer specification
 - [docs/LZ.md](docs/LZ.md) - LZ token layer specification
 - [docs/CLI.md](docs/CLI.md) - CLI grammar, options, exit codes, JSON documents
+- [docs/EMBEDDING.md](docs/EMBEDDING.md) - embedding the codec as `Digamma::codec`
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - layers, dependency rules, data flow
 - [docs/adr/](docs/adr) - architecture decision records
 - [bench/README.md](bench/README.md) - benchmark harness

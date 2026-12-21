@@ -2,19 +2,34 @@ cmake_minimum_required(VERSION 3.28)
 
 project(Digamma VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+include(GNUInstallDirs)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(Options)
 include(CudaSupport)
 include(Warnings)
 
-# Generated headers (digamma/version.hpp) live in the build tree.
-set(DIGAMMA_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+if(DIGAMMA_BUILD_CLI AND NOT DIGAMMA_BUILD_ARCHIVER)
+    message(FATAL_ERROR "DIGAMMA_BUILD_CLI requires DIGAMMA_BUILD_ARCHIVER (the CLI links digamma_core)")
+endif()
+if(DIGAMMA_BUILD_TESTS AND NOT DIGAMMA_BUILD_ARCHIVER)
+    message(FATAL_ERROR "DIGAMMA_BUILD_TESTS requires DIGAMMA_BUILD_ARCHIVER (the test suite links digamma_core)")
+endif()
+
+if(PROJECT_IS_TOP_LEVEL)
+    # Building Digamma itself: these settings are global for the whole tree.
+    # As a subproject they would leak into the embedding project, so targets
+    # carry what they need instead (target_compile_features, target properties).
+    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
+
+# Generated headers (digamma/version.hpp, digamma/config.hpp) live in the
+# build tree. The directory is relative to this project, so it stays inside
+# the embedding project's build tree when Digamma is added as a subproject.
+set(DIGAMMA_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/include/digamma/version.hpp.in"
     "${DIGAMMA_GENERATED_DIR}/digamma/version.hpp"
@@ -35,37 +50,85 @@ configure_file(
     "${DIGAMMA_GENERATED_DIR}/digamma/config.hpp"
     @ONLY)
 
-# Every src/* subdirectory owns its CMakeLists.txt and declares an OBJECT
-# library, so separate contributors can work in parallel without touching
-# the same file.
-add_subdirectory(src/core)
-add_subdirectory(src/format)
+# The codec library is the embeddable product and is always built.
 add_subdirectory(src/codec)
-add_subdirectory(src/fs)
-add_subdirectory(src/util)
-if(DIGAMMA_WITH_CUDA)
-    add_subdirectory(src/cuda)
-endif()
 
-# Aggregate library: the objects of every layer are collected here so the
-# CLI and the tests link a single target.
-add_library(digamma_core STATIC)
-target_include_directories(digamma_core PUBLIC
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-    "$<BUILD_INTERFACE:${DIGAMMA_GENERATED_DIR}>")
-target_link_libraries(digamma_core PUBLIC
-    digamma_core_objects
-    digamma_format
-    digamma_codec
-    digamma_fs
-    digamma_util)
-if(DIGAMMA_WITH_CUDA)
-    target_link_libraries(digamma_core PUBLIC digamma_cuda)
-endif()
+if(DIGAMMA_BUILD_ARCHIVER)
+    # Every src/* subdirectory owns its CMakeLists.txt and declares an OBJECT
+    # library, so separate contributors can work in parallel without touching
+    # the same file.
+    add_subdirectory(src/core)
+    add_subdirectory(src/format)
+    add_subdirectory(src/fs)
+    add_subdirectory(src/util)
+    if(DIGAMMA_WITH_CUDA)
+        add_subdirectory(src/cuda)
+    endif()
 
-add_subdirectory(src/cli)
+    # Aggregate library: the objects of every layer are collected here so the
+    # CLI and the tests link a single target.
+    add_library(digamma_core STATIC)
+    target_include_directories(digamma_core PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<BUILD_INTERFACE:${DIGAMMA_GENERATED_DIR}>")
+    target_link_libraries(digamma_core PUBLIC
+        digamma_core_objects
+        digamma_format
+        digamma_codec
+        digamma_fs
+        digamma_util)
+    if(DIGAMMA_WITH_CUDA)
+        target_link_libraries(digamma_core PUBLIC digamma_cuda)
+    endif()
+
+    if(DIGAMMA_BUILD_CLI)
+        add_subdirectory(src/cli)
+    endif()
+endif()
 
 if(DIGAMMA_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(DIGAMMA_INSTALL)
+    install(TARGETS digamma_codec
+        EXPORT DigammaTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+    # The public headers are not self-contained: several of them include
+    # headers from digamma/codec/detail (for example dglz/dglz.hpp includes
+    # detail/lz/header.hpp). The detail tree is therefore installed as well,
+    # but it remains internal API and may change without notice.
+    install(DIRECTORY include/digamma/codec
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/digamma"
+        FILES_MATCHING PATTERN "*.hpp")
+
+    install(FILES "${DIGAMMA_GENERATED_DIR}/digamma/version.hpp"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/digamma")
+
+    install(FILES docs/EMBEDDING.md LICENSE README.md
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+
+    install(EXPORT DigammaTargets
+        NAMESPACE Digamma::
+        FILE DigammaTargets.cmake
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Digamma")
+
+    include(CMakePackageConfigHelpers)
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/DigammaConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/DigammaConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Digamma")
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/DigammaConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMinorVersion)
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/DigammaConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/DigammaConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Digamma")
 endif()

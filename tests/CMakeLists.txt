@@ -7,6 +7,7 @@ digamma_set_warnings(digamma_test_support)
 add_subdirectory(unit)
 add_subdirectory(roundtrip)
 add_subdirectory(cli)
+add_subdirectory(consumer)
 
 if(DIGAMMA_BUILD_FUZZ)
     add_subdirectory(fuzz)

@@ -14,5 +14,24 @@ add_library(digamma_codec STATIC
     $<TARGET_OBJECTS:digamma_codec_dglz>
     $<TARGET_OBJECTS:digamma_codec_dglz2>)
 target_include_directories(digamma_codec PUBLIC
-    "${PROJECT_SOURCE_DIR}/include"
-    "${DIGAMMA_GENERATED_DIR}")
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+    "$<BUILD_INTERFACE:${DIGAMMA_GENERATED_DIR}>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_compile_features(digamma_codec PUBLIC cxx_std_20)
+
+# Exported as Digamma::codec; the alias makes the same name usable when
+# Digamma is embedded with add_subdirectory().
+set_target_properties(digamma_codec PROPERTIES EXPORT_NAME codec)
+add_library(Digamma::codec ALIAS digamma_codec)
+
+# The codec must not rely on a global CMAKE_CXX_STANDARD: when Digamma is a
+# subproject the embedding project decides the standard of the whole tree, so
+# every codec target states its own requirement. The OBJECT libraries are
+# compiled on their own and do not inherit from digamma_codec.
+foreach(codec_object_target
+        digamma_codec_lz
+        digamma_codec_rans
+        digamma_codec_dglz
+        digamma_codec_dglz2)
+    target_compile_features(${codec_object_target} PRIVATE cxx_std_20)
+endforeach()

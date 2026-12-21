@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+# Digamma CMake package: provides the Digamma::codec target.
+#
+# Usage:
+#   find_package(Digamma 0.1 CONFIG REQUIRED)
+#   target_link_libraries(my_app PRIVATE Digamma::codec)
+
+include("${CMAKE_CURRENT_LIST_DIR}/DigammaTargets.cmake")
+
+check_required_components(Digamma)
