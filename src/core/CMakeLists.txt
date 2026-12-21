@@ -20,4 +20,7 @@ add_library(digamma_core_objects OBJECT ${DIGAMMA_CORE_SOURCES})
 target_include_directories(digamma_core_objects PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${DIGAMMA_GENERATED_DIR}")
+# State the standard per target: as a subproject the host decides
+# CMAKE_CXX_STANDARD, and the archiver sources need C++20 regardless.
+target_compile_features(digamma_core_objects PRIVATE cxx_std_20)
 digamma_set_warnings(digamma_core_objects)

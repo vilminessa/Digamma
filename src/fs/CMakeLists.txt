@@ -16,4 +16,5 @@ add_library(digamma_fs OBJECT ${DIGAMMA_FS_SOURCES})
 target_include_directories(digamma_fs PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${DIGAMMA_GENERATED_DIR}")
+target_compile_features(digamma_fs PRIVATE cxx_std_20)
 digamma_set_warnings(digamma_fs)

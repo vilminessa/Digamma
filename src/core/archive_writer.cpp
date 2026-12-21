@@ -565,7 +565,11 @@ Result<void> create_archive(const std::filesystem::path& archive,
         format::CodecInfo entry;
         entry.codec_id = used;
         entry.name = text_bytes(codec->name);
-        entry.params = codec->encode_params();
+        std::vector<std::byte> params;
+        if (const Status encoded = codec->encode_params(params); !encoded.ok()) {
+            return encoded;
+        }
+        entry.params = std::move(params);
         toc.codecs.push_back(std::move(entry));
     }
 

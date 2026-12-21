@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "digamma/fs/path.hpp"
+#include "digamma/fs/time.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -39,14 +40,6 @@ bool path_exists(std::string_view utf8_path) {
 
 #ifdef _WIN32
 
-// FILETIME counts 100 ns ticks since 1601-01-01; shift to the Unix epoch.
-std::int64_t filetime_to_unix_ns(const FILETIME& time) noexcept {
-    constexpr std::int64_t kEpochOffset = 116444736000000000LL;  // 1601 -> 1970 in 100 ns
-    const std::int64_t ticks =
-        static_cast<std::int64_t>((static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime);
-    return (ticks - kEpochOffset) * 100;
-}
-
 void walk_impl(std::string_view directory, bool recursive, WalkResult& result) {
     const std::wstring pattern = to_long_path(utf8_to_wide(join_path(directory, "*")));
     WIN32_FIND_DATAW data{};
@@ -70,7 +63,8 @@ void walk_impl(std::string_view directory, bool recursive, WalkResult& result) {
             entry.is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             entry.is_symlink = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
             entry.size = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-            entry.mtime_ns = filetime_to_unix_ns(data.ftLastWriteTime);
+            entry.mtime_ns = filetime_ticks_to_unix_ns(
+                filetime_ticks(data.ftLastWriteTime.dwLowDateTime, data.ftLastWriteTime.dwHighDateTime));
             if (entry.is_dir && !entry.is_symlink) {
                 subdirectories.push_back(entry.path);
             }
@@ -119,7 +113,7 @@ void walk_impl(std::string_view directory, bool recursive, WalkResult& result) {
         entry.is_dir = S_ISDIR(info.st_mode);
         entry.is_symlink = S_ISLNK(info.st_mode);
         entry.size = static_cast<std::uint64_t>(info.st_size);
-        entry.mtime_ns = static_cast<std::int64_t>(info.st_mtim.tv_sec) * 1000000000LL + info.st_mtim.tv_nsec;
+        entry.mtime_ns = timespec_to_unix_ns(info.st_mtim.tv_sec, info.st_mtim.tv_nsec);
         if (entry.is_dir && !entry.is_symlink) {
             subdirectories.push_back(entry.path);
         }

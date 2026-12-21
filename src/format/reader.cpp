@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <new>
 #include <utility>
 
 #include "digamma/format/chunk.hpp"
@@ -112,6 +113,17 @@ Result<std::vector<std::byte>> StoreOnlyDecoder::decode(uint16_t codec_id,
 
 Result<ArchiveReader> ArchiveReader::open(std::unique_ptr<ByteSource> source,
                                           const ChunkDecoder& decoder) noexcept {
+    try {
+        return open_impl(std::move(source), decoder);
+    } catch (const std::bad_alloc&) {
+        // open() is noexcept: an allocation failure becomes a format error
+        // instead of terminating the process.
+        return FormatError::kOutOfMemory;
+    }
+}
+
+Result<ArchiveReader> ArchiveReader::open_impl(std::unique_ptr<ByteSource> source,
+                                               const ChunkDecoder& decoder) {
     if (!source) {
         return FormatError::kIoError;
     }
@@ -349,7 +361,11 @@ Result<ArchiveReader> ArchiveReader::open(std::unique_ptr<ByteSource> source,
 
 Result<ArchiveReader> ArchiveReader::open(std::span<const std::byte> archive,
                                           const ChunkDecoder& decoder) noexcept {
-    return open(make_span_source(archive), decoder);
+    try {
+        return open(make_span_source(archive), decoder);
+    } catch (const std::bad_alloc&) {
+        return FormatError::kOutOfMemory;
+    }
 }
 
 Result<ArchiveReader> ArchiveReader::open(std::span<const std::byte> archive) noexcept {
@@ -359,11 +375,15 @@ Result<ArchiveReader> ArchiveReader::open(std::span<const std::byte> archive) no
 
 Result<ArchiveReader> ArchiveReader::open_file(const std::filesystem::path& path,
                                                const ChunkDecoder& decoder) noexcept {
-    Result<std::unique_ptr<ByteSource>> source = open_file_source(path);
-    if (!source.ok()) {
-        return source.error();
+    try {
+        Result<std::unique_ptr<ByteSource>> source = open_file_source(path);
+        if (!source.ok()) {
+            return source.error();
+        }
+        return open(std::move(source.value()), decoder);
+    } catch (const std::bad_alloc&) {
+        return FormatError::kOutOfMemory;
     }
-    return open(std::move(source.value()), decoder);
 }
 
 Result<ArchiveReader> ArchiveReader::open_file(const std::filesystem::path& path) noexcept {
@@ -372,11 +392,15 @@ Result<ArchiveReader> ArchiveReader::open_file(const std::filesystem::path& path
 }
 
 Result<std::vector<std::byte>> ArchiveReader::read_block_payload(uint64_t index) const noexcept {
-    if (index >= blocks_.size()) {
-        return FormatError::kBadBlockIndex;
+    try {
+        if (index >= blocks_.size()) {
+            return FormatError::kBadBlockIndex;
+        }
+        const BlockIndexEntry& entry = blocks_[static_cast<std::size_t>(index)].index;
+        return source_->read_bytes(entry.offset + kBlockHeaderSize, entry.compressed_size);
+    } catch (const std::bad_alloc&) {
+        return FormatError::kOutOfMemory;
     }
-    const BlockIndexEntry& entry = blocks_[static_cast<std::size_t>(index)].index;
-    return source_->read_bytes(entry.offset + kBlockHeaderSize, entry.compressed_size);
 }
 
 }  // namespace digamma::format

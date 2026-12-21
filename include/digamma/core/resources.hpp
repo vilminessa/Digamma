@@ -58,6 +58,8 @@ struct ResourceSnapshot {
     ResourceLimits requested;
     DeviceResources device;
     bool gpu = false;
+    // VRAM available to this scope. 0 means none is available, never
+    // "unlimited": backends must decline allocations in that case.
     std::uint64_t pool_budget_bytes = 0;
     std::uint32_t power_limit_mw = 0;
     std::uint32_t max_parallel = 1;

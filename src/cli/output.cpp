@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <iomanip>
 #include <sstream>
@@ -113,26 +114,80 @@ std::string schema_id(std::string_view command) {
 }
 
 std::string json_escape(std::string_view text) {
+    // JSON strings must be valid UTF-8 (or escaped Unicode). TOC names may be
+    // raw bytes (name_encoding = 1), so every ill-formed sequence is replaced
+    // with U+FFFD instead of being copied through and corrupting the document.
+    constexpr std::string_view kReplacement = "\xEF\xBF\xBD";  // U+FFFD
     std::string escaped;
     escaped.reserve(text.size());
-    for (const char character : text) {
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const char character = text[index];
         const auto byte = static_cast<unsigned char>(character);
-        switch (character) {
-            case '"':
-                escaped += "\\\"";
+        if (byte < 0x80) {
+            switch (character) {
+                case '"':
+                    escaped += "\\\"";
+                    break;
+                case '\\':
+                    escaped += "\\\\";
+                    break;
+                default:
+                    if (byte < 0x20) {
+                        escaped += "\\u00";
+                        escaped.push_back(kHexDigits[(byte >> 4) & 0x0f]);
+                        escaped.push_back(kHexDigits[byte & 0x0f]);
+                    } else {
+                        escaped.push_back(character);
+                    }
+                    break;
+            }
+            ++index;
+            continue;
+        }
+
+        // Multi-byte sequence: expected length and payload bits from the lead.
+        std::size_t length = 0;
+        std::uint32_t code_point = 0;
+        if ((byte & 0xE0) == 0xC0) {
+            length = 2;
+            code_point = byte & 0x1Fu;
+        } else if ((byte & 0xF0) == 0xE0) {
+            length = 3;
+            code_point = byte & 0x0Fu;
+        } else if ((byte & 0xF8) == 0xF0) {
+            length = 4;
+            code_point = byte & 0x07u;
+        }
+
+        std::size_t consumed = 1;  // the lead byte is always consumed
+        bool well_formed = length != 0;
+        for (std::size_t offset = 1; well_formed && offset < length; ++offset) {
+            if (index + offset >= text.size()) {
+                well_formed = false;
                 break;
-            case '\\':
-                escaped += "\\\\";
+            }
+            const auto continuation = static_cast<unsigned char>(text[index + offset]);
+            if ((continuation & 0xC0) != 0x80) {
+                well_formed = false;
                 break;
-            default:
-                if (byte < 0x20) {
-                    escaped += "\\u00";
-                    escaped.push_back(kHexDigits[(byte >> 4) & 0x0f]);
-                    escaped.push_back(kHexDigits[byte & 0x0f]);
-                } else {
-                    escaped.push_back(character);
-                }
-                break;
+            }
+            code_point = (code_point << 6) | (continuation & 0x3Fu);
+            ++consumed;
+        }
+        if (well_formed) {
+            // Reject overlong forms, UTF-16 surrogates and values above U+10FFFF.
+            constexpr std::uint32_t kMinimum[] = {0, 0, 0x80, 0x800, 0x10000};
+            well_formed = code_point >= kMinimum[length] &&
+                          !(code_point >= 0xD800 && code_point <= 0xDFFF) &&
+                          code_point <= 0x10FFFF;
+        }
+        if (well_formed) {
+            escaped.append(text.substr(index, length));
+            index += length;
+        } else {
+            escaped.append(kReplacement);
+            index += consumed;  // skip the valid prefix, retry at the bad byte
         }
     }
     return escaped;

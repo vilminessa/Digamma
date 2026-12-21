@@ -43,6 +43,30 @@ TEST(json_writer_passes_utf8) {
     REQUIRE_EQ(writer.str(), std::string("\"привет\""));
 }
 
+TEST(json_escape_replaces_invalid_utf8) {
+    using digamma::cli::json_escape;
+    const std::string replacement = "\xEF\xBF\xBD";  // U+FFFD
+
+    // Valid text (including 2, 3 and 4 byte sequences) is passed through.
+    REQUIRE_EQ(json_escape("a"), std::string("a"));
+    REQUIRE_EQ(json_escape("é"), std::string("é"));
+    REQUIRE_EQ(json_escape("привет"), std::string("привет"));
+    REQUIRE_EQ(json_escape("\xF0\x9F\x98\x80"), std::string("\xF0\x9F\x98\x80"));  // U+1F600
+
+    // A lone continuation byte, a truncated sequence and a bad lead byte.
+    REQUIRE_EQ(json_escape("\x80"), replacement);
+    REQUIRE_EQ(json_escape("a\xE2\x82"), std::string("a") + replacement);
+    REQUIRE_EQ(json_escape("\xFF"), replacement);
+
+    // Overlong, surrogate and out-of-range encodings are replaced too.
+    REQUIRE_EQ(json_escape("\xC0\xAF"), replacement);         // overlong '/'
+    REQUIRE_EQ(json_escape("\xED\xA0\x80"), replacement);     // U+D800
+    REQUIRE_EQ(json_escape("\xF4\x90\x80\x80"), replacement); // > U+10FFFF
+
+    // The control-character and quote escapes still apply around raw bytes.
+    REQUIRE_EQ(json_escape("\"\\\x01\x80"), std::string("\\\"\\\\\\u0001") + replacement);
+}
+
 TEST(json_writer_nested_object) {
     JsonWriter writer;
     writer.begin_object();

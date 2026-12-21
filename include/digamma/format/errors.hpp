@@ -62,6 +62,7 @@ enum class FormatError : uint8_t {
     kOffsetMismatch,      // header offset hint contradicts the footer
     kBadChunkClass,       // chunk class byte is neither 0x00 nor 0x80
     kIoError,             // file could not be opened or read
+    kOutOfMemory,         // an allocation failed while reading the archive
 };
 
 [[nodiscard]] const char* to_string(FormatError error) noexcept;

@@ -24,6 +24,7 @@ enum class CoreError : std::uint8_t {
     kNotFound,         // an input item does not exist
     kTooLarge,         // a size does not fit the format's fields
     kInterrupted,      // cancellation was requested through the cancel flag
+    kOutOfMemory,      // an allocation failed while doing the work
 };
 
 [[nodiscard]] const char* to_string(CoreError error) noexcept;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,28 +39,37 @@ public:
     [[nodiscard]] format::Result<std::vector<std::byte>> decode(
         std::uint16_t codec_id, std::span<const std::byte> bitstream, std::uint64_t uncompressed_size,
         std::span<const format::CodecInfo> codec_table) const override {
-        if (uncompressed_size > std::numeric_limits<std::uint32_t>::max()) {
-            last_status_ = Status(CoreError::kTooLarge, "codec payload is too large");
+        // The format reader calls this from a noexcept open(): an allocation
+        // failure must not escape as an exception, or the process terminates.
+        try {
+            if (uncompressed_size > std::numeric_limits<std::uint32_t>::max()) {
+                last_status_ = Status(CoreError::kTooLarge, "codec payload is too large");
+                return format::FormatError::kCodecError;
+            }
+            CodecTable table;
+            for (const format::CodecInfo& codec : codec_table) {
+                CodecTableEntry entry;
+                entry.codec_id = codec.codec_id;
+                entry.name.assign(reinterpret_cast<const char*>(codec.name.data()), codec.name.size());
+                entry.params = codec.params;
+                table.entries.push_back(std::move(entry));
+            }
+            std::vector<std::byte> out;
+            const Status status = decompress_codec(codec_id, bitstream,
+                                                   static_cast<std::uint32_t>(uncompressed_size),
+                                                   table, out, context_);
+            if (!status.ok()) {
+                last_status_ = status;
+                return status.code() == CoreError::kUnsupportedEntry
+                           ? format::FormatError::kUnsupportedCodec
+                           : format::FormatError::kCodecError;
+            }
+            return out;
+        } catch (const std::bad_alloc&) {
+            // A message-less status keeps the handler itself allocation-free.
+            last_status_ = Status(CoreError::kOutOfMemory);
             return format::FormatError::kCodecError;
         }
-        CodecTable table;
-        for (const format::CodecInfo& codec : codec_table) {
-            CodecTableEntry entry;
-            entry.codec_id = codec.codec_id;
-            entry.name.assign(reinterpret_cast<const char*>(codec.name.data()), codec.name.size());
-            entry.params = codec.params;
-            table.entries.push_back(std::move(entry));
-        }
-        std::vector<std::byte> out;
-        const Status status = decompress_codec(codec_id, bitstream,
-                                               static_cast<std::uint32_t>(uncompressed_size), table,
-                                               out, context_);
-        if (!status.ok()) {
-            last_status_ = status;
-            return status.code() == CoreError::kUnsupportedEntry ? format::FormatError::kUnsupportedCodec
-                                                                 : format::FormatError::kCodecError;
-        }
-        return out;
     }
 
     [[nodiscard]] const Status& last_status() const noexcept { return last_status_; }
@@ -137,6 +147,11 @@ Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t 
 
     format::Result<std::vector<std::byte>> payload = archive.reader.read_block_payload(index);
     if (!payload.ok()) {
+        // Reading the payload touches the filesystem: keep an I/O failure an
+        // I/O error instead of degrading it to a format error.
+        if (payload.error() == format::FormatError::kIoError) {
+            return {CoreError::kIoError, "cannot read block " + std::to_string(index)};
+        }
         return format_status(payload.error(), "block " + std::to_string(index));
     }
 

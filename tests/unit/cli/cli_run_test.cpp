@@ -90,6 +90,7 @@ TEST(exit_code_for_core) {
         {CoreError::kNotFound, ExitCode::kFatal},
         {CoreError::kTooLarge, ExitCode::kFatal},
         {CoreError::kInterrupted, ExitCode::kInterrupted},
+        {CoreError::kOutOfMemory, ExitCode::kFatal},
     };
     for (const Case& item : cases) {
         REQUIRE_EQ(digamma::cli::exit_code_for(item.error), item.expected);
@@ -152,6 +153,7 @@ TEST(machine_names_core) {
         {CoreError::kNotFound, "not_found"},
         {CoreError::kTooLarge, "too_large"},
         {CoreError::kInterrupted, "interrupted"},
+        {CoreError::kOutOfMemory, "out_of_memory"},
     };
     for (const Case& item : cases) {
         REQUIRE_EQ(digamma::cli::machine_name(item.error), std::string_view(item.expected));
@@ -574,4 +576,33 @@ TEST(run_cli_update_not_implemented) {
     const RunResult result = run({"dgm", "u", "archive.v6"});
     REQUIRE_EQ(result.code, ExitCode::kFatal);
     REQUIRE(contains(result.err, "not implemented yet"));
+}
+
+TEST(run_cli_help_marks_only_unimplemented_commands) {
+    const RunResult result = run({"dgm", "h"});
+    REQUIRE_EQ(result.code, ExitCode::kOk);
+    REQUIRE(contains(result.out, "update files in the archive (not implemented yet)"));
+    REQUIRE(contains(result.out, "delete files from the archive (not implemented yet)"));
+    REQUIRE(!contains(result.out, "add files to the archive (not implemented yet)"));
+    REQUIRE(!contains(result.out, "extract files with full paths (not implemented yet)"));
+    REQUIRE(!contains(result.out, "extract files without paths (not implemented yet)"));
+    REQUIRE(!contains(result.out, "list archive contents (not implemented yet)"));
+    REQUIRE(!contains(result.out, "test archive integrity (not implemented yet)"));
+    REQUIRE(!contains(result.out, "show archive information (not implemented yet)"));
+}
+
+TEST(run_cli_no_command_help) {
+    // Human output keeps the help text after the error.
+    const RunResult text = run({"dgm"});
+    REQUIRE_EQ(text.code, ExitCode::kUsage);
+    REQUIRE(contains(text.err, "no command given"));
+    REQUIRE(contains(text.err, "Usage:"));
+
+    // JSON output carries only the dgm.error/1 document.
+    const RunResult json = run({"dgm", "--json"});
+    REQUIRE_EQ(json.code, ExitCode::kUsage);
+    REQUIRE(contains(json.err, "\"schema\":\"dgm.error/1\""));
+    REQUIRE(contains(json.err, "\"code\":\"no_command\""));
+    REQUIRE(!contains(json.err, "Usage:"));
+    REQUIRE(!contains(json.err, "Commands:"));
 }

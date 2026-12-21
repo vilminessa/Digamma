@@ -1,6 +1,7 @@
 #include "path_stat.hpp"
 
 #include "digamma/fs/path.hpp"
+#include "digamma/fs/time.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -16,20 +17,11 @@ namespace {
 
 #ifdef _WIN32
 
-// FILETIME counts 100 ns ticks since 1601-01-01; shift to the Unix epoch.
-constexpr std::int64_t kEpochOffsetTicks = 116444736000000000LL;  // 1601 -> 1970 in 100 ns
-
-std::int64_t filetime_to_unix_ns(const FILETIME& time) noexcept {
-    const std::int64_t ticks =
-        static_cast<std::int64_t>((static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime);
-    return (ticks - kEpochOffsetTicks) * 100;
-}
-
 FILETIME unix_ns_to_filetime(std::int64_t ns) noexcept {
-    const std::int64_t ticks = ns / 100 + kEpochOffsetTicks;
+    const std::uint64_t ticks = fs::unix_ns_to_filetime_ticks(ns);
     FILETIME time{};
-    time.dwLowDateTime = static_cast<DWORD>(static_cast<std::uint64_t>(ticks) & 0xFFFFFFFFu);
-    time.dwHighDateTime = static_cast<DWORD>(static_cast<std::uint64_t>(ticks) >> 32);
+    time.dwLowDateTime = fs::filetime_ticks_low(ticks);
+    time.dwHighDateTime = fs::filetime_ticks_high(ticks);
     return time;
 }
 
@@ -50,7 +42,8 @@ PathStat stat_path(std::string_view utf8_path) {
     result.is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     result.is_symlink = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     result.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-    result.mtime_ns = filetime_to_unix_ns(info.ftLastWriteTime);
+    result.mtime_ns = fs::filetime_ticks_to_unix_ns(
+        fs::filetime_ticks(info.ftLastWriteTime.dwLowDateTime, info.ftLastWriteTime.dwHighDateTime));
 #else
     struct stat info {};
     const std::string path(utf8_path);
@@ -61,7 +54,7 @@ PathStat stat_path(std::string_view utf8_path) {
     result.is_dir = S_ISDIR(info.st_mode);
     result.is_symlink = S_ISLNK(info.st_mode);
     result.size = static_cast<std::uint64_t>(info.st_size);
-    result.mtime_ns = static_cast<std::int64_t>(info.st_mtim.tv_sec) * 1000000000LL + info.st_mtim.tv_nsec;
+    result.mtime_ns = fs::timespec_to_unix_ns(info.st_mtim.tv_sec, info.st_mtim.tv_nsec);
 #endif
     return result;
 }
@@ -83,8 +76,11 @@ bool set_mtime_ns(std::string_view utf8_path, std::int64_t mtime_ns) {
     const std::string path(utf8_path);
     timespec times[2] = {};
     times[0].tv_nsec = UTIME_OMIT;  // atime untouched
-    times[1].tv_sec = static_cast<time_t>(mtime_ns / 1000000000LL);
-    times[1].tv_nsec = static_cast<long>(mtime_ns % 1000000000LL);
+    std::int64_t seconds = 0;
+    std::int64_t nanoseconds = 0;
+    fs::unix_ns_to_timespec(mtime_ns, seconds, nanoseconds);
+    times[1].tv_sec = static_cast<time_t>(seconds);
+    times[1].tv_nsec = static_cast<long>(nanoseconds);
     return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
 #endif
 }

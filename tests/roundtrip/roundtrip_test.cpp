@@ -1,11 +1,14 @@
 // Round-trip tests for the archiving core: create -> list -> extract -> test.
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -578,6 +581,28 @@ TEST(dglz_defaults_without_codec_table) {
     REQUIRE(test_archive(archive).ok());
 }
 
+TEST(dglz_empty_codec_table_params_use_defaults) {
+    TempTree tree;
+    const std::vector<std::byte> data = pattern_bytes(80 * 1024);
+    const digamma::codec::dglz::Result compressed =
+        digamma::codec::dglz::compress(data, digamma::codec::dglz::Config{});
+    REQUIRE(compressed.ok());
+
+    // A DGLZ entry with an empty parameter block: the codec is listed but says
+    // nothing, so the v1 defaults apply (params_required is false).
+    const std::vector<ManualCodecEntry> codecs{
+        ManualCodecEntry{digamma::format::kCodecDglz, "dglz", {}}};
+    const std::filesystem::path archive = tree.root() / "empty-params.v6";
+    write_file(archive,
+               build_manual_archive(data, digamma::format::kCodecDglz, compressed.bytes, codecs));
+
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    REQUIRE(extract_archive(archive, extract).ok());
+    REQUIRE(read_file(extract.out_dir / "data.bin") == data);
+    REQUIRE(test_archive(archive).ok());
+}
+
 TEST(dglz_parameter_mismatch_is_rejected) {
     TempTree tree;
     const std::vector<std::byte> data = pattern_bytes(100 * 1024);
@@ -733,11 +758,31 @@ TEST(resources_and_rans_metrics) {
 
     // Device-aware: when a CUDA device is really available, index 0 must work;
     // without one, an explicit GPU request is refused. An index that cannot
-    // exist is refused on every machine.
+    // exist is refused when the backend could enumerate. enumerate() reports
+    // kNotAvailable when the build has no driver/device (e.g. CUDA CI without
+    // a GPU) and other errors on a broken device: both are a skip, because the
+    // error a GPU request would produce is backend-specific.
     std::vector<DeviceResources> devices;
     const std::unique_ptr<ResourceBackend> probe = make_resource_backend();
-    REQUIRE_EQ(probe->enumerate(devices), ResourceError::kOk);
+    const ResourceError enumerated = probe->enumerate(devices);
+
+    // Invalid limits are rejected before any work is done; this check does not
+    // depend on a device.
+    AddOptions invalid;
+    invalid.resources.vram_bytes = 0;
+    REQUIRE_EQ(create_archive(tree.root() / "invalid.v6", items, invalid).error(),
+               CoreError::kInvalidArgument);
+
+    if (enumerated != ResourceError::kOk) {
+        std::printf("[ SKIP ] resources_and_rans_metrics: device probe failed (%s)\n",
+                    to_string(enumerated));
+        return;
+    }
+
     const bool gpu_available = !devices.empty();
+    if (!gpu_available) {
+        std::printf("[ SKIP ] resources_and_rans_metrics: no CUDA device available\n");
+    }
 
     ExtractOptions gpu = extract;
     gpu.out_dir = tree.root() / "gpu";
@@ -779,10 +824,4 @@ TEST(resources_and_rans_metrics) {
         REQUIRE_EQ(add_result.error(), CoreError::kUnsupportedEntry);
         REQUIRE(!std::filesystem::exists(tree.root() / "gpu.v6"));
     }
-
-    // Invalid limits are rejected before any work is done.
-    AddOptions invalid;
-    invalid.resources.vram_bytes = 0;
-    REQUIRE_EQ(create_archive(tree.root() / "invalid.v6", items, invalid).error(),
-               CoreError::kInvalidArgument);
 }

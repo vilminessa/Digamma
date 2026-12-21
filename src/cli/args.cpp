@@ -22,19 +22,20 @@ struct CommandSpec {
     std::string_view name;   // short form, e.g. "a"
     std::string_view alias;  // long form, e.g. "add"
     std::string_view summary;
+    bool implemented;        // false: the command is parsed but not implemented yet
 };
 
 // Table of commands. Adding a command means adding a row here and a value to
 // CommandKind; parsing and help output pick it up automatically.
 constexpr CommandSpec kCommands[] = {
-    {CommandKind::kAdd, "a", "add", "add files to the archive"},
-    {CommandKind::kExtract, "x", "extract", "extract files with full paths"},
-    {CommandKind::kExtractFlat, "e", "extract-flat", "extract files without paths"},
-    {CommandKind::kList, "l", "list", "list archive contents"},
-    {CommandKind::kTest, "t", "test", "test archive integrity"},
-    {CommandKind::kUpdate, "u", "update", "update files in the archive"},
-    {CommandKind::kDelete, "d", "delete", "delete files from the archive"},
-    {CommandKind::kInfo, "i", "info", "show archive information"},
+    {CommandKind::kAdd, "a", "add", "add files to the archive", true},
+    {CommandKind::kExtract, "x", "extract", "extract files with full paths", true},
+    {CommandKind::kExtractFlat, "e", "extract-flat", "extract files without paths", true},
+    {CommandKind::kList, "l", "list", "list archive contents", true},
+    {CommandKind::kTest, "t", "test", "test archive integrity", true},
+    {CommandKind::kUpdate, "u", "update", "update files in the archive", false},
+    {CommandKind::kDelete, "d", "delete", "delete files from the archive", false},
+    {CommandKind::kInfo, "i", "info", "show archive information", true},
 };
 
 const CommandSpec* find_command(std::string_view token) {
@@ -645,7 +646,11 @@ void print_help(std::ostream& out) {
     for (const CommandSpec& spec : kCommands) {
         std::ostringstream label;
         label << spec.name << ", " << spec.alias;
-        out << "  " << std::left << std::setw(18) << label.str() << spec.summary << " (not implemented yet)\n";
+        out << "  " << std::left << std::setw(18) << label.str() << spec.summary;
+        if (!spec.implemented) {
+            out << " (not implemented yet)";
+        }
+        out << '\n';
     }
     out << "\nSwitches:\n";
     out << "  -o DIR, -oDIR     set output directory\n";

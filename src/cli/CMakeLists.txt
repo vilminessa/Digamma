@@ -11,10 +11,12 @@ if(DIGAMMA_WITH_CUDA)
 else()
     target_compile_definitions(digamma_cli PRIVATE DIGAMMA_CUDA_ENABLED=0)
 endif()
+target_compile_features(digamma_cli PRIVATE cxx_std_20)
 digamma_set_warnings(digamma_cli)
 
 add_executable(dgm main.cpp)
 target_link_libraries(dgm PRIVATE digamma_core digamma_cli)
+target_compile_features(dgm PRIVATE cxx_std_20)
 if(WIN32)
     # CommandLineToArgvW lives in shell32.
     target_link_libraries(dgm PRIVATE shell32)

@@ -80,6 +80,10 @@ public:
     [[nodiscard]] Result<std::vector<std::byte>> read_block_payload(uint64_t index) const noexcept;
 
 private:
+    // The allocating part of open(): noexcept callers catch its failures.
+    static Result<ArchiveReader> open_impl(std::unique_ptr<ByteSource> source,
+                                           const ChunkDecoder& decoder);
+
     std::unique_ptr<ByteSource> source_;
     FileHeader header_;
     Footer footer_;

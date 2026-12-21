@@ -110,6 +110,8 @@ const char* to_string(FormatError error) noexcept {
             return "bad chunk class byte";
         case FormatError::kIoError:
             return "I/O error";
+        case FormatError::kOutOfMemory:
+            return "out of memory";
     }
     return "unknown error";
 }

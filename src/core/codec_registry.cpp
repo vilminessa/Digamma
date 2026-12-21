@@ -67,9 +67,12 @@ Status dglz_decompress(std::span<const std::byte> payload, std::uint32_t uncompr
 }
 
 Status dglz_validate_params(std::span<const std::byte> params) {
+    if (params.empty()) {
+        return {};  // no table entry: the decoder runs with its v1 defaults
+    }
     codec::dglz::CodecParams parsed;
-    const codec::dglz::Status status = codec::dglz::decode_params(params, parsed);
-    if (status != codec::dglz::Status::kOk) {
+    const codec::Status status = codec::dglz::decode_params(params, parsed);
+    if (status != codec::Status::kOk) {
         return codec_status(status, "DGLZ parameters");
     }
     return {};
@@ -87,45 +90,32 @@ Status dglz_compress(std::span<const std::byte> data, bool max_preset,
     return {};
 }
 
-std::vector<std::byte> dglz_encode_params() {
-    return codec::dglz::encode_params(codec::dglz::CodecParams{});
+Status dglz_encode_params(std::vector<std::byte>& out) {
+    // The writer compresses with the default Config apart from the `max`
+    // preset, which does not change the on-disk parameters. Deriving the table
+    // entry from params_of() keeps it in sync with the decoder instead of
+    // duplicating the defaults here.
+    return codec_status(
+        codec::dglz::encode_params(codec::dglz::params_of(codec::dglz::Config{}), out),
+        "DGLZ parameters");
 }
 
 // --- DGLZ2 (0x11) ----------------------------------------------------------
-
-// codec_status speaks the DGLZ v1 status domain; DGLZ2 mirrors it one to one.
-codec::dglz::Status dglz2_status(codec::dglz2::Status status) {
-    switch (status) {
-        case codec::dglz2::Status::kOk:
-            return codec::dglz::Status::kOk;
-        case codec::dglz2::Status::kInvalid:
-            return codec::dglz::Status::kInvalid;
-        case codec::dglz2::Status::kTruncated:
-            return codec::dglz::Status::kTruncated;
-        case codec::dglz2::Status::kCorrupt:
-            return codec::dglz::Status::kCorrupt;
-        case codec::dglz2::Status::kUnsupported:
-            return codec::dglz::Status::kUnsupported;
-        case codec::dglz2::Status::kOutOfMemory:
-            return codec::dglz::Status::kOutOfMemory;
-    }
-    return codec::dglz::Status::kInvalid;
-}
 
 Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
                         std::span<const std::byte> params, const CodecContext& /*context*/,
                         std::vector<std::byte>& out) {
     if (params.empty()) {
-        return codec_status(codec::dglz::Status::kInvalid, "DGLZ2 parameters are required");
+        return codec_status(codec::Status::kInvalid, "DGLZ2 parameters are required");
     }
     codec::dglz2::CodecParams parsed;
-    const codec::dglz2::Status parsed_status = codec::dglz2::decode_params(params, parsed);
-    if (parsed_status != codec::dglz2::Status::kOk) {
-        return codec_status(dglz2_status(parsed_status), "DGLZ2 parameters");
+    const codec::Status parsed_status = codec::dglz2::decode_params(params, parsed);
+    if (parsed_status != codec::Status::kOk) {
+        return codec_status(parsed_status, "DGLZ2 parameters");
     }
     codec::dglz2::Result result = codec::dglz2::decompress(payload, uncompressed_size, parsed);
     if (!result.ok()) {
-        return codec_status(dglz2_status(result.status), "DGLZ2 decompression");
+        return codec_status(result.status, "DGLZ2 decompression");
     }
     out = std::move(result.bytes);
     return {};
@@ -133,9 +123,9 @@ Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncomp
 
 Status dglz2_validate_params(std::span<const std::byte> params) {
     codec::dglz2::CodecParams parsed;
-    const codec::dglz2::Status status = codec::dglz2::decode_params(params, parsed);
-    if (status != codec::dglz2::Status::kOk) {
-        return codec_status(dglz2_status(status), "DGLZ2 parameters");
+    const codec::Status status = codec::dglz2::decode_params(params, parsed);
+    if (status != codec::Status::kOk) {
+        return codec_status(status, "DGLZ2 parameters");
     }
     return {};
 }
@@ -146,14 +136,15 @@ Status dglz2_compress(std::span<const std::byte> data, bool max_preset,
     config.max = max_preset;
     codec::dglz2::Result result = codec::dglz2::compress(data, config);
     if (!result.ok()) {
-        return codec_status(dglz2_status(result.status), "DGLZ2 compression");
+        return codec_status(result.status, "DGLZ2 compression");
     }
     out = std::move(result.bytes);
     return {};
 }
 
-std::vector<std::byte> dglz2_encode_params() {
-    return codec::dglz2::encode_params(codec::dglz2::CodecParams{});
+Status dglz2_encode_params(std::vector<std::byte>& out) {
+    return codec_status(codec::dglz2::encode_params(codec::dglz2::CodecParams{}, out),
+                        "DGLZ2 parameters");
 }
 
 // --- Registry -------------------------------------------------------------

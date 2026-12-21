@@ -30,6 +30,8 @@ const char* to_string(CoreError error) noexcept {
             return "size exceeds the format limit";
         case CoreError::kInterrupted:
             return "interrupted";
+        case CoreError::kOutOfMemory:
+            return "out of memory";
     }
     return "unknown error";
 }

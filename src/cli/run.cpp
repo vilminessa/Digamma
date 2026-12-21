@@ -146,6 +146,11 @@ static_assert(std::atomic_bool::is_always_lock_free,
 
 std::atomic_bool g_cancel_requested{false};
 
+// One process-wide cancel flag shared by every run_cli call: run_cli is not
+// reentrant (no concurrent or nested invocations in one process), because a
+// second CancelGuard would clear the flag and reinstall the handler of the
+// first. The CLI entry point is called once per process, which is fine.
+
 #ifdef _WIN32
 BOOL WINAPI handle_console_ctrl(DWORD type) {
     if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) {
@@ -815,6 +820,7 @@ ExitCode exit_code_for(core::CoreError error) noexcept {
         case core::CoreError::kInvalidArgument:
         case core::CoreError::kNotFound:
         case core::CoreError::kTooLarge:
+        case core::CoreError::kOutOfMemory:
             return ExitCode::kFatal;
     }
     return ExitCode::kFatal;  // a new CoreError shows up as C4062 here
@@ -877,6 +883,8 @@ std::string_view machine_name(core::CoreError error) noexcept {
             return "too_large";
         case core::CoreError::kInterrupted:
             return "interrupted";
+        case core::CoreError::kOutOfMemory:
+            return "out_of_memory";
     }
     return "unknown";
 }
@@ -1140,13 +1148,22 @@ ExitCode run_cli(std::span<const std::string> argv, std::ostream& out, std::ostr
 
 ExitCode run_cli(std::span<const std::string> argv, std::istream& in, std::ostream& out,
                  std::ostream& err) {
+    // Hoisted out of the try block so the catch-all can still answer in the
+    // requested format: a JSON run must emit dgm.error/1 and, when the JSON
+    // progress stream was started, its dgm.progress/1 finish event.
+    bool json = false;
+    bool progress_json = false;
+    bool progress_started = false;
+    CommandKind command = CommandKind::kNone;
     try {
         const ParseResult parsed = parse(argv);
+        json = parsed.args.options.json;
+        command = parsed.args.command;
 
         // A parse error wins over everything except an explicit --help that
         // was already parsed.
         if (!parsed.ok() && !parsed.args.show_help) {
-            write_error(err, parsed.args.options.json, machine_name(parsed.error), parsed.message,
+            write_error(err, json, machine_name(parsed.error), parsed.message,
                         exit_code_for(parsed.error));
             return exit_code_for(parsed.error);
         }
@@ -1161,25 +1178,27 @@ ExitCode run_cli(std::span<const std::string> argv, std::istream& in, std::ostre
 
         const ValidationResult validation = validate(parsed.args);
         if (!validation.ok()) {
-            write_error(err, parsed.args.options.json, machine_name(validation.error),
-                        validation.message, exit_code_for(validation.error));
-            if (validation.error == ParseError::kNoCommand) {
+            write_error(err, json, machine_name(validation.error), validation.message,
+                        exit_code_for(validation.error));
+            // The help text is a human aid: never mix it into machine output.
+            if (validation.error == ParseError::kNoCommand && !json) {
                 print_help(err);
             }
             return exit_code_for(validation.error);
         }
 
-        const CommandKind command = parsed.args.command;
         const ProgressMode progress =
             resolve_progress_mode(parsed.args.options.progress, is_tty(2));
+        progress_json = progress == ProgressMode::kJson;
 
-        Session session{out, err, in, parsed.args.options.json,
-                        parsed.args.options.quiet > parsed.args.options.verbose, progress, nullptr};
+        Session session{out, err, in, json, parsed.args.options.quiet > parsed.args.options.verbose,
+                        progress, nullptr};
         CancelGuard cancel;
         session.cancel = cancel.flag();
 
-        if (progress == ProgressMode::kJson) {
+        if (progress_json) {
             write_progress_event(err, "start", command);
+            progress_started = true;
         }
 
         ExitCode code = ExitCode::kFatal;
@@ -1211,15 +1230,21 @@ ExitCode run_cli(std::span<const std::string> argv, std::istream& in, std::ostre
                 break;
         }
 
-        if (progress == ProgressMode::kJson) {
+        if (progress_json) {
             write_progress_event(err, "finish", command, code);
         }
         return code;
     } catch (const std::exception& error) {
-        write_error(err, false, "internal_error", error.what(), ExitCode::kFatal);
+        write_error(err, json, "internal_error", error.what(), ExitCode::kFatal);
+        if (progress_started) {
+            write_progress_event(err, "finish", command, ExitCode::kFatal);
+        }
         return ExitCode::kFatal;
     } catch (...) {
-        write_error(err, false, "internal_error", "unexpected failure", ExitCode::kFatal);
+        write_error(err, json, "internal_error", "unexpected failure", ExitCode::kFatal);
+        if (progress_started) {
+            write_progress_event(err, "finish", command, ExitCode::kFatal);
+        }
         return ExitCode::kFatal;
     }
 }

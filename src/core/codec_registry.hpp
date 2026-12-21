@@ -62,8 +62,10 @@ using ValidateParamsFn = Status (*)(std::span<const std::byte> params);
 using CompressFn = Status (*)(std::span<const std::byte> data, bool max_preset,
                               std::vector<std::byte>& out);
 
-// Serialises the codec's default parameter block for the TOC codec table.
-using EncodeParamsFn = std::vector<std::byte> (*)();
+// Serialises the codec's default parameter block for the TOC codec table into
+// `out`. Uses the codec's noexcept encode overload, so an allocation failure is
+// reported as a Status (kOutOfMemory) instead of escaping as an exception.
+using EncodeParamsFn = Status (*)(std::vector<std::byte>& out);
 
 // One codec known to this build.
 struct CodecEntry {
