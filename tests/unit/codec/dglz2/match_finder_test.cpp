@@ -72,6 +72,18 @@ TEST(find_best_walks_the_chain) {
     REQUIRE_EQ(match->length, 61u);
 }
 
+TEST(find_best_breaks_at_the_length_cap) {
+    // max_len below nice_len: the chain walk must stop on length >= max_length
+    // (the walk test above always breaks on the nice_len shortcut first).
+    const std::vector<std::byte> data = dglz2_test::repeat_to(dglz2_test::bytes_from("abc"), 64);
+    MatchFinder finder(data, MatchFinderParams{});
+    finder.insert_upto(3);
+    const std::optional<Match> match = finder.find_best(3, 8);
+    REQUIRE(match.has_value());
+    REQUIRE_EQ(match->length, 8u);
+    REQUIRE_EQ(match->distance, 3u);
+}
+
 TEST(find_best_respects_the_window) {
     const std::vector<std::byte> data = dglz2_test::repeat_to(dglz2_test::bytes_from("abc"), 64);
     MatchFinder finder(data, MatchFinderParams{}, 2);
