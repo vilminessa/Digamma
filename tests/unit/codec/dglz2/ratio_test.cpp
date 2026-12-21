@@ -274,13 +274,13 @@ void stream_distribution(const std::string& name, const std::vector<std::byte>& 
     const auto totals = dglz2_test::stream_totals(payload, layout);
     std::uint64_t raw_sum = 0;
     std::uint64_t comp_sum = 0;
-    for (std::size_t stream = 0; stream < 8; ++stream) {
+    for (std::size_t stream = 0; stream < digamma::codec::dglz2::kStreamCount; ++stream) {
         raw_sum += totals.raw[stream];
         comp_sum += totals.comp[stream];
     }
     std::cout << "[streams] " << name << ": raw " << raw_sum << " symbols, cooked " << comp_sum << " B\n";
     std::cout << "[streams]   stream       raw    raw%    cooked  cooked%\n";
-    for (std::size_t stream = 0; stream < 8; ++stream) {
+    for (std::size_t stream = 0; stream < digamma::codec::dglz2::kStreamCount; ++stream) {
         const double raw_share =
             raw_sum == 0 ? 0.0 : 100.0 * static_cast<double>(totals.raw[stream]) / static_cast<double>(raw_sum);
         const double comp_share =
