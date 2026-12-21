@@ -45,6 +45,12 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
     const int context_count = 1 << ctx_bits;
     __shared__ std::uint16_t shared_freq[kMaxContexts][256];
     __shared__ std::uint16_t shared_cum[kMaxContexts][257];  // cum[256] = M
+    // Coarse search table: coarse[c][b] is the largest symbol with
+    // cum[s] <= b * 4, so one lookup plus a short forward refine replaces the
+    // eight-step binary search on the sequential chain (1024 buckets: measured
+    // faster than 256, and the u16 table keeps the CTA shared footprint at
+    // ~24 KiB so two CTAs still fit per SM).
+    __shared__ std::uint16_t shared_coarse[kMaxContexts][1024];
     for (int entry = threadIdx.x; entry < context_count * 256; entry += Threads) {
         const int context = entry >> 8;
         const int symbol = entry & 255;
@@ -65,6 +71,15 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
             running += shared_freq[context][symbol];
         }
         shared_cum[context][256] = static_cast<std::uint16_t>(running);
+        std::uint32_t coarse_symbol = 0;
+        for (int bucket = 0; bucket < 1024; ++bucket) {
+            const std::uint32_t target = static_cast<std::uint32_t>(bucket) << 2;
+            while (coarse_symbol + 1 < 256 &&
+                   shared_cum[context][coarse_symbol + 1] <= target) {
+                ++coarse_symbol;
+            }
+            shared_coarse[context][bucket] = static_cast<std::uint16_t>(coarse_symbol);
+        }
     }
     __syncthreads();
 
@@ -147,18 +162,12 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
             const std::uint32_t slot = x & kScaleMask;
             const std::uint16_t* cum = shared_cum[context];
             // Smallest symbol with cum[s] <= slot < cum[s + 1]; zero-frequency
-            // symbols are skipped because their cum does not advance.
-            std::uint32_t low = 0;
-            std::uint32_t high = 256;
-            while (low < high) {
-                const std::uint32_t mid = (low + high) >> 1;
-                if (cum[mid + 1] > slot) {
-                    high = mid;
-                } else {
-                    low = mid + 1;
-                }
+            // symbols are skipped because their cum does not advance. The
+            // coarse table already lands at or before that symbol.
+            std::uint32_t symbol = shared_coarse[context][slot >> 2];
+            while (cum[symbol + 1] <= slot) {
+                ++symbol;
             }
-            const std::uint32_t symbol = low;
             const std::uint32_t f = shared_freq[context][symbol];
             x = f * (x >> kScaleBits) + slot - cum[symbol];
             output[desc.out_offset + index] = static_cast<std::uint8_t>(symbol);
