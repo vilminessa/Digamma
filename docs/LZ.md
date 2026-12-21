@@ -390,6 +390,9 @@ pos = 0
 
 ### 8.1. Копирование матча
 
+Эквивалентное поведение (одна из возможных стратегий), а не нормативный
+алгоритм:
+
 ```
 copy_match(dst, d, l):
     если d == 1:            memset(dst, dst[-1], l)
@@ -424,9 +427,10 @@ copy_match(dst, d, l):
 | `kSizeMismatch`       | литеральный прогон выходит за блок                                      |
 | `kTrailingData`       | после восстановления в каком-то потоке остались байты                    |
 
-`LzException` (the LZ layer's internal contract, declared in
-`include/digamma/codec/detail/lz`) carries `LzError`. DGLZ maps it to a
-`Status` (см. `docs/DGLZ.md` §10); it does not cross the public codec boundary.
+`LzException` (внутренний контракт LZ-слоя, объявлен в
+`include/digamma/codec/detail/lz`) несёт `LzError`. DGLZ отображает его в
+`Status` (см. `docs/DGLZ.md` §10); за публичную границу кодека исключение
+не выходит.
 
 ## 9. Golden-векторы A–G
 

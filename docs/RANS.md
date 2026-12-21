@@ -5,7 +5,8 @@
 символов, её нормализация, таблица декодера и on-disk структуры (дескриптор
 кодека и кадр субпотока). Реализация: `include/digamma/codec/rans`
 (публичные `common.hpp` и `codec.hpp`), `include/digamma/codec/detail/rans`
-(внутренние `model.hpp`, `serialize.hpp`, `reciprocal.hpp`), `src/codec/rans`.
+(внутренние `model.hpp`, `encode_model.hpp` — точка валидации энкодера,
+`serialize.hpp`, `reciprocal.hpp`), `src/codec/rans`.
 
 Документ нормативен для rANS-слоя. Как таблицы и кадры размещаются внутри
 payload блока, задают спецификации сборки: `docs/DGLZ.md` §6 (DGLZ v1) и
