@@ -19,4 +19,5 @@ add_library(digamma_util OBJECT ${DIGAMMA_UTIL_SOURCES})
 target_include_directories(digamma_util PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
     "${DIGAMMA_GENERATED_DIR}")
+target_compile_features(digamma_util PRIVATE cxx_std_20)
 digamma_set_warnings(digamma_util)
