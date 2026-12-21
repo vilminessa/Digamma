@@ -598,8 +598,38 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     return Status::kOk;
 }
 
+// Runs the optional accelerated parse backend for one block; a backend that
+// declines or fails is replaced by the CPU parser, which is also the default.
+// The parse itself has no data errors on an already validated block, so any
+// non-ok outcome simply falls back.
+[[nodiscard]] std::vector<Token> parse_with_backend(ParseBackend* parse_backend,
+                                                    std::span<const std::byte> data,
+                                                    const ParseOptions& options) {
+    if (parse_backend != nullptr) {
+        ParseJob job;
+        job.data = data;
+        job.options = options;
+        std::vector<Token> tokens;
+        ParseOutcome outcome;
+        try {
+            outcome = parse_backend->parse(job, tokens);
+        } catch (...) {
+            // The seam contract says parse() must not throw; a broken
+            // implementation is a backend failure, never an escaping exception.
+            outcome = ParseOutcome{BackendError::kDeviceError, Status::kOk};
+        }
+        if (outcome.error == BackendError::kOk && ok(outcome.status) &&
+            (!tokens.empty() || data.empty())) {
+            // An empty sequence for non-empty data cannot be a real parse: a
+            // buggy backend falls back instead of producing a corrupt payload.
+            return tokens;
+        }
+    }
+    return parse(data, options);
+}
+
 Result compress_impl(std::span<const std::byte> data, const Config& config,
-                     Backend* entropy_backend) {
+                     Backend* entropy_backend, ParseBackend* parse_backend) {
     if (data.empty()) {
         return {Status::kInvalid, {}};
     }
@@ -621,7 +651,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
     parse_options.rep = config.rep;
     parse_options.search_all_reps = config.max;
 
-    const std::vector<Token> tokens = parse(data, parse_options);
+    const std::vector<Token> tokens = parse_with_backend(parse_backend, data, parse_options);
     const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
 
     BlockHeader base;
@@ -1188,8 +1218,13 @@ Result compress(std::span<const std::byte> data, const Config& config) {
 
 Result compress(std::span<const std::byte> data, const Config& config,
                 Backend* entropy_backend) {
+    return compress(data, config, entropy_backend, nullptr);
+}
+
+Result compress(std::span<const std::byte> data, const Config& config,
+                Backend* entropy_backend, ParseBackend* parse_backend) {
     try {
-        return compress_impl(data, config, entropy_backend);
+        return compress_impl(data, config, entropy_backend, parse_backend);
     } catch (const std::bad_alloc&) {
         return {Status::kOutOfMemory, {}};
     }

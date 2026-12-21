@@ -91,6 +91,13 @@ using Result = codec::Result;
 [[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config,
                               Backend* entropy_backend);
 
+// Same, also running the LZ parse through `parse_backend` (nullptr = the CPU
+// parser). Either backend may be null independently. A parse backend that
+// declines or fails is replaced by the CPU parser; the payload stays
+// byte-identical when the backends do.
+[[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config,
+                              Backend* entropy_backend, ParseBackend* parse_backend);
+
 // Decodes a DGLZ2 payload that must expand to exactly expected_size bytes.
 // `params` is the TOC codec table entry of id 0x11 (required by the registry).
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,

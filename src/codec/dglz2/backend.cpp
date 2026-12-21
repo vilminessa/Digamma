@@ -343,10 +343,40 @@ private:
     BlockMetrics metrics_{};
 };
 
+// Reference parse backend: the codec's own CPU parser, exactly the direct path
+// compress() took before the seam. It never declines and never throws.
+class CpuParseBackend final : public ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override { return "cpu"; }
+
+    [[nodiscard]] ParseOutcome parse(const ParseJob& job,
+                                     std::vector<Token>& tokens) override {
+        ++metrics_.calls;
+        tokens = codec::dglz2::parse(job.data, job.options);
+        metrics_.bytes += job.data.size();
+        metrics_.tokens += tokens.size();
+        ++metrics_.accelerated_calls;
+        return {BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] ParseMetrics take_metrics() noexcept override {
+        const ParseMetrics result = metrics_;
+        metrics_ = ParseMetrics{};
+        return result;
+    }
+
+private:
+    ParseMetrics metrics_{};
+};
+
 }  // namespace
 
 std::unique_ptr<Backend> make_cpu_entropy_backend() {
     return std::make_unique<CpuEntropyBackend>();
+}
+
+std::unique_ptr<ParseBackend> make_cpu_parse_backend() {
+    return std::make_unique<CpuParseBackend>();
 }
 
 std::unique_ptr<BlockBackend> make_cpu_block_backend() {

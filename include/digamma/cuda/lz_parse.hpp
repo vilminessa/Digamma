@@ -1,7 +1,10 @@
 #pragma once
 
 // GPU port of the DGLZ2 LZ parser (MatchFinder + parse). Phase 1 is the parity
-// oracle: one thread per block runs the exact sequential CPU algorithm. Only
+// oracle: one thread per block runs the exact sequential CPU algorithm. Phase 2
+// (lz_decide_blocks) keeps the same token semantics but splits the work: the
+// parallel match finder computes the chain match of every position first, and
+// the decision kernel then runs only the sequential decisions of a block. Only
 // available in a CUDA build (DIGAMMA_WITH_CUDA=ON).
 
 #include <cstdint>
@@ -51,6 +54,29 @@ struct ParseToken {
 // MatchFinder and parse rules); the call synchronizes before returning.
 [[nodiscard]] core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError>
 lz_parse_blocks(std::span<const ParseBlock> blocks, Stream& stream);
+
+// Kernel-only timings of one lz_decide_blocks() call, measured with CUDA
+// events and summed over the blocks. Transfers and host staging are excluded.
+struct ParseTiming {
+    double chains_ms = 0.0;     // parallel hash-chain construction
+    double find_best_ms = 0.0;  // parallel find_best, one thread per position
+    double decide_ms = 0.0;     // decision kernel, one thread per block
+
+    [[nodiscard]] double total_ms() const noexcept {
+        return chains_ms + find_best_ms + decide_ms;
+    }
+};
+
+// Parses every block with the two-stage GPU parser: the parallel match finder
+// (build_match_finder + find_best_all) followed by the decision kernel. The
+// token sequence of every block is the CPU parser's exactly; the decisions
+// inside a block are sequential (repeat-distance MTF and lazy acceptance), so
+// one thread runs them, one block per lane, while the blocks run in parallel.
+// `timing` (optional) receives the kernel-only times; the call synchronizes
+// before returning.
+[[nodiscard]] core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError>
+lz_decide_blocks(std::span<const ParseBlock> blocks, Stream& stream,
+                 ParseTiming* timing = nullptr);
 
 }  // namespace digamma::cuda
 

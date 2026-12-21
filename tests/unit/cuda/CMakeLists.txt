@@ -89,6 +89,19 @@ digamma_set_warnings(digamma_cuda_dglz2_parse_test)
 
 add_test(NAME unit.cuda.dglz2_parse COMMAND digamma_cuda_dglz2_parse_test)
 
+# Decision kernel of the GPU parser: token and payload parity with the CPU,
+# the batch call, the kDeclined fallback and kernel-only throughput.
+add_executable(digamma_cuda_dglz2_decide_test dglz2_parse_decision_test.cpp)
+target_include_directories(digamma_cuda_dglz2_decide_test PRIVATE
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+target_link_libraries(digamma_cuda_dglz2_decide_test PRIVATE
+    digamma_core
+    digamma_codec_dglz2
+    digamma_test_support)
+digamma_set_warnings(digamma_cuda_dglz2_decide_test)
+
+add_test(NAME unit.cuda.dglz2_decide COMMAND digamma_cuda_dglz2_decide_test)
+
 # GPU model building and the GPU encode path of DGLZ2.
 add_executable(digamma_cuda_rans_model_test rans_model_test.cpp)
 target_include_directories(digamma_cuda_rans_model_test PRIVATE

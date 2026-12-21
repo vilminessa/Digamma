@@ -18,6 +18,7 @@
 
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/dglz2/params.hpp"
+#include "digamma/codec/detail/dglz2/parser.hpp"
 #include "digamma/codec/rans/common.hpp"
 
 namespace digamma::codec::dglz2 {
@@ -153,6 +154,55 @@ public:
 // The reference backend: rans::decode / decode_lit and rans::encode /
 // encode_lit, exactly the direct path the codec used before the seam.
 [[nodiscard]] std::unique_ptr<Backend> make_cpu_entropy_backend();
+
+// --- LZ parse backend ------------------------------------------------------
+// The LZ stage of the encoder: one block in, its token sequence out. The CPU
+// parser is the reference; an accelerator may reproduce the same sequence on
+// its device. A backend that cannot take a job returns kDeclined and the codec
+// parses the block on the CPU.
+
+// One block to parse: its bytes and the parser settings (Token and
+// ParseOptions come from the parser header above).
+struct ParseJob {
+    std::span<const std::byte> data;
+    ParseOptions options;
+};
+
+// Result of one parse() call. A declined or failed backend lets the codec fall
+// back to the CPU parser.
+struct ParseOutcome {
+    BackendError error = BackendError::kOk;
+    Status status = Status::kOk;
+};
+
+// Counters of one parse backend; take_metrics() returns them and resets them.
+struct ParseMetrics {
+    std::uint64_t calls = 0;
+    std::uint64_t accelerated_calls = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t tokens = 0;
+};
+
+class ParseBackend {
+public:
+    ParseBackend() = default;
+    ParseBackend(const ParseBackend&) = delete;
+    ParseBackend& operator=(const ParseBackend&) = delete;
+    virtual ~ParseBackend() = default;
+
+    [[nodiscard]] virtual const char* name() const noexcept = 0;
+
+    // Fills `tokens` with the exact CPU parse of job.data under job.options and
+    // returns kOk, or declines without touching them. Implementations must not
+    // throw.
+    [[nodiscard]] virtual ParseOutcome parse(const ParseJob& job,
+                                            std::vector<Token>& tokens) = 0;
+
+    [[nodiscard]] virtual ParseMetrics take_metrics() noexcept = 0;
+};
+
+// The reference parse backend: the CPU parser of the codec.
+[[nodiscard]] std::unique_ptr<ParseBackend> make_cpu_parse_backend();
 
 // --- Block-level backend ---------------------------------------------------
 // A whole DGLZ2 block: entropy decoding plus LZ reconstruction. An accelerator

@@ -98,4 +98,41 @@ struct LzFindBestLaunchArgs {
 
 [[nodiscard]] cudaError_t lz_find_best_launch(const LzFindBestLaunchArgs& args);
 
+// --- Decision kernel (phase 5) -------------------------------------------
+
+// Best chain match of one position, the layout of cuda::PositionMatch
+// (lz_match.hpp): the output of find_best_all.
+struct LzChainMatch {
+    std::uint32_t length = 0;
+    std::uint32_t distance = 0;
+};
+
+// One block's decision pass: the sequential parse loop over the precomputed
+// chain matches, with the REP and lazy probes measured on the device.
+struct LzDecideBlock {
+    const std::uint8_t* data = nullptr;
+    std::uint32_t size = 0;
+    const LzChainMatch* chain = nullptr;  // [size] find_best_all output
+    std::uint32_t nice_len = 32;
+    std::uint32_t lazy = 1;
+    std::uint32_t max_window = 1u << 24;
+    std::uint32_t max_match = 1u << 20;
+    std::uint8_t rep = 1;
+    std::uint8_t search_all_reps = 0;
+    LzParseToken* tokens = nullptr;        // device output arena
+    std::uint32_t token_capacity = 0;
+    std::uint32_t* token_count = nullptr;  // device output
+    std::uint32_t* error = nullptr;        // device output, 1 = token overflow
+};
+
+struct LzDecideLaunchArgs {
+    const LzDecideBlock* blocks = nullptr;  // device array
+    std::uint32_t block_count = 0;
+    cudaStream_t stream = nullptr;
+};
+
+// Launches the decision kernel (one thread per block). Returns the CUDA status
+// of the launch.
+[[nodiscard]] cudaError_t lz_decide_launch(const LzDecideLaunchArgs& args);
+
 }  // namespace digamma::cuda::detail

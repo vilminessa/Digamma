@@ -12,7 +12,9 @@ set(DIGAMMA_CUDA_SOURCES
     buffer.cpp
     dglz2_backend.cpp
     dglz2_block_backend.cpp
+    dglz2_parse_backend.cpp
     device.cpp
+    lz_decide.cpp
     lz_match.cpp
     lz_parse.cpp
     rans.cpp
@@ -20,6 +22,7 @@ set(DIGAMMA_CUDA_SOURCES
     rans_lit.cpp
     resources.cpp
     kernels/checksum.cu
+    kernels/lz_decide.cu
     kernels/lz_find_best.cu
     kernels/lz_match.cu
     kernels/lz_parse.cu
