@@ -160,6 +160,15 @@
       "max_runs": 8,
       "target_rel_ci": 0.05,
       "timeout_s": 900
+    },
+    "media": {
+      "corpora": ["media-raster", "media-pcm", "media-meta", "media-mixed"],
+      "tools": ["dgm-fast", "dgm-max", "gzip", "zstd"],
+      "warmup": 1,
+      "runs": 1,
+      "max_runs": 1,
+      "target_rel_ci": 0.05,
+      "timeout_s": 600
     }
   }
 }
