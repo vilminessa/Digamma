@@ -336,6 +336,75 @@ TEST(ratio_report) {
     }
 }
 
+// The entropy estimate that guides the feature chooser of large blocks must
+// rank the four REP x LIT_CTX variants exactly like the packer: it only needs
+// to be good enough to pick the winner, but a wrong ranking would flip
+// features the wrong way. Both variants come from the same parsed tokens.
+TEST(estimate_ranks_the_variants_like_the_packer) {
+    using namespace digamma::codec::dglz2;
+    Config config;
+    config.max = true;
+    const std::vector<Corpus> corpora{
+        {"prose_4m", dglz2_test::prose_bytes(4u << 20)},
+        {"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)},
+    };
+    for (const Corpus& corpus : corpora) {
+        const ParseOptions options = parse_options_for(config);
+        const std::vector<Token> tokens = parse(corpus.data, options);
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        const BlockStats stats = stats_of(tokens, size);
+        BlockHeader base;
+        base.version = kFormatVersion;
+        base.flags = kHdrFlagWindowBlock;
+        base.uncompressed_size = size;
+        base.segment_shift = config.segment_shift;
+        base.num_segments = num_segments(size, config.segment_shift);
+
+        std::vector<Token> expanded;
+        const bool expansion_differs = expand_short_matches(tokens, expanded);
+
+        StreamEstimate rep_estimate;
+        accumulate_estimate(tokens, corpus.data, true, config.segment_shift, config.lit_ctx_bits,
+                            rep_estimate);
+        StreamEstimate plain_estimate;
+        accumulate_estimate(expansion_differs ? expanded : tokens, corpus.data, false,
+                            config.segment_shift, config.lit_ctx_bits, plain_estimate);
+
+        std::array<double, 4> estimated{};
+        std::array<std::size_t, 4> packed{};
+        std::size_t index = 0;
+        for (const bool rep : {false, true}) {
+            for (const bool lit_ctx : {false, true}) {
+                estimated[index] = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
+                                                    config.lit_ctx_bits, config.lanes,
+                                                    base.num_segments);
+                const bool use_expanded = !rep && expansion_differs;
+                TokenStreams streams;
+                REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, corpus.data, config, rep,
+                                         streams,
+                                         use_expanded ? stats_of(expanded, size) : stats)));
+                PackScratch scratch;
+                std::vector<std::byte> out;
+                REQUIRE(ok(pack_block(streams, base, lit_ctx, config.lit_ctx_bits, config.lanes,
+                                      scratch, out)));
+                packed[index] = out.size();
+                ++index;
+            }
+        }
+        std::size_t estimated_best = 0;
+        std::size_t packed_best = 0;
+        for (std::size_t variant = 1; variant < 4; ++variant) {
+            if (estimated[variant] < estimated[estimated_best]) {
+                estimated_best = variant;
+            }
+            if (packed[variant] < packed[packed_best]) {
+                packed_best = variant;
+            }
+        }
+        REQUIRE_EQ(estimated_best, packed_best);
+    }
+}
+
 TEST(decode_speed_report) {
     // 1 MiB of prose: big enough to time, small enough for a debug build.
     // Evaluate the numbers on an optimised build: in Debug the per-token
