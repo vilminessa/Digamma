@@ -2,6 +2,7 @@ add_subdirectory(lz)
 add_subdirectory(rans)
 add_subdirectory(dglz)
 add_subdirectory(dglz2)
+add_subdirectory(media)
 add_subdirectory(stream)
 add_subdirectory(api)
 

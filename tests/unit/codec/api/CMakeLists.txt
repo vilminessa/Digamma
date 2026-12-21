@@ -11,6 +11,7 @@ set(DIGAMMA_PUBLIC_CODEC_HEADERS
     digamma/codec/dglz2/common.hpp
     digamma/codec/dglz2/dglz2.hpp
     digamma/codec/dglz2/params.hpp
+    digamma/codec/media/media.hpp
     digamma/codec/rans/common.hpp
     digamma/codec/rans/codec.hpp
     digamma/codec/lz/common.hpp)
