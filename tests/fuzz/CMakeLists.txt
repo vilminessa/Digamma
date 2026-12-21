@@ -31,18 +31,20 @@ set(DIGAMMA_FUZZ_TARGETS
     lz_decode
     rans_frame
     uleb128
-    lz_header)
+    lz_header
+    stream)
 
-# Entry point names for the replay driver: one binary cannot hold six
-# LLVMFuzzerTestOneInput definitions, so each harness is renamed (fuzz_targets.cpp
-# declares the same names).
+# Entry point names for the replay driver: one binary cannot hold one
+# LLVMFuzzerTestOneInput definition per harness, so each is renamed
+# (fuzz_targets.cpp declares the same names).
 set(DIGAMMA_FUZZ_ENTRIES
     format_reader=FuzzFormatReader
     dglz_decompress=FuzzDglzDecompress
     lz_decode=FuzzLzDecode
     rans_frame=FuzzRansFrame
     uleb128=FuzzUleb128
-    lz_header=FuzzLzHeader)
+    lz_header=FuzzLzHeader
+    stream=FuzzStream)
 
 # Seed corpus: generated from real encoder output, never committed.
 add_executable(dgm_fuzz_corpus corpus_gen.cpp)

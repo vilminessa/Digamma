@@ -2,6 +2,7 @@
 // package (find_package) and once against the source tree
 // (add_subdirectory) - and only uses the public codec API.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -109,6 +110,82 @@ int main() {
             const std::span<const std::byte> truncated(compressed.bytes.data(), compressed.bytes.size() / 2);
             const dglz::Result decompressed = dglz::decompress(truncated, input_size);
             ok = check(!decompressed.ok(), "truncated payload is rejected") && ok;
+        }
+    }
+
+    // 5. Streaming API: compress in 1 KiB blocks, then decode the stream back.
+    {
+        constexpr std::uint32_t kBlock = 1024;
+        std::vector<std::byte> stream_bytes;
+        bool stream_ok = true;
+        {
+            CompressStream compressor(kBlock);
+            std::size_t offset = 0;
+            while (offset < input.size() && stream_ok) {
+                const std::size_t want = std::min<std::size_t>(kBlock, input.size() - offset);
+                std::size_t consumed = 0;
+                stream_ok = compressor.push(std::span<const std::byte>(input).subspan(offset, want),
+                                            consumed) == Status::kOk;
+                offset += consumed;
+                StreamBlock block;
+                while (compressor.next(block)) {
+                    stream_bytes.insert(stream_bytes.end(), block.payload.begin(), block.payload.end());
+                }
+            }
+            stream_ok = stream_ok && compressor.finish() == Status::kOk;
+            StreamBlock block;
+            while (compressor.next(block)) {
+                stream_bytes.insert(stream_bytes.end(), block.payload.begin(), block.payload.end());
+            }
+        }
+        ok = check(stream_ok, "stream compression") && ok;
+
+        std::vector<std::byte> restored;
+        {
+            DecompressStream decoder(dglz::CodecParams{});
+            std::size_t offset = 0;
+            while (offset < stream_bytes.size() && stream_ok) {
+                std::size_t consumed = 0;
+                stream_ok = decoder.push(std::span<const std::byte>(stream_bytes).subspan(offset),
+                                         consumed) == Status::kOk;
+                offset += consumed;
+                for (;;) {
+                    const std::uint32_t pending = decoder.pending_size();
+                    std::vector<std::byte> buffer(pending);
+                    std::size_t written = 0;
+                    if (decoder.next(buffer, written) != Status::kOk) {
+                        stream_ok = false;
+                        break;
+                    }
+                    if (written == 0) {
+                        break;
+                    }
+                    restored.insert(restored.end(), buffer.begin(),
+                                    buffer.begin() + static_cast<std::ptrdiff_t>(written));
+                }
+            }
+            stream_ok = stream_ok && decoder.finish() == Status::kOk;
+        }
+        ok = check(stream_ok, "stream decompression") && ok;
+        ok = check(restored == input, "stream round trip") && ok;
+    }
+
+    // 6. Batch decoder: STORE and DGLZ in one call, straight into the outputs.
+    {
+        const dglz::Result compressed = dglz::compress(input);
+        ok = check(compressed.ok(), "compress for the batch") && ok;
+        if (compressed.ok()) {
+            std::vector<std::byte> store_buffer(input.size());
+            std::vector<std::byte> dglz_buffer(input.size());
+            std::span<std::byte> outputs[] = {store_buffer, dglz_buffer};
+            const BatchBlock blocks[] = {
+                {kCodecStore, {}, input, input_size},
+                {kCodecDglz, {}, compressed.bytes, input_size},
+            };
+            BatchItemResult results[2];
+            ok = check(decode_batch(blocks, outputs, results) == Status::kOk, "decode_batch") && ok;
+            ok = check(results[0].status == Status::kOk && store_buffer == input, "batch STORE") && ok;
+            ok = check(results[1].status == Status::kOk && dglz_buffer == input, "batch DGLZ") && ok;
         }
     }
 

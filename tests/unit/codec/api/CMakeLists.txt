@@ -3,6 +3,7 @@
 set(DIGAMMA_PUBLIC_CODEC_HEADERS
     digamma/codec/status.hpp
     digamma/codec/dglz.hpp
+    digamma/codec/stream.hpp
     digamma/codec/dglz/common.hpp
     digamma/codec/dglz/dglz.hpp
     digamma/codec/dglz/params.hpp

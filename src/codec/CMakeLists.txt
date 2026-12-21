@@ -11,6 +11,7 @@ add_subdirectory(lz)
 add_subdirectory(rans)
 add_subdirectory(dglz)
 add_subdirectory(dglz2)
+add_subdirectory(stream)
 
 # Aggregate the codec objects into a real static library: object files do
 # not propagate through an INTERFACE library, so wrapping them there would
@@ -19,7 +20,8 @@ add_library(digamma_codec STATIC
     $<TARGET_OBJECTS:digamma_codec_lz>
     $<TARGET_OBJECTS:digamma_codec_rans>
     $<TARGET_OBJECTS:digamma_codec_dglz>
-    $<TARGET_OBJECTS:digamma_codec_dglz2>)
+    $<TARGET_OBJECTS:digamma_codec_dglz2>
+    $<TARGET_OBJECTS:digamma_codec_stream>)
 # GNUInstallDirs is only included when Digamma installs (or is top-level), so
 # the install interface falls back to the conventional "include" directory.
 if(CMAKE_INSTALL_INCLUDEDIR)
@@ -46,6 +48,7 @@ foreach(codec_object_target
         digamma_codec_lz
         digamma_codec_rans
         digamma_codec_dglz
-        digamma_codec_dglz2)
+        digamma_codec_dglz2
+        digamma_codec_stream)
     target_compile_features(${codec_object_target} PRIVATE cxx_std_20)
 endforeach()

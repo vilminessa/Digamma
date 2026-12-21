@@ -38,6 +38,7 @@
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
 #include "digamma/codec/status.hpp"
+#include "digamma/codec/stream.hpp"
 
 namespace digamma::codec {
 

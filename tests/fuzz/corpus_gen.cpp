@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "digamma/codec/dglz/dglz.hpp"
+#include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/detail/lz/encoder.hpp"
 #include "digamma/codec/detail/lz/header.hpp"
 #include "digamma/codec/detail/lz/streams.hpp"
@@ -284,8 +285,7 @@ void write_uleb128_seeds(const fs::path& root) {
     }
 }
 
-void write_lz_header_seeds(const fs::path& root) {
-    using namespace digamma::codec::lz;
+void write_lz_header_seeds(const fs::path& root) {    using namespace digamma::codec::lz;
     const fs::path dir = root / "lz_header";
 
     LzHeader base;
@@ -326,6 +326,37 @@ void write_lz_header_seeds(const fs::path& root) {
     write_file(dir / "bad_reserved", bad_reserved);
 }
 
+// Concatenated payloads of one codec, plus a truncated and a retry-path copy.
+void write_stream_seeds(const fs::path& root) {
+    using namespace digamma::codec;
+    const fs::path dir = root / "stream";
+    const std::vector<std::byte> data = text_bytes(3000);
+
+    const dglz::Result v1 = dglz::compress(data);
+    if (v1.ok()) {
+        std::vector<std::byte> two_blocks{std::byte{0x00}};  // v1, 1-byte chunks
+        two_blocks.insert(two_blocks.end(), v1.bytes.begin(), v1.bytes.end());
+        two_blocks.insert(two_blocks.end(), v1.bytes.begin(), v1.bytes.end());
+        write_file(dir / "v1_two_blocks", two_blocks);
+
+        std::vector<std::byte> retry{std::byte{0x08}};  // v1, short output buffer first
+        retry.insert(retry.end(), v1.bytes.begin(), v1.bytes.end());
+        write_file(dir / "v1_retry", retry);
+
+        std::vector<std::byte> truncated{std::byte{0x02}};  // v1, 17-byte chunks
+        truncated.insert(truncated.end(), v1.bytes.begin(), v1.bytes.end());
+        truncated.resize(truncated.size() - 7);
+        write_file(dir / "v1_truncated", truncated);
+    }
+    const dglz2::Result v2 = dglz2::compress(data);
+    if (v2.ok()) {
+        std::vector<std::byte> two_blocks{std::byte{0x01}};  // v2, 3-byte chunks
+        two_blocks.insert(two_blocks.end(), v2.bytes.begin(), v2.bytes.end());
+        two_blocks.insert(two_blocks.end(), v2.bytes.begin(), v2.bytes.end());
+        write_file(dir / "v2_two_blocks", two_blocks);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -336,6 +367,7 @@ int main(int argc, char** argv) {
     write_rans_seeds(root);
     write_uleb128_seeds(root);
     write_lz_header_seeds(root);
+    write_stream_seeds(root);
     std::printf("fuzz seed corpus written to %s\n", root.string().c_str());
     return 0;
 }
