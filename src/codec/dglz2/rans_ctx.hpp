@@ -13,9 +13,9 @@
 
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/detail/rans/encode_model.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "digamma/codec/rans/common.hpp"
-#include "digamma/codec/detail/rans/model.hpp"
 
 namespace digamma::codec::dglz2 {
 

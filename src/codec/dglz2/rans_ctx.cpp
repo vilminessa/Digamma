@@ -1,6 +1,5 @@
 #include "rans_ctx.hpp"
 
-#include <algorithm>
 #include <array>
 
 namespace digamma::codec::dglz2 {
@@ -32,14 +31,14 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
     out.state.assign(lanes, params.lower_bound);
     out.regions.assign(lanes, {});
 
-    // Two renormalisation bytes per symbol per lane is the worst case for
-    // scale_bits <= 12; regions are trimmed after the loop.
+    // One byte per symbol per lane; the second renormalisation byte of a
+    // low-frequency symbol grows the region on demand (LaneBuffer).
     const std::size_t count = symbols.size();
-    std::array<std::byte*, rans::kMaxLanes> cursor{};
+    std::array<rans::LaneBuffer, rans::kMaxLanes> buffers{};
     for (std::uint32_t index = 0; index < lanes; ++index) {
         const std::size_t lane_symbols = count / lanes + ((count % lanes) > index ? 1 : 0);
-        out.regions[index].resize(lane_symbols * 2);
-        cursor[index] = out.regions[index].empty() ? nullptr : out.regions[index].data();
+        out.regions[index].resize(lane_symbols);
+        buffers[index] = rans::LaneBuffer(out.regions[index]);
     }
 
     if (count != 0) {
@@ -52,38 +51,17 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
             if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
                 return Status::kInvalid;
             }
-            const rans::EncodeModel& encode_model = encode_models[context];
-            const std::uint64_t limit = encode_model.limits[symbol];
-            if (limit == 0) {
+            if (!rans::encode_step(out.state[lane], encode_models[context], symbol,
+                                   buffers[lane])) {
                 return Status::kInvalid;  // zero frequency
             }
-
-            std::uint32_t state = out.state[lane];
-            if (static_cast<std::uint64_t>(state) >= limit) {
-                *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
-                state >>= 8;
-                if (static_cast<std::uint64_t>(state) >= limit) {
-                    *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
-                    state >>= 8;
-                }
-            }
-            const rans::Division division = rans::divide(state, encode_model.reciprocals[symbol]);
-            state = division.quotient * encode_model.scale + division.remainder +
-                    encode_model.cum[symbol];
-            out.state[lane] = state;
 
             lane = lane == 0 ? lanes - 1 : lane - 1;
         }
     }
 
     for (std::uint32_t index = 0; index < lanes; ++index) {
-        std::vector<std::byte>& region = out.regions[index];
-        // cursor is null only for a lane that never allocated (and got no
-        // symbols); subtracting two null pointers would be undefined.
-        const std::size_t written =
-            cursor[index] == nullptr ? 0 : static_cast<std::size_t>(cursor[index] - region.data());
-        region.resize(written);
-        std::reverse(region.begin(), region.end());
+        buffers[index].finish();
     }
     return Status::kOk;
 }
