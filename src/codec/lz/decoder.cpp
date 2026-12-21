@@ -1,10 +1,10 @@
 #include "digamma/codec/detail/lz/decoder.hpp"
 
-#include <algorithm>
 #include <cstring>
 #include <span>
 #include <stdexcept>
 
+#include "digamma/codec/detail/lz/copy_match.hpp"
 #include "digamma/codec/detail/lz/varint.hpp"
 #include "digamma/codec/lz/common.hpp"
 
@@ -75,29 +75,6 @@ private:
 
 [[nodiscard]] LzError from_read_error(ReadError error) noexcept {
     return error == ReadError::kTruncated ? LzError::kTruncated : LzError::kInvalidValue;
-}
-
-// Copies length bytes from distance bytes back into dst. The block is already
-// sized, so nothing is zero-filled here: non-overlapping matches use memcpy,
-// overlapping ones repeat the already written period by doubling.
-void copy_match(std::byte* dst, uint32_t distance, uint32_t length) noexcept {
-    if (distance == 1) {
-        std::memset(dst, std::to_integer<int>(dst[-1]), length);
-        return;
-    }
-    if (distance >= length) {
-        std::memcpy(dst, dst - distance, length);
-        return;
-    }
-    std::memcpy(dst, dst - distance, distance);
-    uint32_t written = distance;
-    while (written < length) {
-        // The written prefix is periodic with period `distance`, so copying
-        // from its start doubles the valid region each step.
-        const uint32_t chunk = std::min(written, length - written);
-        std::memcpy(dst + written, dst, chunk);
-        written += chunk;
-    }
 }
 
 // Shared reconstruction core: writes exactly header.uncompressed_size bytes

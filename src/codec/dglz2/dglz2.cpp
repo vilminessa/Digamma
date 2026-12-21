@@ -5,7 +5,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -18,6 +17,7 @@
 #include "digamma/codec/detail/dglz2/parser.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
 #include "digamma/codec/detail/dglz2/token_block.hpp"
+#include "digamma/codec/detail/lz/copy_match.hpp"
 #include "digamma/codec/detail/lz/varint.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
@@ -978,23 +978,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             return Status::kCorrupt;
         }
 
-        if (distance >= length) {
-            std::memcpy(out.data() + position, out.data() + position - distance, length);
-        } else {
-            // Overlapping copy. Seed one period from the preceding bytes, then
-            // double the written region: the region is periodic with period
-            // `distance`, so copying from its start is always correct and
-            // costs O(log(length / distance)) memcpy calls instead of one per
-            // byte.
-            std::byte* const destination = out.data() + position;
-            std::uint32_t written = std::min(distance, length);
-            std::memcpy(destination, destination - distance, written);
-            while (written < length) {
-                const std::uint32_t chunk = std::min(written, length - written);
-                std::memcpy(destination + written, destination, chunk);
-                written += chunk;
-            }
-        }
+        lz::copy_match(out.data() + position, distance, length);
         position += length;
     }
 
