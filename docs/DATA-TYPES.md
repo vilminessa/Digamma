@@ -100,12 +100,20 @@ not the number.
 
 Adaptivity and block size (from spec, DGLZ2.md §10.1): blocks up to 512 KiB are
 encoded twice - once with all requested features, once without - and the
-strictly smaller payload wins (a tie prefers fewer features). Larger blocks use
-heuristics instead: REP only when every match is a repeat, or when there are at
-least 256 repeat matches and they are at least half of all matches; LIT contexts
-only when `N >= 1 MiB`, there are at least 64 KiB of literals and the number of
-present contexts `C` is `2 <= C <= 6` (one context is equivalent to no
-contexts, and above six the 512-byte-per-context tables do not amortize).
+strictly smaller payload wins (a tie prefers fewer features). Larger blocks do
+not guess: the encoder estimates the payload size of every allowed REP × LIT_CTX
+combination from the token histograms (Shannon entropy per stream, per context
+for LIT, plus the framing cost it always pays - 512 bytes per present table, a
+`4 + 8·lanes` frame header and an 8-byte directory record per non-empty
+(stream, segment) pair, and the LIT bitmap). The estimate replaces the heuristic
+only when it beats the second-best combination by **at least 0.3%**; otherwise
+the heuristic decides: REP only when every match is a repeat, or when there are
+at least 256 repeat matches and they are at least half of all matches; LIT
+contexts only when `N >= 1 MiB`, there are at least 64 KiB of literals and the
+number of present contexts `C` is `2 <= C <= 6` (one context is equivalent to no
+contexts, and above six the 512-byte-per-context tables do not amortize). The
+chosen combination is packed exactly once
+(`src/codec/dglz2/dglz2.cpp`, `docs/DGLZ2.md` §10.1).
 
 Note that many tiny files are not many tiny blocks: the archiver concatenates
 entries into solid blocks, so small files share match history and tables inside

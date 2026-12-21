@@ -49,9 +49,9 @@ std::vector<ParseOptions> option_matrix() {
     return out;
 }
 
-digamma::cuda::ParseParams to_params(const ParseOptions& options) {
+digamma::cuda::ParseParams to_params(const ParseOptions& options, std::size_t size) {
     digamma::cuda::ParseParams params;
-    params.hash_bits = options.match_finder.hash_bits;
+    params.hash_bits = digamma::codec::dglz2::hash_bits_for_size(size);
     params.max_chain = options.match_finder.max_chain;
     params.nice_len = options.match_finder.nice_len;
     params.lazy = options.match_finder.lazy;
@@ -91,7 +91,7 @@ TEST(cuda_dglz2_parse_matches_cpu) {
             for (const ParseOptions& options : option_matrix()) {
                 const std::vector<Token> expected = digamma::codec::dglz2::parse(data, options);
 
-                const digamma::cuda::ParseBlock block{data, to_params(options)};
+                const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
                 auto actual = digamma::cuda::lz_parse_blocks(
                     std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
                 if (!actual.ok()) {

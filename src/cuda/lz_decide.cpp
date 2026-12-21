@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include "cuda_error.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/cuda/lz_match.hpp"
 #include "lz_internal.hpp"
 
@@ -45,9 +46,12 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
     // allocation. The token arena worst case is size + 2 (at most two tokens
     // per match of at least three bytes, plus the trailing literal run).
     for (const ParseBlock& block : blocks) {
+        // CPU parity needs the hash size the CPU match finder derives from the
+        // block size (ParseParams::hash_bits).
         if (block.data.size() >
                 std::numeric_limits<std::uint32_t>::max() - 2 ||
-            block.params.hash_bits == 0 || block.params.hash_bits > 31) {
+            block.params.hash_bits !=
+                codec::dglz2::hash_bits_for_size(block.data.size())) {
             return core::ResourceError::kInvalidArgument;
         }
     }

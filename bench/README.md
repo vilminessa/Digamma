@@ -17,13 +17,16 @@ bench/
   matrix.json           tool command templates and tier definitions
   gen_corpora.py        deterministic corpus generation and verification
   run_bench.py          the single entry point
-  tools.py              tool adapters (dgm, gzip, zstd)
+  tools.py              tool adapters (dgm, gzip, zstd, 7za)
   timer.py              QPC-backed wall timer, spawn-overhead measurement
   memwatch.py           peak RSS via PSAPI (Windows)
   stats.py              median, p10/p90, MAD, bootstrap CI, A/A noise, MDE
+  perf_gate.py          performance gate (A/A, interleaved A/B, ratio gate)
+  PERF-PROTOCOL.md      environment, A/B, A/A, MDE and acceptance rules
+  codec_bench.cpp       codec micro-benchmarks (Release-only CMake target)
   results.py            raw/summary CSV, meta JSON, run lock
   report.py             report.md and Pareto table
-  stats_selftest.py     synthetic-data self-test of stats.py
+  stats_selftest.py     synthetic-data self-test of stats.py and perf_gate.py
   corpus/               generated corpora (gitignored)
   results/              benchmark output (gitignored)
   tmp/                  per-trial scratch space (gitignored)
@@ -36,8 +39,9 @@ bench/
 - A built `dgm` (see the top-level README; on Windows the `msvc-release`
   preset is what benchmarks should use).
 - Windows for peak-RSS numbers (PSAPI). Everything else is portable.
-- Optional: `gzip`, `zstd` on `PATH`; missing tools are recorded as
-  `status=skipped`, never as errors.
+- Optional: `gzip`, `zstd` and `7za` on `PATH`; missing tools are recorded as
+  `status=skipped`, never as errors. `7za` is an external tool (7-Zip's
+  standalone LZMA2 CLI).
 
 ## Quick start
 
@@ -61,11 +65,18 @@ Tiers are defined in `matrix.json`:
 | smoke | zeros-8m, rand-8m, text-repo                                                              | dgm-fast, dgm-max, gzip     | 1      | 1    | 1        |
 | quick | smoke + repo-src, small-files, text-ru-1m, text-big-8m, numeric-8m, precompressed-2m, bin-exe | smoke + dgm-store, zstd | 1      | 3    | 8        |
 | full  | quick + mixed-16m                                                                        | same as quick               | 1      | 3    | 8        |
+| media | media-raster, media-pcm, media-meta, media-mixed                                          | dgm-fast, dgm-max, gzip, zstd | 1     | 1    | 1        |
 
 `quick`/`full` extend the number of rounds adaptively: after `runs` rounds, a
 tool configuration keeps running (up to `max_runs`) while the relative
 half-width of the bootstrap CI of its median ratio exceeds `target_rel_ci`
 (0.05).
+
+Not in any tier: the 7za-LZMA2 configurations from `matrix.json` -
+`7za-lzma2` (`lzma2 mx=9`), `7za-lzma2-16m` (`lzma2 mx=9 md=16m`) and
+`7za-lzma2-fast` (`lzma2 mx=1`). They drive the external `7za` tool, so they
+are selected by hand through `--tools`, e.g.
+`python bench/run_bench.py --tools dgm-max,7za-lzma2 --corpora text-big-8m`.
 
 ## Corpora
 
@@ -85,6 +96,10 @@ half-width of the bootstrap CI of its median ratio exceeds `target_rel_ci`
 | `numeric-8m`      | generated | 4 MiB float64 sine, 2 MiB u32 counters, 2 MiB CSV-like table             | 8 MiB    |
 | `mixed-16m`       | generated | three 16 MiB files mixing text/binary/numbers/noise in different shares  | 48 MiB   |
 | `precompressed-2m`| generated | 2 MiB of random bytes wrapped in zlib (exercises the STORE fallback)    | 2 MiB    |
+| `media-raster`    | generated | raster planes for the future media path (0x12): photo-like RGB, screenshot-like UI, 8-bit palette indices, 16-bit grayscale | ~3.9 MiB |
+| `media-pcm`       | generated | WAV containers with valid RIFF chunks and padding: stereo music, silence, mono speech, 8/16/24-bit PCM | ~3.8 MiB |
+| `media-meta`      | generated | metadata-heavy containers: PNG with tEXt/iTXt/zTXt, TIFF with an EXIF sub-IFD, WAV with LIST/INFO | ~1 MiB |
+| `media-mixed`     | generated | one directory mixing text, raster, PCM and already-compressed (zip archive, random bytes) payloads | ~7.7 MiB |
 | `bin-exe`         | local     | built `dgm.exe` plus a few System32 DLLs (read from their paths into the gitignored corpus, never committed) | ~6 MiB |
 | `enwik8`          | download  | 100 MB of English Wikipedia text (optional)                              | 100 MB   |
 | `silesia`         | download  | Silesia corpus, 12 files (optional)                                      | ~212 MB  |
@@ -236,7 +251,7 @@ Without `--resume` the raw file is truncated.
 2. Available generators: `zeros`, `prng`, `repo_sources`, `markdown_concat`,
    `small_files`, `copy_tree` (local corpus: `{"source": "path/to/dir"}`),
    `mixed_text`, `numeric_tables`, `mixed_binary`, `precompressed`,
-   `local_binaries`.
+   `media_raster`, `media_pcm`, `media_meta`, `media_mixed`, `local_binaries`.
 3. Kinds: `generated` (default), `local` (missing sources mean the corpus is
    skipped) and `download` (only fetched with `--download`; params carry
    `url`, optional `size`/`sha256` and `extract: zip|tar...`).
@@ -287,6 +302,8 @@ is recorded as skipped.
   materialized they are skipped (`report.md` lists them), never an error.
 - `precompressed-2m` is zlib-version dependent; a zlib upgrade can change its
   hash, in which case `gen_corpora.py` regenerates it.
+- `media-meta` and `media-mixed` embed zlib-deflated streams (PNG zTXt/IDAT and
+  the zip member), so their hashes also follow the installed zlib version.
 - `--inject-fault` is test-only and applies to the first recorded trial:
   `corrupt-archive` breaks the archive after compression, `compress-fail`
   appends a bogus option to the compress command, `sha-mismatch` corrupts the

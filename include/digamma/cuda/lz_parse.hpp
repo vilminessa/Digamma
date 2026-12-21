@@ -24,6 +24,11 @@ namespace digamma::cuda {
 // Mirror of the codec's MatchFinderParams plus the ParseOptions fields the
 // parser uses, so this header stays free of codec detail headers.
 struct ParseParams {
+    // Hash-table size exponent. For CPU parity it must equal
+    // codec::dglz2::hash_bits_for_size(data.size()), the value the CPU match
+    // finder derives from the block size; lz_parse_blocks and lz_decide_blocks
+    // reject anything else (kInvalidArgument). build_match_finder itself takes
+    // any exponent in [1, 31] and is the low-level entry point.
     std::uint32_t hash_bits = 16;
     std::uint32_t max_chain = 8;
     std::uint32_t nice_len = 32;

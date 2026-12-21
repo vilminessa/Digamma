@@ -286,9 +286,12 @@ Tie-break: новый кандидат принимается только пр�
 при равной длине побеждает **ближайшая** дистанция. `nice_len` прекращает
 обход: найденная длина достаточна.
 
-Параметры (`MatchFinderParams`): `hash_bits`, `max_chain`, `nice_len`,
-`lazy`. Конструктор отвергает (`std::invalid_argument`) `hash_bits` вне
-`[1, 31]`, `max_window` вне `[1, 16 MiB]` и вход больше `2^32 - 1` байт.
+Параметры (`MatchFinderParams`): `max_chain`, `nice_len`, `lazy`. Размер
+hash-таблицы не параметр: `hash_bits_for_size(size)` выводит его из размера
+блока — `clamp(⌊log2 size⌋ - 1, 16, 22)`, то есть от 256 KiB до 16 MiB головной
+таблицы. Конструктор отвергает (`std::invalid_argument`) только вход больше
+`2^32 - 1` байт; границы окна `[1, 16 MiB]` проверяет слой кодека
+(`Config::validate`) до вызова.
 
 ### 7.2. Lazy-парсер
 
@@ -390,6 +393,9 @@ pos = 0
 
 ### 8.1. Копирование матча
 
+Эквивалентное поведение (одна из возможных стратегий), а не нормативный
+алгоритм:
+
 ```
 copy_match(dst, d, l):
     если d == 1:            memset(dst, dst[-1], l)
@@ -407,6 +413,11 @@ copy_match(dst, d, l):
 записанный период повторяется удвоением. Проверка `d <= pos` гарантирует,
 что источник уже внутри выхода.
 
+Это описание результата, а не стратегии: реализация вправе копировать
+быстрее (широкими словами, репликацией периода, `memset` для `d = 1`), но
+выход обязан совпадать с побайтовой семантикой `out[i] = out[i - d]`
+в точности; за конец матча запись не выходит никогда.
+
 ### 8.2. Ошибки
 
 | `LzError`             | причина                                                                 |
@@ -419,9 +430,10 @@ copy_match(dst, d, l):
 | `kSizeMismatch`       | литеральный прогон выходит за блок                                      |
 | `kTrailingData`       | после восстановления в каком-то потоке остались байты                    |
 
-`LzException` (the LZ layer's internal contract, declared in
-`include/digamma/codec/detail/lz`) carries `LzError`. DGLZ maps it to a
-`Status` (см. `docs/DGLZ.md` §10); it does not cross the public codec boundary.
+`LzException` (внутренний контракт LZ-слоя, объявлен в
+`include/digamma/codec/detail/lz`) несёт `LzError`. DGLZ отображает его в
+`Status` (см. `docs/DGLZ.md` §10); за публичную границу кодека исключение
+не выходит.
 
 ## 9. Golden-векторы A–G
 

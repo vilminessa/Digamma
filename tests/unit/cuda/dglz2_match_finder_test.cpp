@@ -55,17 +55,28 @@ void sequential_chains(std::span<const std::byte> data, std::uint32_t hash_bits,
     }
 }
 
-// The agreed sizes, capped at the corpus length.
+// The agreed sizes, capped at the corpus length. The chain test is linear in
+// the block size, so it also runs at 1 MiB; the find_best sizes below stay
+// capped.
 std::vector<std::size_t> sizes_for(std::size_t corpus_size) {
     std::vector<std::size_t> sizes;
     for (const std::size_t size : {std::size_t{1}, std::size_t{5}, std::size_t{15},
                                   std::size_t{16 * 1024}, std::size_t{64 * 1024},
-                                  std::size_t{256 * 1024}}) {
+                                  std::size_t{256 * 1024}, std::size_t{1 << 20}}) {
         sizes.push_back(std::min(size, corpus_size));
     }
     std::sort(sizes.begin(), sizes.end());
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
     return sizes;
+}
+
+// The hash sizes the chain test compares at one block size: the two fixed ones
+// and the size the codec picks for the block.
+std::vector<std::uint32_t> hash_bits_set(std::size_t size) {
+    std::vector<std::uint32_t> bits{16u, 18u, digamma::codec::dglz2::hash_bits_for_size(size)};
+    std::sort(bits.begin(), bits.end());
+    bits.erase(std::unique(bits.begin(), bits.end()), bits.end());
+    return bits;
 }
 
 // find_best is checked at the same shapes but capped at 64 KiB: the exact
@@ -131,13 +142,13 @@ TEST(cuda_match_finder_chains_match_cpu) {
 
     for (const dglz2_test::Corpus& corpus : dglz2_test::corpora()) {
        for (const std::size_t size : sizes_for(corpus.data.size())) {
-            for (const std::uint32_t hash_bits : {16u, 18u}) {
+            for (const std::uint32_t hash_bits : hash_bits_set(size)) {
                 check(std::span<const std::byte>(corpus.data.data(), size), hash_bits);
             }
         }
     }
     for (const std::vector<std::byte>& data : adversarial_inputs()) {
-        for (const std::uint32_t hash_bits : {16u, 18u}) {
+        for (const std::uint32_t hash_bits : hash_bits_set(data.size())) {
             check(data, hash_bits);
         }
     }
@@ -155,7 +166,9 @@ TEST(cuda_match_finder_find_best_matches_cpu) {
     std::uint64_t cases = 0;
     const auto check = [&](std::span<const std::byte> data, const MatchFinderParams& params,
                            std::uint32_t window) {
-        auto tables = digamma::cuda::build_match_finder(data, params.hash_bits, stream.value());
+        const std::uint32_t hash_bits =
+            digamma::codec::dglz2::hash_bits_for_size(data.size());
+        auto tables = digamma::cuda::build_match_finder(data, hash_bits, stream.value());
         REQUIRE(tables.ok());
         auto matches = digamma::cuda::find_best_all(
             data, tables.value(), params.max_chain, params.nice_len, window,
@@ -209,7 +222,9 @@ TEST(cuda_match_finder_throughput) {
                              const MatchFinderParams& params) {
         double chain_ms = 0.0;
         double find_ms = 0.0;
-        auto tables = digamma::cuda::build_match_finder(data, params.hash_bits, stream.value(),
+        const std::uint32_t hash_bits =
+            digamma::codec::dglz2::hash_bits_for_size(data.size());
+        auto tables = digamma::cuda::build_match_finder(data, hash_bits, stream.value(),
                                                         &chain_ms);
         REQUIRE(tables.ok());
         auto matches = digamma::cuda::find_best_all(
@@ -220,7 +235,7 @@ TEST(cuda_match_finder_throughput) {
         const double megabytes = static_cast<double>(data.size()) / (1024.0 * 1024.0);
         std::printf("[ INFO ] match finder %s (%zu KiB, hash %u, chain %u): "
                     "chains %.1f MB/s (%.2f ms) | find_best %.1f MB/s (%.2f ms)\n",
-                    label, data.size() / 1024, params.hash_bits, params.max_chain,
+                    label, data.size() / 1024, hash_bits, params.max_chain,
                     chain_ms > 0.0 ? megabytes / chain_ms * 1000.0 : 0.0, chain_ms,
                     find_ms > 0.0 ? megabytes / find_ms * 1000.0 : 0.0, find_ms);
     };

@@ -18,6 +18,7 @@
 #include "digamma/codec/detail/lz/decoder.hpp"
 #include "digamma/codec/detail/lz/encoder.hpp"
 #include "digamma/codec/rans/codec.hpp"
+#include "digamma/codec/detail/rans/encode_model.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
 
@@ -138,6 +139,19 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
         return {model_status, {}};
     }
 
+    // The encoder model depends only on the table and the parameters, so it is
+    // built once per stream instead of once per segment.
+    std::array<rans::EncodeModel, kStreamCount> encode_models{};
+    for (std::size_t index = 0; index < kStreamCount; ++index) {
+        if ((header.stream_mask & stream_bit(index)) == 0) {
+            continue;
+        }
+        if (rans::build_encode_model(tables[index], params, encode_models[index]) !=
+            rans::Status::kOk) {
+            return {Status::kInvalid, {}};
+        }
+    }
+
     // Fixed prefix: LzHeader, the frequency tables and a zeroed directory that
     // is patched once each frame has been encoded. Frames are appended in the
     // same order as their directory records.
@@ -178,8 +192,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config) {
             std::byte* record = out.data() + directory_offset + entry_index * 8;
             store_u32_le(record, raw_size);
             if (raw_size != 0) {
-                if (rans::encode(std::span<const std::byte>(stream.data() + offset, raw_size), tables[index],
-                                 params, config.lanes, encoded) != rans::Status::kOk) {
+                if (rans::encode_with_model(std::span<const std::byte>(stream.data() + offset, raw_size),
+                                            encode_models[index], config.lanes, encoded) !=
+                    rans::Status::kOk) {
                     return {Status::kInvalid, {}};
                 }
                 if (rans::write_frame(encoded, raw_size, frame) != rans::Status::kOk) {

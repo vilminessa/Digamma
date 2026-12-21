@@ -43,6 +43,7 @@ branch owns and how changes are merged.
 | codec/rans | `src/codec/rans`, `include/digamma/codec/rans`, `include/digamma/codec/detail/rans` | rANS entropy coder: frequency normalisation, reciprocal, interleaved lanes, frame serialisation. `rans/common.hpp` and `rans/codec.hpp` are public; the model and serialisation live in `detail/rans`. |
 | codec/dglz | `src/codec/dglz`, `include/digamma/codec/dglz` | Assembles LZ + rANS into the DGLZ block payload (`docs/DGLZ.md`). Its `compress_with`/`decompress_with` is a local two-id switch (`0x00`, `0x10`) used by codec-level tests - not the container registry. |
 | codec/dglz2 | `src/codec/dglz2`, `include/digamma/codec/dglz2` | Second-generation codec (`docs/DGLZ2.md`): REP distances, LIT contexts, adaptive feature selection, params v2. |
+| codec/media | `src/codec/media`, `include/digamma/codec/media` | Media wrapper codec (`0x12`, `docs/MEDIA.md`): self-describing versioned payload, per-entry recipes, recipe 0 = one DGLZ2 stream or the raw stream (STORE fallback). Its `Params` is the inner DGLZ2 v2 parameter block. |
 | codec/stream | `src/codec/stream`, `include/digamma/codec/stream.hpp`, `include/digamma/codec/detail/stream` | Streaming API over the block codecs (`CompressStream`, `DecompressStream`) and the batch decoder (`BatchDecoder`, `decode_batch`); the block-prefix scanner lives in `detail/stream`. |
 | format | `src/format`, `include/digamma/format` | `.v6` structures: FileHeader, Footer, chunks, TOC, BLKX, block headers, serialisation, reader/writer primitives, format errors. `format::ByteSource` (span and file sources) is the random-access input shared with the core reader. |
 | core | `src/core`, `include/digamma/core` | The archive pipeline: create, list, extract, test, inspect; the container codec registry (`codec_registry.cpp`); compression/overwrite policies; progress and cancellation; resource limits. |
@@ -56,6 +57,8 @@ The list above is a partial order; a layer may only use layers below it:
 * `codec/lz` and `codec/rans` are self-contained; `codec/dglz` uses both.
   `codec/dglz2` shares `lz` constants and uses `rans`, but has its own match
   finder, parser and token streams.
+* `codec/media` uses `codec/dglz2` (recipe 0 wraps a DGLZ2 stream); no other
+  codec layer depends on media.
 * `codec/stream` uses `codec/dglz` and `codec/dglz2` (their block entry points);
   it adds no format of its own, a stream is a concatenation of ordinary block
   payloads.

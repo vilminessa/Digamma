@@ -237,6 +237,7 @@ public:
         }
         const rans::CoderParams params;
         LitModel lit_model;
+        std::array<rans::EncodeModel, kMaxContexts> lit_encode_models{};
         bool lit_built = false;
         rans::EncoderOutput encoded;
         std::vector<std::byte> frame;
@@ -252,9 +253,21 @@ public:
                     if (!expand_context(*item.context, lit_model)) {
                         return {BackendError::kOk, Status::kInvalid};
                     }
+                    const std::size_t context_count = std::size_t{1} << lit_model.ctx_bits;
+                    for (std::size_t context = 0; context < context_count; ++context) {
+                        if ((lit_model.presence & (1u << context)) == 0) {
+                            continue;
+                        }
+                        if (rans::build_encode_model(lit_model.tables[context], params,
+                                                     lit_encode_models[context]) !=
+                            rans::Status::kOk) {
+                            return {BackendError::kOk, Status::kInvalid};
+                        }
+                    }
                     lit_built = true;
                 }
-                status = encode_lit(item.symbols, lit_model, params, job.lanes, encoded);
+                status = encode_lit(item.symbols, lit_model, lit_encode_models, params, job.lanes,
+                                   encoded);
             } else {
                 if (item.table_index >= job.tables.size()) {
                     return {BackendError::kOk, Status::kInvalid};

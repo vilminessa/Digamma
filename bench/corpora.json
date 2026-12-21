@@ -44,123 +44,123 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "size": 4597,
-          "sha256": "05628e0cd87f3c23e1bf8691eb0fae21d040ba3e00c8b9c03e899a22ec3ad6f7"
+          "size": 9435,
+          "sha256": "2666426bd0bdc0e96c47876ae05acc32d229622b9e2e72ec3ccbc39bcafae1e3"
         },
         {
-          "path": "docs/FORMAT.md",
-          "size": 35203,
-          "sha256": "33318dad1ed41fa1a27da0f52865f550b2b4dcbb3227bdebb541027d538afa58"
+          "path": "docs/EMBEDDING.md",
+          "size": 23344,
+          "sha256": "eb90a518fb035c5be67998d2dd10ca2de2274ab9781b8d0e01148ccc5dfac1bd"
         },
         {
-          "path": "include/digamma/codec/byte_io.hpp",
-          "size": 1971,
-          "sha256": "e703b06b1a9d4bd4ee86ca40a08c195db3aa793d65672499341cba03f13b78ed"
+          "path": "docs/adr/0007-media-wrapper-codec.md",
+          "size": 4352,
+          "sha256": "5a63b88e210f89a1308befbf2ec83543cbd5b164e86ba3cbf09865daaf9561ea"
         },
         {
-          "path": "include/digamma/codec/dglz2/parser.hpp",
-          "size": 1901,
-          "sha256": "58343ec8085b848f78945197095236ec5edddf8e9db3c2191a3c55691a3bf52d"
+          "path": "include/digamma/codec/detail/lz/header.hpp",
+          "size": 1798,
+          "sha256": "3a4799d09c9e08c83c22aff9ccb6a313791ee4fc27dfb1a647ef4d25247f64f1"
         },
         {
-          "path": "include/digamma/codec/lz/streams.hpp",
-          "size": 2392,
-          "sha256": "f9f0bc896fe12d804b2820b250cdc1c6201dd168ed67cdfa8483858f52f0bd34"
+          "path": "include/digamma/codec/dglz/backend.hpp",
+          "size": 3989,
+          "sha256": "328b8f51ec6281ece9e8c4c0e14ffd70e94430467b04acf83e49fa08af501ffa"
         },
         {
-          "path": "include/digamma/core/reader.hpp",
-          "size": 8387,
-          "sha256": "489dc12baf13f836fc75309734c8908353c31ac80a2b2200a1ca61c8f5918440"
+          "path": "include/digamma/codec/status.hpp",
+          "size": 4690,
+          "sha256": "e0fd2fb5fe9fc0f2c1186b3439625762d89c7db99a4320135d5feaa72bf657eb"
         },
         {
-          "path": "include/digamma/format/block.hpp",
-          "size": 1864,
-          "sha256": "a2effebd15d1efc1dc6bdd2b6683f8fa3adb5897c8cc5c7f6a4e74394f8614de"
+          "path": "include/digamma/cuda/dglz2_backend.hpp",
+          "size": 1437,
+          "sha256": "a9ec288153456c84c12a29bd359cb1de7d1b052e862d741542e96ccedc96416d"
         },
         {
-          "path": "include/digamma/format/serialize.hpp",
-          "size": 2255,
-          "sha256": "a1277553ce959100af4faa05b45c90e8c68ea6951cf3c1666118d7ae38f3d004"
+          "path": "include/digamma/format/constants.hpp",
+          "size": 9407,
+          "sha256": "afc8419c9944a0dbc1f57ef416c0ea241fb5038a883c6f3bfb1a09e6457e2579"
         },
         {
-          "path": "include/digamma/util/hex.hpp",
-          "size": 478,
-          "sha256": "effb0f1afa825edc2375c7eefa7a92526e18b512c2b1d325f77846d0444fc211"
+          "path": "include/digamma/fs/walk.hpp",
+          "size": 2104,
+          "sha256": "2f2544bd4d3a2f5eff89968f6b9040daa97c0879b9d7a5356a3a78c14bd0469c"
         },
         {
-          "path": "src/codec/dglz/backend.cpp",
-          "size": 4040,
-          "sha256": "ed5f44148d0061529d3c9327935f6ddee322cd03e30b08746633a93ca7dec7ce"
+          "path": "src/cli/run.hpp",
+          "size": 3551,
+          "sha256": "e5bd510a7e51b11250e0197a9e18dbeaf327e3571a7f55e0907e3e48776b1403"
         },
         {
-          "path": "src/codec/dglz2/rans_ctx.hpp",
-          "size": 2093,
-          "sha256": "7c0aa69ba17594b4e4427b1d8ad7edc0e5513e2ebae8ba091fd6c61f4cab0b47"
+          "path": "src/codec/dglz2/streams.cpp",
+          "size": 3169,
+          "sha256": "9efc3fe7cf9f2a3e00bc253b2b1e1fbf866552af6e1f83f1696f96a1605d377e"
         },
         {
-          "path": "src/codec/rans/codec.cpp",
-          "size": 6421,
-          "sha256": "f44dda515e706c262a31017a0de58c789653d3ffa1dfe784a77f0f674ce6e4c3"
+          "path": "src/codec/rans/model.cpp",
+          "size": 5781,
+          "sha256": "2d83b484137853d8dc52361ccc011eb06cd6dbb0c4a7ead4be8162e96db21804"
         },
         {
-          "path": "src/core/codec_registry.cpp",
-          "size": 8520,
-          "sha256": "08d14049dfb1846e77df3211038a9756e3afccf66e619ea339fdfe8007fd4672"
+          "path": "src/core/errors.cpp",
+          "size": 1260,
+          "sha256": "dec902e920415988151298b8e8d4bfa41b77315c40eaabf1988837f34410a5b9"
         },
         {
-          "path": "src/cuda/buffer.cpp",
-          "size": 5604,
-          "sha256": "021c256c2476bb3fb8b00686e019d76a7033983d26472dd9f750255fb8d92633"
+          "path": "src/cuda/lz_decide.cpp",
+          "size": 11092,
+          "sha256": "050bc6063429e1c2a692ecf8de44e64d5361bca8787ba130cebf91516454e6b3"
         },
         {
-          "path": "src/format/byte_source.cpp",
-          "size": 2475,
-          "sha256": "ceefdc391666ab5d334d02088fc8a7909d3065892b61e117f9f0b272cadfbb96"
+          "path": "src/format/chunk.cpp",
+          "size": 5681,
+          "sha256": "f8ffa601b732549cc233bcbb439454351ce45f042296191caa96072c187e0c97"
         },
         {
-          "path": "src/format/writer.cpp",
-          "size": 2664,
-          "sha256": "f0e1b342fead962b54a5d74cd342961981472a30214c8f042d20371e8efc02cc"
+          "path": "src/util/byte_io.cpp",
+          "size": 2172,
+          "sha256": "cc7142005c3e0254f66bd23c815e1d09ab1204fcb198cdbb17d84a670235fc7f"
         },
         {
-          "path": "tests/fuzz/README.md",
-          "size": 8321,
-          "sha256": "28fb0f4a68138157e7ca081a768f73a1b9d05c8d3935a641e1b3f04194108cde"
+          "path": "tests/fuzz/fuzz_inputs.hpp",
+          "size": 4350,
+          "sha256": "4d7854a6136118e0f33d7ff22fa8d9a4fd50c79cf04f2064d799b790f48116d0"
         },
         {
-          "path": "tests/fuzz/fuzz_replay_main.cpp",
-          "size": 2807,
-          "sha256": "5316160bd92bb1b4f8f14d75e1ba30844136d9b40946451c56b51fc277269cf5"
+          "path": "tests/roundtrip/roundtrip_test.cpp",
+          "size": 35232,
+          "sha256": "b393bfa8045ff74985d4538adfb1abc04e89e3ff265f99032afd7915d2d72215"
         },
         {
-          "path": "tests/support/test_main.cpp",
-          "size": 705,
-          "sha256": "cd566c3bfad6f9b96e80e5148f304cafef311bc3eef6cca3e7737c03e39c0a96"
+          "path": "tests/unit/codec/dglz/params_test.cpp",
+          "size": 7180,
+          "sha256": "4136fb34cf5f61a957225b88f7462ca55901fbc0fe8df8480c811eacbf3b4b33"
         },
         {
-          "path": "tests/unit/codec/dglz/ratio_test.cpp",
-          "size": 1947,
-          "sha256": "6311a52b79f0927e63594a93e81199889ecf8e00d813b1ec3381222fb69dc9d4"
+          "path": "tests/unit/codec/dglz2/ratio_test.cpp",
+          "size": 24649,
+          "sha256": "9d53ae383f16a2b18144c4de9ed9d218d5b3dfbe6ef43aa56763c2214556817a"
         },
         {
-          "path": "tests/unit/codec/dglz2/registry_test.cpp",
-          "size": 3493,
-          "sha256": "23a5f005aa6d5ba469810de6df303b69d3a65c14a05b84c7cade6746abe0ec40"
+          "path": "tests/unit/codec/rans/golden_test.cpp",
+          "size": 8337,
+          "sha256": "883c506f655a24da71f9ffef46eeaa987e9eeec66b382ff50d44a799a708006d"
         },
         {
-          "path": "tests/unit/codec/rans/normalize_test.cpp",
-          "size": 6513,
-          "sha256": "545f22d468d3d0e993684e8c41c4f5af85e399d7ba3c136e2f93e7d0166a9ac4"
+          "path": "tests/unit/core/error_map_test.cpp",
+          "size": 2476,
+          "sha256": "08e485b8a5586c605a2e38d187e255c795ac7d96d0d9fd1182f66216fa9c59f1"
         },
         {
-          "path": "tests/unit/cuda/dglz_backend_test.cpp",
-          "size": 14984,
-          "sha256": "0c6f7186d9e38ad0b86912ef0151f8517a238c9dcd36715106632584542cebb5"
+          "path": "tests/unit/cuda/dglz2_parse_test.cpp",
+          "size": 5753,
+          "sha256": "8ff6b19e1886380636475a68831621332116fb895f3d95ce4ee4a6d5bc4a7645"
         },
         {
-          "path": "tests/unit/format/reader_test.cpp",
-          "size": 9560,
-          "sha256": "72ca303206455d1198684caa606d3449e48fae509efa7306d895f623da3dc8e4"
+          "path": "tests/unit/format/format_test_util.hpp",
+          "size": 2575,
+          "sha256": "f6e5f7f40c4130bf20ffcdad0214d5517ef876821768ae21a7f360de85f4f6e7"
         },
         {
           "path": "tests/unit/util/varint_test.cpp",
@@ -178,8 +178,8 @@
       "files": [
         {
           "path": "all.md",
-          "size": 238489,
-          "sha256": "1c43b000b6946be20b088597f6f257a68d3fdbb95df177b4c9d0107805581d23"
+          "size": 339622,
+          "sha256": "0d9232e976427850033ac7fc4d9d41f4520bcc92a596ff1468c09b587e1554a8"
         }
       ]
     },
@@ -1207,8 +1207,8 @@
       "files": [
         {
           "path": "text.md",
-          "size": 8389532,
-          "sha256": "5daa4363e168599499da3f18a445aa83ca5c68ad037ab7ae10902f5c84f58f94"
+          "size": 8388896,
+          "sha256": "8bd9006c38a89fe8983c609de80bbe01324d8520b49149d17fc787d538622c54"
         }
       ]
     },
@@ -1224,8 +1224,8 @@
       "files": [
         {
           "path": "text.md",
-          "size": 1049175,
-          "sha256": "9a37bbb6a8c6d7f509c3bfef1c8d24f43447dd66702abab231b8fd161502843b"
+          "size": 1048863,
+          "sha256": "e789feb79c5dc36964faebd5bd7dd7c95c272110ae32880ec800c1664a9b7209"
         }
       ]
     },
@@ -1244,33 +1244,7 @@
           "msvcrt.dll"
         ]
       },
-      "files": [
-        {
-          "path": "dgm.exe",
-          "size": 497664,
-          "sha256": "3c294b288957e878a5cc6e9f2b5700512e64f4bd6693a51804d0ea50c1be4854"
-        },
-        {
-          "path": "kernel32.dll",
-          "size": 862048,
-          "sha256": "4851a2b1b4feda8c7ed37d2fae1452bc16cfee8b302268898793f162bb39466f"
-        },
-        {
-          "path": "msvcrt.dll",
-          "size": 716144,
-          "sha256": "e045e776fe219818f50793ceb5024cb020f3e6a04c04d97a7712e4117025e9d9"
-        },
-        {
-          "path": "ntdll.dll",
-          "size": 2575072,
-          "sha256": "7506e16aad8457c41b51983d98eb7fedf58b3f9a0cf006bc4702d83637adf0e6"
-        },
-        {
-          "path": "ucrtbase.dll",
-          "size": 1399664,
-          "sha256": "451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2"
-        }
-      ]
+      "files": []
     },
     {
       "name": "numeric-8m",
@@ -1314,17 +1288,17 @@
         {
           "path": "variant-a.bin",
           "size": 16777216,
-          "sha256": "b77cab6422f195518fa41ec82e510db16c05e0a7fe6dcf5483dd32396722459e"
+          "sha256": "8e91baf36236fb56160139e181a3f588cd815dc829cdb60467e886abc7ce1093"
         },
         {
           "path": "variant-b.bin",
           "size": 16777216,
-          "sha256": "796b948835817353cad5a8fbda8142308454b663e377c45506c2f48fe98072d6"
+          "sha256": "1baa0c9664b7a3f5dff96907306d144113ece6300a27715adf4fd0c8d46d66c4"
         },
         {
           "path": "variant-c.bin",
           "size": 16777216,
-          "sha256": "b6cd83e8832b75014187f8c4fe1d0a5ba30db3b4cf4df4a8ae69a383aaac175b"
+          "sha256": "8fca7d7c1d82d60805c50c7555f232985f705af1f43058c5dfbe059d5dee9e21"
         }
       ]
     },
@@ -1436,6 +1410,241 @@
           "path": "xml",
           "size": 5345280,
           "sha256": "0e82e54e695c1938e4193448022543845b33020c8be6bf3bf3ead2224903e08c"
+        }
+      ]
+    },
+    {
+      "name": "media-raster",
+      "kind": "generated",
+      "generator": "media_raster",
+      "params": {
+        "seed": 611,
+        "photo_width": 1024,
+        "photo_height": 768,
+        "screenshot_width": 640,
+        "screenshot_height": 512,
+        "palette_width": 512,
+        "palette_height": 512,
+        "gray16_width": 512,
+        "gray16_height": 512
+      },
+      "files": [
+        {
+          "path": "gray16.raw",
+          "size": 524288,
+          "sha256": "64588adf250153f309dbfc9a1acc57d0257fd3bb4c060750d92a9fde4693235f"
+        },
+        {
+          "path": "palette-idx.raw",
+          "size": 262144,
+          "sha256": "ada6f5e3f94efa81a2739dc93f438e866898e1c9e211a2ea40f1e384385423cd"
+        },
+        {
+          "path": "photo-rgb.raw",
+          "size": 2359296,
+          "sha256": "e3cce810731a0993424b5e4cd2de2b66c0146c54461b21d525e624880b1715a0"
+        },
+        {
+          "path": "screenshot-rgb.raw",
+          "size": 983040,
+          "sha256": "3852532a8e308a84261deca9d01fdd18d7a7bf254bcfbc6083513b610d8430f2"
+        }
+      ]
+    },
+    {
+      "name": "media-pcm",
+      "kind": "generated",
+      "generator": "media_pcm",
+      "params": {
+        "seed": 612,
+        "music_rate": 44100,
+        "speech_rate": 22050,
+        "music_seconds": 10.0,
+        "silence_seconds": 4.0,
+        "speech_seconds": 6.0,
+        "music8_seconds": 8.0,
+        "speech24_seconds": 4.0,
+        "music24_seconds": 3.0
+      },
+      "files": [
+        {
+          "path": "music-mono-8.wav",
+          "size": 176446,
+          "sha256": "c126f102465274e6b24a913f29dad4062748dc7a5ba510b126763beac91cf43c"
+        },
+        {
+          "path": "music-stereo-16.wav",
+          "size": 1764044,
+          "sha256": "9bf9ff63c6f3432d181ece93305cb66d9e4fa4eecad0d400c8a15a8c2019b9bf"
+        },
+        {
+          "path": "music-stereo-24.wav",
+          "size": 793844,
+          "sha256": "db3c28f551fc89863a3f57565e0c053550d4c95426a2c94b5a0b7e5329aaba76"
+        },
+        {
+          "path": "silence-stereo-16.wav",
+          "size": 705644,
+          "sha256": "0a90d04342bfc159bae46c1dfd351be1d646c6378b5d60b7aee3c722b48c38db"
+        },
+        {
+          "path": "speech-mono-16.wav",
+          "size": 264644,
+          "sha256": "5600861182432895772a030154484d9a88c2156c26ceb5e931e678266c9372d9"
+        },
+        {
+          "path": "speech-mono-24.wav",
+          "size": 264644,
+          "sha256": "95d3bb03311e4a65ea967fcf92b90360fb453e5180f623b2af100100cefdb586"
+        }
+      ]
+    },
+    {
+      "name": "media-meta",
+      "kind": "generated",
+      "generator": "media_meta",
+      "params": {
+        "png": {
+          "seed": 613,
+          "width": 256,
+          "height": 192,
+          "text_bytes": 280000,
+          "ztext_bytes": 140000
+        },
+        "tiff": {
+          "seed": 614,
+          "width": 320,
+          "height": 240,
+          "maker_note_bytes": 180000,
+          "comment_bytes": 90000
+        },
+        "wav": {
+          "seed": 615,
+          "seconds": 2.0
+        }
+      },
+      "files": [
+        {
+          "path": "exif-image.tif",
+          "size": 500812,
+          "sha256": "09d64bdb3bac74468a53e81fe35f675c507dca3b32e62db01b4974ea23eaaabb"
+        },
+        {
+          "path": "info-music.wav",
+          "size": 88410,
+          "sha256": "5e370c8a3263570609be32269c082f44e94eec14cb3aedc817489dd9fc3bfff6"
+        },
+        {
+          "path": "text-chunks.png",
+          "size": 447924,
+          "sha256": "dab6fadbd87f7e68c22679ca478ef7a888267dc49112dfc81950eae4d6f31d46"
+        }
+      ]
+    },
+    {
+      "name": "media-mixed",
+      "kind": "generated",
+      "generator": "media_mixed",
+      "params": {
+        "seed": 616,
+        "text_bytes": 2097152,
+        "json_bytes": 131072,
+        "random_bytes": 2621440,
+        "zip_text_bytes": 2097152,
+        "zip_random_bytes": 524288,
+        "raster": {
+          "seed": 617,
+          "photo_width": 512,
+          "photo_height": 384,
+          "screenshot_width": 320,
+          "screenshot_height": 240,
+          "palette_width": 256,
+          "palette_height": 256,
+          "gray16_width": 256,
+          "gray16_height": 256
+        },
+        "pcm": {
+          "seed": 618,
+          "music_rate": 44100,
+          "speech_rate": 22050,
+          "music_seconds": 3.0,
+          "silence_seconds": 1.0,
+          "speech_seconds": 2.0,
+          "music8_seconds": 2.0,
+          "speech24_seconds": 1.0,
+          "music24_seconds": 1.0
+        }
+      },
+      "files": [
+        {
+          "path": "compressed/archive.zip",
+          "size": 1034463,
+          "sha256": "b1b38edd5eee772d4c8157fdcec40785184d9c0e17eb2a4f7154757fa9236dd2"
+        },
+        {
+          "path": "compressed/random.bin",
+          "size": 2621440,
+          "sha256": "c910213316e6106f3e4290cb4fda30979959afd6d480601b145529da4e022655"
+        },
+        {
+          "path": "pcm/music-mono-8.wav",
+          "size": 44146,
+          "sha256": "a7efc239098df2e5691eb7b33cfde909748ccaefd95c5cccc92f86b89c04fc64"
+        },
+        {
+          "path": "pcm/music-stereo-16.wav",
+          "size": 529244,
+          "sha256": "df093369c5555ff5b883775f3e4b4334bbc362ddc7a4a44b507d8a85a93f4c6a"
+        },
+        {
+          "path": "pcm/music-stereo-24.wav",
+          "size": 264644,
+          "sha256": "7dc855c6d6c8674405cba949e452e0a52d1d3620e4da7ba4400d7e6dfe5faa8b"
+        },
+        {
+          "path": "pcm/silence-stereo-16.wav",
+          "size": 176444,
+          "sha256": "4057d79667b576cff0a0c2a32dc8c1eb80c2cdedf9b52d1de53d37c02b2e647c"
+        },
+        {
+          "path": "pcm/speech-mono-16.wav",
+          "size": 88244,
+          "sha256": "b1c3d7efdee04344249df20e5bdb3a86db70ae3e3056b5e8188bcc4820051805"
+        },
+        {
+          "path": "pcm/speech-mono-24.wav",
+          "size": 66194,
+          "sha256": "5899bc9556f55e7b1b73d1d1f3a9aafb2d054f75b1f3d42ba88c077fc3ae8612"
+        },
+        {
+          "path": "raster/gray16.raw",
+          "size": 131072,
+          "sha256": "3451ca7c25b835e2541a9b1ad5c79e2be368746c67e14c9c587383c7fc2e4964"
+        },
+        {
+          "path": "raster/palette-idx.raw",
+          "size": 65536,
+          "sha256": "fbfd83587f10c3ea6e574eb8749aa6ba63a29a22a442547551bf2d8d7a792fdb"
+        },
+        {
+          "path": "raster/photo-rgb.raw",
+          "size": 589824,
+          "sha256": "e9bebd815180d0d5ccbb8fe8e41c7ab036325da6ae4962899ec7ab3c6236ea71"
+        },
+        {
+          "path": "raster/screenshot-rgb.raw",
+          "size": 230400,
+          "sha256": "d480fe4e44c02c6fa77a72ece6d5b0a8d531880cfa4c15d99fbedbe7c10bcd21"
+        },
+        {
+          "path": "text/notes.md",
+          "size": 2098358,
+          "sha256": "4877c5a94ba8f90dcba60eec74199dd54aed742730ffc5c3396bb8c825f256c3"
+        },
+        {
+          "path": "text/records.json",
+          "size": 131391,
+          "sha256": "9b75780bffd4fcd5b5f2fc9e270e4278c7d752dfca3c2afdfa2c27345d5cb8bc"
         }
       ]
     }

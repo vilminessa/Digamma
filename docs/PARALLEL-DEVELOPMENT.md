@@ -33,10 +33,15 @@ normative format rules stay in [FORMAT.md](FORMAT.md), [DGLZ.md](DGLZ.md) and
 - **Contested files change only through an agreed PR.** Anything outside your
   zone - and everything in §4 - is changed by an explicit, reviewed pull
   request, never by a drive-by edit inside an unrelated PR.
-- **The wire format is frozen.** Compressed bytes must stay byte-identical for
-  the same codec id and parameters on every backend and platform. No
-  optimisation, on either branch, may change the output of an existing codec
-  id/version.
+- **The wire format is frozen.** The payload layout, the 24-byte params, the
+  frame format and the golden vectors are format: a decoder must keep decoding
+  every payload ever written, and decoding must be deterministic - the same
+  payload yields the same bytes on every backend and platform. This does NOT
+  freeze the encoder's output: optimisation and ratio work deliberately change
+  what the encoder emits (that is a new payload in the same format), which is
+  the whole point of zone B. What no branch may do is change the meaning of an
+  existing codec id/version - no field reordering, no new required bits - 
+  without an ADR and a new codec id or params version.
 
 ## 2. Zone A: CUDA-first (this machine)
 
@@ -124,7 +129,7 @@ is frozen again.
 
 ## 6. Current baseline
 
-At the time of writing, `origin/master` is `ee4065b`. Both branches start from
+At the time of writing, `origin/master` is `a2a12da`. Both branches start from
 it. The hash drifts with every merge: re-check it (`git rev-parse origin/master`)
 when merging - this document does not track later commits.
 

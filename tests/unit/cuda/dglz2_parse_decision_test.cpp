@@ -15,6 +15,7 @@
 #include "dglz2_test_support.hpp"
 #include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/detail/dglz2/parser.hpp"
 #include "digamma/cuda/dglz2_backend.hpp"
 #include "digamma/cuda/lz_parse.hpp"
@@ -74,9 +75,9 @@ std::vector<std::size_t> sizes_for(std::size_t corpus_size) {
     return sizes;
 }
 
-digamma::cuda::ParseParams to_params(const ParseOptions& options) {
+digamma::cuda::ParseParams to_params(const ParseOptions& options, std::size_t size) {
     digamma::cuda::ParseParams params;
-    params.hash_bits = options.match_finder.hash_bits;
+    params.hash_bits = digamma::codec::dglz2::hash_bits_for_size(size);
     params.max_chain = options.match_finder.max_chain;
     params.nice_len = options.match_finder.nice_len;
     params.lazy = options.match_finder.lazy;
@@ -173,7 +174,7 @@ TEST(cuda_dglz2_decide_matches_cpu) {
             const std::span<const std::byte> data(corpus.data.data(), size);
             for (const ParseOptions& options : option_matrix()) {
                 const std::vector<Token> expected = digamma::codec::dglz2::parse(data, options);
-                const digamma::cuda::ParseBlock block{data, to_params(options)};
+                const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
                 auto actual = digamma::cuda::lz_decide_blocks(
                     std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
                 if (!actual.ok()) {
@@ -217,7 +218,7 @@ TEST(cuda_dglz2_decide_adversarial) {
     for (const std::vector<std::byte>& data : adversarial_inputs()) {
         for (const ParseOptions& options : options_list) {
             const std::vector<Token> expected = digamma::codec::dglz2::parse(data, options);
-            const digamma::cuda::ParseBlock block{data, to_params(options)};
+            const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
             auto actual = digamma::cuda::lz_decide_blocks(
                 std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
             REQUIRE(actual.ok());
@@ -257,7 +258,8 @@ TEST(cuda_dglz2_decide_batches_blocks) {
     std::vector<digamma::cuda::ParseBlock> blocks;
     std::vector<std::vector<Token>> expected;
     for (std::size_t index = 0; index < datas.size(); ++index) {
-        blocks.push_back(digamma::cuda::ParseBlock{datas[index], to_params(options[index])});
+        blocks.push_back(
+            digamma::cuda::ParseBlock{datas[index], to_params(options[index], datas[index].size())});
         expected.push_back(digamma::codec::dglz2::parse(datas[index], options[index]));
     }
     auto actual = digamma::cuda::lz_decide_blocks(blocks, stream.value());
@@ -364,7 +366,7 @@ TEST(cuda_dglz2_decide_throughput) {
     // match finder test), which is quadratic and minutes at 4 MiB.
     const auto measure = [&](const char* label, std::span<const std::byte> data,
                              bool with_oracle) {
-        const digamma::cuda::ParseBlock block{data, to_params(options)};
+        const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
         digamma::cuda::ParseTiming timing;
         auto decided = digamma::cuda::lz_decide_blocks(
             std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value(), &timing);

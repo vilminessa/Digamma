@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cuda_util.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/cuda/lz_parse.hpp"
 
 namespace digamma::cuda {
@@ -48,20 +49,18 @@ public:
     [[nodiscard]] ParseOutcome parse(const ParseJob& job,
                                      std::vector<Token>& tokens) override {
         ++metrics_.calls;
+        const std::uint32_t hash_bits = codec::dglz2::hash_bits_for_size(job.data.size());
         if (job.data.empty() ||
-            job.data.size() > std::numeric_limits<std::uint32_t>::max() - 2 ||
-            job.options.match_finder.hash_bits == 0 ||
-            job.options.match_finder.hash_bits > 31) {
+            job.data.size() > std::numeric_limits<std::uint32_t>::max() - 2) {
             return {BackendError::kOk, Status::kInvalid};
         }
-        if (!budget_allows(parse_estimate(job.data.size(),
-                                         job.options.match_finder.hash_bits))) {
+        if (!budget_allows(parse_estimate(job.data.size(), hash_bits))) {
             return {BackendError::kDeclined, Status::kOk};
         }
 
         const DeviceGuard guard(device_);
         ParseParams params;
-        params.hash_bits = job.options.match_finder.hash_bits;
+        params.hash_bits = hash_bits;
         params.max_chain = job.options.match_finder.max_chain;
         params.nice_len = job.options.match_finder.nice_len;
         params.lazy = job.options.match_finder.lazy;
@@ -87,7 +86,7 @@ public:
             out.position = token.position;
             out.length = token.length;
             out.distance = token.distance;
-            out.rep_index = token.rep_index;
+            out.rep_index = static_cast<std::int8_t>(token.rep_index);
             tokens.push_back(out);
         }
         metrics_.bytes += job.data.size();

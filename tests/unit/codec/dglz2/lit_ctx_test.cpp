@@ -75,8 +75,12 @@ TEST(lit_rans_hand_computed_vector) {
                digamma::codec::rans::Status::kOk);
 
     const std::array<std::byte, 2> symbols{std::byte{'a'}, std::byte{'b'}};
+    std::array<digamma::codec::rans::EncodeModel, digamma::codec::dglz2::kMaxContexts>
+        encode_models{};
+    REQUIRE_EQ(digamma::codec::rans::build_encode_model(model.tables[0], params, encode_models[0]),
+               digamma::codec::rans::Status::kOk);
     EncoderOutput encoded;
-    REQUIRE_EQ(encode_lit(symbols, model, params, 1, encoded), Status::kOk);
+    REQUIRE_EQ(encode_lit(symbols, model, encode_models, params, 1, encoded), Status::kOk);
     REQUIRE_EQ(encoded.state.size(), std::size_t{1});
     REQUIRE_EQ(encoded.state[0], std::uint32_t{10});
     REQUIRE(encoded.regions[0].empty());
@@ -118,8 +122,12 @@ TEST(lit_rans_hand_computed_renormalisation) {
                digamma::codec::rans::Status::kOk);
 
     const std::vector<std::byte> symbols(10, std::byte{'b'});
+    std::array<digamma::codec::rans::EncodeModel, digamma::codec::dglz2::kMaxContexts>
+        encode_models{};
+    REQUIRE_EQ(digamma::codec::rans::build_encode_model(model.tables[0], params, encode_models[0]),
+               digamma::codec::rans::Status::kOk);
     EncoderOutput encoded;
-    REQUIRE_EQ(encode_lit(symbols, model, params, 1, encoded), Status::kOk);
+    REQUIRE_EQ(encode_lit(symbols, model, encode_models, params, 1, encoded), Status::kOk);
     REQUIRE_EQ(encoded.state.size(), std::size_t{1});
     REQUIRE_EQ(encoded.state[0], std::uint32_t{15});
     REQUIRE_EQ(encoded.regions[0], std::vector<std::byte>{std::byte{0x7F}});

@@ -57,9 +57,9 @@ metadata needed to decode it. For every block keep:
 
 | field | type | notes |
 | --- | --- | --- |
-| codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2 (`kCodecStore`, `kCodecDglz`, `kCodecDglz2` in `digamma/codec/dglz.hpp`) |
+| codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` media wrapper (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`) |
 | uncompressed size | `std::uint32_t` | required by the block entry points, `push_block` and the batch decoder (the streaming `push` takes it from the payload prefix) |
-| codec params | 24 bytes | `dglz::CodecParams` or `dglz2::CodecParams`, serialised with `encode_params` |
+| codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 v2 block), serialised with `encode_params` |
 
 The 24-byte parameter block is **not** inside the payload. It belongs in your
 container's codec table (in `.v6` that is the codec table inside the TOC chunk;
@@ -84,6 +84,9 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
   `ok`, `failed` and the `std::error_code` bridge.
 - `digamma/codec/dglz/dglz.hpp`, `dglz/params.hpp` - DGLZ v1.
 - `digamma/codec/dglz2/dglz2.hpp`, `dglz2/params.hpp` - DGLZ2.
+- `digamma/codec/media/media.hpp` - the media wrapper codec (`0x12`,
+  `docs/MEDIA.md`): `Params`, `Config`, `compress`, `decompress`,
+  `params_of`, `encode_params`/`decode_params`.
 - A dispatcher by codec id: `compress`, `decompress`, `compress_into`,
   `decompress_into`, `find_codec`, `codec_name`, and
   `DIGAMMA_CODEC_API_VERSION` (currently 1).
@@ -92,8 +95,8 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
   `BatchBlock`, `BatchItemResult`, `BatchDecoder`, `decode_batch` (see
   "Streaming and batch" below).
 
-The C++ namespace is `digamma::codec` (with `dglz`, `dglz2`, `rans` and `lz`
-sub-namespaces). Each codec has two call shapes:
+The C++ namespace is `digamma::codec` (with `dglz`, `dglz2`, `media`, `rans`
+and `lz` sub-namespaces). Each codec has two call shapes:
 
 - `Result compress(std::span<const std::byte> data, const Config& config = {})`
   and `Result decompress(std::span<const std::byte> payload, std::uint32_t
@@ -107,6 +110,11 @@ sub-namespaces). Each codec has two call shapes:
   `out`; `compress_into` compresses once and, when `out` is too small, reports
   the required size in `written` (the call is stateless, so a retry compresses
   again).
+
+The media wrapper has only the `Result` shape (`media::compress`,
+`media::decompress`): it has no `*_into` entry points, because its payload is a
+variable-length envelope assembled from the inner streams rather than one
+in-place reconstruction.
 
 `Config` holds the tuning knobs (`max` preset, `lanes`, `segment_shift`,
 `max_window`, `max_block_size`, and for DGLZ2 `rep`, `lit_ctx_bits`,
