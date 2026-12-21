@@ -249,6 +249,35 @@ TEST(rans_decode_rejects_truncated_payload) {
                Status::kTruncated);
 }
 
+TEST(rans_decode_rejects_truncated_payload_unrolled_lanes) {
+    // lanes == kDefaultLanes takes the fully unrolled decode_lanes<8> path;
+    // the truncated test above only exercises the generic one-lane loop. Drop
+    // the last payload byte of the last non-empty lane: the decoder must ask
+    // for it back inside a decode group and report kTruncated.
+    // Only symbols of v2_table: 'banana' six times.
+    const std::vector<std::byte> symbols =
+        rans_test::bytes_of("bananabananabananabananabananabanana");
+    EncoderOutput encoded;
+    REQUIRE_EQ(encode(symbols, v2_table(), kDefaultParams, 8, encoded), Status::kOk);
+    const auto lut = rans_test::lut_of(v2_table(), kScale);
+
+    std::vector<std::uint32_t> lane_len = rans_test::lane_lengths(encoded);
+    std::vector<std::byte> payload = rans_test::concat_regions(encoded);
+    REQUIRE(!payload.empty());
+    payload.pop_back();
+    std::size_t victim = lane_len.size();
+    while (victim > 0 && lane_len[victim - 1] == 0) {
+        --victim;
+    }
+    REQUIRE(victim > 0);
+    --lane_len[victim - 1];
+
+    std::vector<std::byte> out;
+    REQUIRE_EQ(decode(encoded.state, lane_len, payload, static_cast<std::uint32_t>(symbols.size()),
+                      symbols.size(), lut, kDefaultParams, 8, out),
+               Status::kTruncated);
+}
+
 TEST(rans_decode_rejects_corrupt_state) {
     const auto table = rans_test::table_of({{'a', 4096}});
     EncoderOutput encoded;
