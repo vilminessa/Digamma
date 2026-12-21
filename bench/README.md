@@ -21,9 +21,12 @@ bench/
   timer.py              QPC-backed wall timer, spawn-overhead measurement
   memwatch.py           peak RSS via PSAPI (Windows)
   stats.py              median, p10/p90, MAD, bootstrap CI, A/A noise, MDE
+  perf_gate.py          performance gate (A/A, interleaved A/B, ratio gate)
+  PERF-PROTOCOL.md      environment, A/B, A/A, MDE and acceptance rules
+  codec_bench.cpp       codec micro-benchmarks (Release-only CMake target)
   results.py            raw/summary CSV, meta JSON, run lock
   report.py             report.md and Pareto table
-  stats_selftest.py     synthetic-data self-test of stats.py
+  stats_selftest.py     synthetic-data self-test of stats.py and perf_gate.py
   corpus/               generated corpora (gitignored)
   results/              benchmark output (gitignored)
   tmp/                  per-trial scratch space (gitignored)

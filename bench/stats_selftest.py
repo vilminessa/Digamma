@@ -12,6 +12,7 @@ from __future__ import annotations
 import random
 import sys
 
+import perf_gate
 import stats
 
 
@@ -87,6 +88,66 @@ def test_mde_scales_with_noise() -> None:
     print("ok: MDE grows with noise")
 
 
+def make_case(name: str, samples: list[float]) -> dict:
+    return {"name": name, "samples_ns": samples}
+
+
+def test_perf_gate_aa_no_false_positive() -> None:
+    baseline = {"cpu": make_case("c", [100.0, 101.0, 99.0, 100.5, 100.2, 99.8, 100.1])}
+    candidate = {"cpu": make_case("c", [100.3, 99.7, 100.4, 100.1, 99.9, 100.2, 100.0])}
+    verdict = perf_gate.evaluate_unpaired(baseline, candidate)
+    assert not verdict["blocked"] and verdict["ok"], verdict
+    control = perf_gate.evaluate_aa(baseline, candidate)
+    assert control["ok"], control
+    print("ok: perf gate A/A does not flag a regression")
+
+
+def test_perf_gate_catches_regression() -> None:
+    baseline = {"cpu": make_case("c", [100.0, 100.5, 99.5, 100.2, 99.8, 100.1, 100.0])}
+    candidate = {"cpu": make_case("c", [130.0, 129.5, 130.5, 130.2, 129.8, 130.1, 130.0])}
+    verdict = perf_gate.evaluate_unpaired(baseline, candidate)
+    assert verdict["blocked"] and not verdict["ok"], verdict
+    print("ok: perf gate blocks a 30% regression")
+
+
+def test_perf_gate_accepts_real_gain() -> None:
+    baseline = {"cpu": make_case("c", [100.0, 100.5, 99.5, 100.2, 99.8, 100.1, 100.0])}
+    candidate = {"cpu": make_case("c", [90.0, 90.5, 89.5, 90.2, 89.8, 90.1, 90.0])}
+    verdict = perf_gate.evaluate_unpaired(baseline, candidate, require_gain=True)
+    assert verdict["ok"] and verdict["accepted"], verdict
+    assert all(row["mde"] <= 0.015 for row in verdict["rows"]), verdict
+    print("ok: perf gate accepts a 10% gain at MDE <= 1.5%")
+
+
+def test_perf_gate_paired_regression() -> None:
+    rounds_a = [{"c": 100.0 + (index % 3) * 0.5} for index in range(10)]
+    rounds_b = [{"c": 130.0 + (index % 3) * 0.5} for index in range(10)]
+    verdict = perf_gate.evaluate_paired(rounds_a, rounds_b)
+    assert verdict["blocked"] and not verdict["ok"], verdict
+    # A/A: the same series on both sides stays below its own MDE.
+    control = perf_gate.evaluate_paired(rounds_a, rounds_a)
+    assert control["ok"] and not control["aa_failed"], control
+    print("ok: paired perf gate blocks a regression and keeps A/A quiet")
+
+
+def test_perf_gate_ratio() -> None:
+    log = "\n".join(
+        [
+            "[ratio] corpus        v1 max    v2 max   v2 auto  auto gain",
+            "[ratio] good_1m        100000     99900     99800      0.2%",
+            "[ratio] bad_1m         100000    100200    100200      0.1%",
+        ]
+    )
+    rows = perf_gate.parse_ratio_log(log)
+    assert len(rows) == 2, rows
+    verdict = perf_gate.evaluate_ratio(rows)
+    assert not verdict["ok"] and verdict["failed"] == ["bad_1m"], verdict
+    # The forced-max preset is only checked on request; aggregate compares sums.
+    assert perf_gate.evaluate_ratio(rows, check_max=True)["failed"] == ["bad_1m"]
+    assert perf_gate.evaluate_ratio(rows, aggregate=True)["ok"]
+    print("ok: ratio gate passes a 0.1% win and blocks a 0.2% loss")
+
+
 def main() -> int:
     tests = [
         test_known_median,
@@ -95,6 +156,11 @@ def main() -> int:
         test_real_regression_detected,
         test_mad_outlier,
         test_mde_scales_with_noise,
+        test_perf_gate_aa_no_false_positive,
+        test_perf_gate_catches_regression,
+        test_perf_gate_accepts_real_gain,
+        test_perf_gate_paired_regression,
+        test_perf_gate_ratio,
     ]
     failed = 0
     for test in tests:
