@@ -19,8 +19,9 @@ namespace {
 
 }  // namespace
 
-Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, const rans::CoderParams& params,
-                  std::uint32_t lanes, rans::EncoderOutput& out) {
+Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
+                  const std::array<rans::EncodeModel, kMaxContexts>& encode_models,
+                  const rans::CoderParams& params, std::uint32_t lanes, rans::EncoderOutput& out) {
     if (!params.valid()) {
         return Status::kInvalid;
     }
@@ -31,47 +32,57 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model, con
     out.state.assign(lanes, params.lower_bound);
     out.regions.assign(lanes, {});
 
-    const std::uint64_t renorm_base = static_cast<std::uint64_t>(params.lower_bound >> params.scale_bits) << 8;
-    // Cached multiply-shift reciprocals: magic = floor(2^32 / freq), so the
-    // quotient is at most one too small (state < 2^31, freq <= 4096) and one
-    // correction step makes it exact. The 64-bit product never overflows:
-    // state * magic < 2^31 * 2^32 = 2^63. Zero means "not computed yet".
-    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> magics{};
-    for (std::size_t index = symbols.size(); index-- > 0;) {
-        const std::size_t lane = index % lanes;
-        const std::uint8_t symbol = symbol_at(symbols, index);
-        const std::uint8_t context =
-            index == 0 ? std::uint8_t{0} : context_of(symbol_at(symbols, index - 1), model.ctx_bits);
-        if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
-            return Status::kInvalid;
-        }
-        const rans::FrequencyTable& table = model.tables[context];
-        const std::uint32_t freq = table.freq[symbol];
-        const std::uint32_t cum = table.cum[symbol];
-        if (freq == 0) {
-            return Status::kInvalid;
-        }
-
-        std::uint32_t state = out.state[lane];
-        const std::uint64_t limit = renorm_base * freq;
-        while (static_cast<std::uint64_t>(state) >= limit) {
-            out.regions[lane].push_back(static_cast<std::byte>(state & 0xFFu));
-            state >>= 8;
-        }
-        std::uint64_t& magic = magics[context][symbol];
-        if (magic == 0) {
-            magic = (1ull << 32) / freq;
-        }
-        const std::uint32_t quotient =
-            static_cast<std::uint32_t>((static_cast<std::uint64_t>(state) * magic) >> 32);
-        const std::uint32_t remainder = state - quotient * freq;
-        const std::uint32_t corrected = remainder >= freq ? quotient + 1 : quotient;
-        const std::uint32_t true_remainder = remainder >= freq ? remainder - freq : remainder;
-        state = corrected * params.scale + true_remainder + cum;
-        out.state[lane] = state;
+    // Two renormalisation bytes per symbol per lane is the worst case for
+    // scale_bits <= 12; regions are trimmed after the loop.
+    const std::size_t count = symbols.size();
+    std::array<std::byte*, rans::kMaxLanes> cursor{};
+    for (std::uint32_t index = 0; index < lanes; ++index) {
+        const std::size_t lane_symbols = count / lanes + ((count % lanes) > index ? 1 : 0);
+        out.regions[index].resize(lane_symbols * 2);
+        cursor[index] = out.regions[index].empty() ? nullptr : out.regions[index].data();
     }
 
-    for (std::vector<std::byte>& region : out.regions) {
+    if (count != 0) {
+        std::size_t lane = (count - 1) % lanes;
+        for (std::size_t index = count; index-- > 0;) {
+            const std::uint8_t symbol = symbol_at(symbols, index);
+            const std::uint8_t context = index == 0
+                                             ? std::uint8_t{0}
+                                             : context_of(symbol_at(symbols, index - 1), model.ctx_bits);
+            if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
+                return Status::kInvalid;
+            }
+            const rans::EncodeModel& encode_model = encode_models[context];
+            const std::uint64_t limit = encode_model.limits[symbol];
+            if (limit == 0) {
+                return Status::kInvalid;  // zero frequency
+            }
+
+            std::uint32_t state = out.state[lane];
+            if (static_cast<std::uint64_t>(state) >= limit) {
+                *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
+                state >>= 8;
+                if (static_cast<std::uint64_t>(state) >= limit) {
+                    *cursor[lane]++ = static_cast<std::byte>(state & 0xFFu);
+                    state >>= 8;
+                }
+            }
+            const rans::Division division = rans::divide(state, encode_model.reciprocals[symbol]);
+            state = division.quotient * encode_model.scale + division.remainder +
+                    encode_model.cum[symbol];
+            out.state[lane] = state;
+
+            lane = lane == 0 ? lanes - 1 : lane - 1;
+        }
+    }
+
+    for (std::uint32_t index = 0; index < lanes; ++index) {
+        std::vector<std::byte>& region = out.regions[index];
+        // cursor is null only for a lane that never allocated (and got no
+        // symbols); subtracting two null pointers would be undefined.
+        const std::size_t written =
+            cursor[index] == nullptr ? 0 : static_cast<std::size_t>(cursor[index] - region.data());
+        region.resize(written);
         std::reverse(region.begin(), region.end());
     }
     return Status::kOk;
