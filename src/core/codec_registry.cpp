@@ -103,7 +103,7 @@ Status dglz_encode_params(std::vector<std::byte>& out) {
 // --- DGLZ2 (0x11) ----------------------------------------------------------
 
 Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
-                        std::span<const std::byte> params, const CodecContext& /*context*/,
+                        std::span<const std::byte> params, const CodecContext& context,
                         std::vector<std::byte>& out) {
     if (params.empty()) {
         return codec_status(codec::Status::kInvalid, "DGLZ2 parameters are required");
@@ -113,11 +113,13 @@ Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncomp
     if (parsed_status != codec::Status::kOk) {
         return codec_status(parsed_status, "DGLZ2 parameters");
     }
-    codec::dglz2::Result result = codec::dglz2::decompress(payload, uncompressed_size, parsed);
-    if (!result.ok()) {
-        return codec_status(result.status, "DGLZ2 decompression");
+    out.resize(uncompressed_size);
+    const codec::Status status =
+        codec::dglz2::decompress_into(payload, out, parsed, codec::dglz2::kMaxBlockSize,
+                                     context.dglz2_backend);
+    if (status != codec::Status::kOk) {
+        return codec_status(status, "DGLZ2 decompression");
     }
-    out = std::move(result.bytes);
     return {};
 }
 

@@ -125,6 +125,14 @@ struct TestReport {
     std::uint64_t rans_kernel_ns = 0;
     std::uint64_t rans_d2h_ns = 0;
     std::string rans_backend;  // RansBackend::name()
+    // DGLZ2 block backend counters (BlockBackend::take_metrics()). The CPU
+    // backend reports its blocks too; a GPU adapter counts the blocks that ran
+    // on the device.
+    std::uint64_t dglz2_accelerated_blocks = 0;
+    std::uint64_t dglz2_raw_bytes = 0;
+    std::string dglz2_backend;  // BlockBackend::name()
+    // Resolved VRAM budget of the operation (0 when running on the CPU).
+    std::uint64_t vram_budget_bytes = 0;
 };
 
 // Decompresses every block and verifies its checksum (verification level `t`:

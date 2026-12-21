@@ -20,6 +20,7 @@ set(DIGAMMA_CLI_TEST_CASES
     json_documents
     utf8_names
     not_implemented
+    gpu_resources
 )
 
 foreach(case IN LISTS DIGAMMA_CLI_TEST_CASES)

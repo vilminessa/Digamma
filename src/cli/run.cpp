@@ -374,6 +374,15 @@ void write_test_json(std::ostream& out, std::string_view archive, const core::Te
     writer.key("blocks_unverified").value(report.blocks_unverified);
     writer.key("bytes_checked").value(report.bytes_checked);
     writer.key("checksums_complete").value(report.checksums_complete);
+    // Entropy backend counters: a GPU run is visible here (backend name and
+    // accelerated work), so a silent CPU fallback cannot look accelerated.
+    writer.key("entropy").begin_object();
+    writer.key("rans_backend").value(report.rans_backend);
+    writer.key("rans_accelerated_calls").value(report.rans_accelerated_calls);
+    writer.key("dglz2_backend").value(report.dglz2_backend);
+    writer.key("dglz2_accelerated_blocks").value(report.dglz2_accelerated_blocks);
+    writer.key("vram_budget_bytes").value(report.vram_budget_bytes);
+    writer.end_object();
     writer.end_object();
     out << writer.str() << '\n';
 }
@@ -750,6 +759,15 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
                             << " not verified (unsupported checksum algorithm)";
             }
             session.err << '\n';
+            // Only when an accelerator was actually used: the default CPU
+            // output stays unchanged.
+            if (report.rans_backend == "cuda" || report.dglz2_backend == "cuda") {
+                session.err << "entropy: rans " << report.rans_backend << " ("
+                            << report.rans_accelerated_calls << " call(s)), dglz2 "
+                            << report.dglz2_backend << " (" << report.dglz2_accelerated_blocks
+                            << " accelerated block(s)), vram budget "
+                            << format_bytes(report.vram_budget_bytes) << '\n';
+            }
         }
         if (!report.checksums_complete && !result.status().message().empty()) {
             print_warning(session.err, result.status().message());

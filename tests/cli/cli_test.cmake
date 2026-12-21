@@ -304,6 +304,46 @@ elseif(CASE STREQUAL "not_implemented")
     run_dgm(2 d archive.v6)
     expect_contains("${last_err}" "not implemented")
 
+elseif(CASE STREQUAL "gpu_resources")
+    file(WRITE "${work}/a.txt" "alpha beta gamma\n")
+    run_dgm(0 a archive.v6 a.txt)
+
+    # The requested selection is echoed by `dgm i` (no device needed).
+    run_dgm(0 i --device=0)
+    expect_contains("${last_out}" "device gpu:0")
+    run_dgm(0 i --device=cpu)
+    expect_contains("${last_out}" "device cpu")
+    run_dgm(0 i --gpu-max-memory=64M --no-cpu-fallback)
+    expect_contains("${last_out}" "vram-limit 64.0 MiB")
+    expect_contains("${last_out}" "cpu-fallback no")
+
+    # An explicit device that does not exist is an error (independent of the
+    # hardware: the index is out of range even with a GPU).
+    run_dgm(2 t archive.v6 --device=1000)
+
+    # No GPU visible and no fallback allowed: the operation fails. The
+    # environment variable is read by the driver at process start, so a
+    # subprocess is needed.
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env CUDA_VISIBLE_DEVICES=-1
+                "${DGM}" t archive.v6 --no-cpu-fallback
+        WORKING_DIRECTORY "${work}"
+        RESULT_VARIABLE code
+        OUTPUT_VARIABLE out
+        ERROR_VARIABLE err)
+    if(NOT code EQUAL 2)
+        fail("dgm t --no-cpu-fallback without a device exited with ${code}, expected 2\nstdout: ${out}\nstderr: ${err}")
+    endif()
+
+    # A tiny --gpu-max-memory keeps decoding correct (fallback or partial
+    # acceleration); auto selection, so a no-device machine runs it on the CPU.
+    run_dgm(0 t archive.v6 --gpu-max-memory=1)
+    expect_contains("${last_err}" "Checked 1 block")
+
+    # Default behaviour without --device stays on the CPU.
+    run_dgm(0 t archive.v6)
+    expect_contains("${last_err}" "Checked 1 block")
+
 else()
     message(FATAL_ERROR "unknown CLI test case '${CASE}'")
 endif()

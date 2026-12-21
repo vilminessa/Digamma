@@ -23,6 +23,10 @@ namespace digamma::codec::dglz {
 class RansBackend;  // include/digamma/codec/dglz/backend.hpp
 }
 
+namespace digamma::codec::dglz2 {
+class BlockBackend;  // include/digamma/codec/dglz2/backend.hpp
+}
+
 namespace digamma::core::detail {
 
 // One parameter set from the TOC codec table.
@@ -43,9 +47,12 @@ public:
 
 // Resource context handed to the codec adapters. `rans_backend` (not owned)
 // lets the DGLZ decoder offload the rANS entropy stage to an accelerator;
-// nullptr keeps the CPU path. The owner must outlive every decode call.
+// `dglz2_backend` does the same for the whole DGLZ2 block decode (entropy plus
+// LZ reconstruction). nullptr keeps the CPU path. The owner must outlive every
+// decode call.
 struct CodecContext {
     codec::dglz::RansBackend* rans_backend = nullptr;
+    codec::dglz2::BlockBackend* dglz2_backend = nullptr;
 };
 
 // Decompresses one payload into `out`. `params` is the codec table entry, or
