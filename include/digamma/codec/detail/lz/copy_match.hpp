@@ -33,7 +33,10 @@
 #include <cstring>
 
 #if defined(__SSE__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
-#include <xmmintrin.h>
+#include <xmmintrin.h>  // _mm_prefetch
+#endif
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>  // _mm_loadu_si128
 #endif
 
 namespace digamma::codec::lz {
@@ -61,12 +64,18 @@ inline void store_u64(std::byte* dst, uint64_t value) noexcept {
 }
 
 // Two independent 8-byte moves instead of an overlapping 16-byte memcpy
-// (which would be undefined for distance < 16).
+// (which would be undefined for distance < 16). SSE2, guaranteed on x64,
+// moves the pair in one load and one store.
 inline void copy_16(std::byte* dst, const std::byte* src) noexcept {
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    const __m128i value = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), value);
+#else
     const uint64_t low = load_u64(src);
     const uint64_t high = load_u64(src + 8);
     store_u64(dst, low);
     store_u64(dst + 8, high);
+#endif
 }
 
 // The `distance`-byte period before dst, repeated to fill a u64. Byte i of the
