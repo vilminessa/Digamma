@@ -15,10 +15,12 @@
 
 #include <cuda_runtime.h>
 
+#include "cuda_error.hpp"
 #include "digamma/codec/dglz/backend.hpp"
-#include "digamma/codec/lz/streams.hpp"
+#include "digamma/codec/detail/lz/streams.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/codec.hpp"
-#include "digamma/codec/rans/serialize.hpp"
 #include "digamma/cuda/rans.hpp"
 
 namespace digamma::cuda {
@@ -79,6 +81,13 @@ private:
     bool active_ = false;
 };
 
+// Only a real allocation failure is an OOM; everything else (no device, bad
+// driver, launch failure) is a device error.
+[[nodiscard]] RansBackendError to_backend_error(core::ResourceError error) noexcept {
+    return error == core::ResourceError::kOutOfMemory ? RansBackendError::kOutOfMemory
+                                                      : RansBackendError::kDeviceError;
+}
+
 }  // namespace
 
 struct CudaRansBackend::Impl {
@@ -86,7 +95,7 @@ struct CudaRansBackend::Impl {
 
     RansWorkspace workspace;  // persistent device and pinned staging
     Stream stream;            // owned, created once
-    std::uint64_t vram_budget = 0;
+    std::uint64_t vram_budget = kUnlimitedVramBytes;
     int device = -1;
     RansBackendError init_error = RansBackendError::kOk;
     RansBackendMetrics metrics{};
@@ -110,22 +119,29 @@ CudaRansBackend::CudaRansBackend(std::uint64_t vram_budget_bytes, int device_ind
     }
 
     // Initialise the primary context and the allocator before the first job.
+    // Only a real allocation failure is an OOM; no device or a missing driver
+    // is a device error (to_resource_error tells them apart).
     void* probe = nullptr;
-    if (cudaMalloc(&probe, 1) != cudaSuccess) {
-        impl_->init_error = RansBackendError::kOutOfMemory;
+    if (const cudaError_t status = cudaMalloc(&probe, 1); status != cudaSuccess) {
+        impl_->init_error = to_backend_error(detail::to_resource_error(status));
         return;
     }
     cudaFree(probe);
 
     auto stream = Stream::create();
     if (!stream) {
-        impl_->init_error = RansBackendError::kDeviceError;
+        impl_->init_error = to_backend_error(stream.error());
         return;
     }
     impl_->stream = std::move(stream).value();
 
     // Warm the decode kernel up with a one-byte frame produced by the CPU
-    // encoder, so the first real job does not pay the module load.
+    // encoder, so the first real job does not pay the module load. A zero
+    // budget means no VRAM is available: every job is declined, so there is
+    // nothing worth warming up (and no allocation to spend on it).
+    if (impl_->vram_budget == 0) {
+        return;
+    }
     codec::rans::FrequencyTable table{};
     table.freq.fill(16);
     codec::rans::build_cum(table.freq, table.cum);
@@ -143,14 +159,20 @@ CudaRansBackend::CudaRansBackend(std::uint64_t vram_budget_bytes, int device_ind
     view.payload = std::span<const std::byte>(frame.data() + 12, frame.size() - 12);
     view.raw_size = 1;
     std::array<std::byte, 1> output{};
-    if (!rans_decode_frames(table.freq.data(), 1, std::span<const RansFrameView>(&view, 1),
-                            output, impl_->stream, impl_->workspace)
-             .ok()) {
-        impl_->init_error = RansBackendError::kDeviceError;
+    const auto warm =
+        rans_decode_frames(table.freq.data(), 1, std::span<const RansFrameView>(&view, 1), output,
+                           impl_->stream, impl_->workspace);
+    if (!warm) {
+        impl_->init_error = to_backend_error(warm.error());
     }
 }
 
-CudaRansBackend::~CudaRansBackend() = default;
+CudaRansBackend::~CudaRansBackend() {
+    // The workspace buffers and the stream belong to impl_->device: free them
+    // with that device current, not with whatever device the thread switched to.
+    const DeviceGuard guard(impl_ != nullptr ? impl_->device : -1);
+    impl_.reset();
+}
 
 const char* CudaRansBackend::name() const noexcept {
     return "cuda";
@@ -218,19 +240,27 @@ RansDecodeOutcome CudaRansBackend::decode(const RansDecodeJob& job, std::span<st
     // Device footprint of this call before anything is copied: header arena,
     // frame and block descriptors, frequency tables, statuses, payload and
     // output. The workspace already keeps its buffers allocated, so only the
-    // part beyond cached_device_bytes() counts against the budget.
-    if (impl_->vram_budget != 0) {
+    // part beyond the cached capacity of each slot counts against the budget.
+    //
+    // The budget is a byte count, not a flag: 0 means no VRAM is available
+    // (decline), and only kUnlimitedVramBytes disables the check.
+    if (impl_->vram_budget != kUnlimitedVramBytes) {
         const std::uint64_t frame_count = job.frames.size();
-        const std::uint64_t header_arena = frame_count * header_size;
-        const std::uint64_t descriptors = frame_count * (20u + 16u);  // upper bound
-        const std::uint64_t statuses = frame_count;
-        const std::uint64_t tables =
+        RansDeviceStaging needed;
+        needed.frequency_bytes =
             static_cast<std::uint64_t>(codec::lz::kStreamCount) * 256u * sizeof(std::uint16_t);
-        const std::uint64_t requirement =
-            header_arena + descriptors + statuses + tables + payload_bytes + out.size();
-        const std::uint64_t cached = impl_->workspace.cached_device_bytes();
-        const std::uint64_t additional = requirement > cached ? requirement - cached : 0;
-        if (additional > impl_->vram_budget) {
+        needed.header_bytes = frame_count * header_size;
+        // Upper bounds: every CTA decodes at least one frame, so there are no
+        // more block descriptors than frames (16 bytes each, 20 per frame).
+        needed.block_bytes = frame_count * 16u;
+        needed.descriptor_bytes = frame_count * 20u;
+        // The decoder always reserves at least one payload byte.
+        needed.payload_bytes = payload_bytes > 0 ? payload_bytes : 1;
+        needed.output_bytes = out.size();
+        needed.status_bytes = frame_count;
+        const std::uint64_t additional = additional_device_bytes(
+            impl_->workspace.cached_decode_staging(), needed);
+        if (impl_->vram_budget == 0 || additional > impl_->vram_budget) {
             return {RansBackendError::kDeclined, Status::kOk};
         }
     }

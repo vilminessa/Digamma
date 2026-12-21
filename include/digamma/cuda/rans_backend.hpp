@@ -4,6 +4,7 @@
 // (include/digamma/codec/dglz/backend.hpp). Only available in a CUDA build.
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 
@@ -14,6 +15,12 @@
 #include "digamma/codec/dglz/backend.hpp"
 
 namespace digamma::cuda {
+
+// Sentinel for "no VRAM limit" in the budget parameters below. A budget of 0
+// is not "unlimited": it means no VRAM is available, so the backend declines
+// every job that needs device memory.
+inline constexpr std::uint64_t kUnlimitedVramBytes =
+    std::numeric_limits<std::uint64_t>::max();
 
 // Decodes the DGLZ rANS frames on the GPU through rans_decode_frames().
 //
@@ -28,9 +35,10 @@ namespace digamma::cuda {
 // returns, so callers do not have to pin one themselves.
 class CudaRansBackend final : public codec::dglz::RansBackend {
 public:
-    // vram_budget_bytes == 0 means "no budget"; device_index < 0 keeps the
-    // current device. Initialises the CUDA context, the stream and the kernel
-    // at construction.
+    // vram_budget_bytes is the VRAM the backend may use: 0 means none is
+    // available (jobs are declined before any copy), kUnlimitedVramBytes means
+    // no limit. device_index < 0 keeps the current device. Initialises the
+    // CUDA context, the stream and the kernel at construction.
     CudaRansBackend(std::uint64_t vram_budget_bytes, int device_index);
     ~CudaRansBackend() override;
 
@@ -51,7 +59,7 @@ private:
 
 // Creates the CUDA backend; see CudaRansBackend for the parameters.
 [[nodiscard]] std::unique_ptr<codec::dglz::RansBackend> make_cuda_rans_backend(
-    std::uint64_t vram_budget_bytes = 0, int device_index = -1);
+    std::uint64_t vram_budget_bytes = kUnlimitedVramBytes, int device_index = -1);
 
 }  // namespace digamma::cuda
 

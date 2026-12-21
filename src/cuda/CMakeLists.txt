@@ -1,10 +1,10 @@
 # CUDA backend. This directory is only added when DIGAMMA_WITH_CUDA is ON, so
 # the CPU build never needs nvcc or the CUDA headers.
 #
-# `-allow-unsupported-compiler` is added by cmake/CudaSupport.cmake when the
-# MSVC host is newer than what CUDA 12.9 officially supports (see the comment
-# there). The CUDA sources are compiled by nvcc; the .cpp files are plain host
-# code built by the C++ compiler.
+# `-allow-unsupported-compiler` is added by cmake/DigammaCudaSupport.cmake when
+# the MSVC host is newer than what CUDA 12.9 officially supports (see the
+# comment there). The CUDA sources are compiled by nvcc; the .cpp files are
+# plain host code built by the C++ compiler.
 
 find_package(CUDAToolkit REQUIRED)
 
@@ -28,6 +28,10 @@ target_include_directories(digamma_cuda PRIVATE
 # CUDA::cudart propagates through digamma_core to the CLI and the tests, which
 # is where the actual link happens (an OBJECT library does not link).
 target_link_libraries(digamma_cuda PUBLIC CUDA::cudart)
+
+# The CUDA sources are C++20 as well (the project standard is only set when
+# Digamma is the top-level project, so targets state what they need).
+target_compile_features(digamma_cuda PRIVATE cxx_std_20)
 
 # digamma_set_warnings() passes MSVC flags that nvcc does not understand as
 # CUDA options, so the same policy is applied per language here: host flags go

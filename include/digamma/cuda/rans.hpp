@@ -58,6 +58,23 @@ struct RansTimings {
     double d2h_ms = 0.0;     // device-to-host copies
 };
 
+// Per-slot device staging of one decode call. The workspace caches one buffer
+// per slot, so a VRAM budget check must compare each field with the matching
+// cached slot: a large buffer in another slot does not cover a growing one.
+struct RansDeviceStaging {
+    std::uint64_t frequency_bytes = 0;
+    std::uint64_t header_bytes = 0;
+    std::uint64_t block_bytes = 0;
+    std::uint64_t descriptor_bytes = 0;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t output_bytes = 0;
+    std::uint64_t status_bytes = 0;
+};
+
+// Additional device bytes `needed` requires beyond `cached`, summed per slot.
+[[nodiscard]] std::uint64_t additional_device_bytes(const RansDeviceStaging& cached,
+                                                    const RansDeviceStaging& needed) noexcept;
+
 // Reusable device and pinned-host staging for repeated rANS calls. Buffers
 // are kept between calls and grow on demand, which removes the
 // cudaMalloc/cudaFree/cudaHostAlloc cost from the hot path. A workspace is not
@@ -75,6 +92,8 @@ public:
 
     [[nodiscard]] std::size_t cached_device_bytes() const noexcept;
     [[nodiscard]] std::size_t cached_host_bytes() const noexcept;
+    // Cached capacity of the slots a decode call uses, for the budget check.
+    [[nodiscard]] RansDeviceStaging cached_decode_staging() const noexcept;
 
     // Threads per CTA used by the kernels: 128, 256 (default) or 512.
     // Returns false and keeps the current value for anything else.

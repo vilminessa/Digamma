@@ -19,6 +19,7 @@
 #include "cuda_test_util.hpp"
 #include "digamma/codec/dglz/backend.hpp"
 #include "digamma/codec/dglz/dglz.hpp"
+#include "digamma/codec/detail/dglz/token_block.hpp"
 #include "digamma/codec/detail/lz/header.hpp"
 #include "digamma/codec/detail/lz/streams.hpp"
 #include "digamma/cuda/rans_backend.hpp"
@@ -290,6 +291,34 @@ TEST(cuda_dglz_backend_declines_tiny_budget) {
 
     const TokenBlock cpu_block = tokens_ok(payload, size, nullptr);
     require_same_streams(cpu_block, gpu_block);
+}
+
+TEST(cuda_dglz_backend_zero_budget_declines) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    const std::vector<std::byte> data = make_data(Corpus::kText, 1u << 20, 13);
+    const std::vector<std::byte> payload = compress_ok(data, false);
+    const auto size = static_cast<std::uint32_t>(data.size());
+
+    // Zero is a real budget of zero bytes ("no VRAM"), not "unlimited": the
+    // backend declines and DGLZ falls back to the CPU.
+    const std::unique_ptr<RansBackend> zero = digamma::cuda::make_cuda_rans_backend(0);
+    REQUIRE(zero != nullptr);
+    const TokenBlock zero_block = tokens_ok(payload, size, zero.get());
+    const RansBackendMetrics zero_metrics = zero->take_metrics();
+    REQUIRE_EQ(zero_metrics.calls, std::uint64_t{1});
+    REQUIRE_EQ(zero_metrics.accelerated_calls, std::uint64_t{0});
+    const TokenBlock cpu_block = tokens_ok(payload, size, nullptr);
+    require_same_streams(cpu_block, zero_block);
+
+    // "No limit" is an explicit sentinel, and it does accelerate the payload.
+    const std::unique_ptr<RansBackend> unlimited =
+        digamma::cuda::make_cuda_rans_backend(digamma::cuda::kUnlimitedVramBytes);
+    REQUIRE(unlimited != nullptr);
+    const TokenBlock unlimited_block = tokens_ok(payload, size, unlimited.get());
+    REQUIRE_EQ(unlimited->take_metrics().accelerated_calls, std::uint64_t{1});
+    require_same_streams(cpu_block, unlimited_block);
 }
 
 TEST(cuda_dglz_backend_deterministic) {

@@ -27,6 +27,19 @@ constexpr std::uint64_t kReservePercent = 5;
     return std::max(kReserveFloorBytes, total_bytes / 100 * kReservePercent);
 }
 
+// The CPU pseudo-device snapshot: no accelerator, no power control, no pool.
+void fill_cpu_snapshot(const core::ResourceLimits& limits,
+                       core::ResourceSnapshot& out) noexcept {
+    out = core::ResourceSnapshot{};
+    out.requested = limits;
+    out.device.index = -1;
+    out.gpu = false;
+    out.pool_budget_bytes = 0;
+    out.power_limit_mw = 0;
+    out.power_control = false;
+    out.max_parallel = limits.max_parallel.value_or(1);
+}
+
 class CudaResourceBackend final : public core::ResourceBackend {
 public:
     core::ResourceError enumerate(std::vector<core::DeviceResources>& out) override {
@@ -64,11 +77,7 @@ public:
         }
 
         if (device.is_cpu()) {
-            out.device.index = -1;
-            out.gpu = false;
-            out.power_limit_mw = 0;
-            out.power_control = false;
-            out.max_parallel = limits.max_parallel.value_or(1);
+            fill_cpu_snapshot(limits, out);
             return core::ResourceError::kOk;
         }
 
@@ -81,35 +90,19 @@ public:
             status != cudaSuccess) {
             return detail::to_resource_error(status);
         }
-
-        out.device.index = device.index;
-        out.device.name = device.name;
-        out.device.total_memory_bytes = static_cast<std::uint64_t>(total_bytes);
-        out.device.free_memory_bytes = static_cast<std::uint64_t>(free_bytes);
-        out.device.power_min_mw = 0;
-        out.device.power_max_mw = 0;
-        out.device.nvml = false;
-
-        out.gpu = true;
-        const std::uint64_t reserve = reserve_bytes(out.device.total_memory_bytes);
-        const std::uint64_t available =
-            out.device.free_memory_bytes > reserve ? out.device.free_memory_bytes - reserve : 0;
-        const std::uint64_t requested = limits.vram_bytes.value_or(available);
-        out.pool_budget_bytes = std::min(requested, available);
-
-        // Power caps are applied through NVML in a later step: the request is
-        // recorded but not enforced.
-        out.power_limit_mw = limits.power_mw.value_or(0);
-        out.power_control = false;
-        out.max_parallel = limits.max_parallel.value_or(1);
-        return core::ResourceError::kOk;
+        return resolve_resources(limits, free_bytes, total_bytes, device.index, device.name, out);
     }
 
     core::ResourceError apply(const core::ResourceSnapshot& snapshot) override {
         // No power limit to apply yet. Accounting only: a scope that starts on
         // the GPU counts as one reservation and samples VRAM usage.
         if (!snapshot.gpu) {
+            // Reset the GPU-only fields, otherwise stats() would report
+            // gpu = false mixed with values from an earlier GPU scope.
             gpu_ = false;
+            device_name_.clear();
+            pool_budget_bytes_ = 0;
+            power_limit_mw_ = 0;
             return core::ResourceError::kOk;
         }
         gpu_ = true;
@@ -118,7 +111,10 @@ public:
         power_limit_mw_ = snapshot.power_limit_mw;
         ++allocations_;
         if (snapshot.pool_budget_bytes == 0) {
+            // A zero budget is "no VRAM available", so the reservation cannot
+            // be satisfied. Report it instead of a silently successful apply.
             ++allocation_failures_;
+            return core::ResourceError::kOutOfMemory;
         }
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -165,6 +161,52 @@ private:
 };
 
 }  // namespace
+
+core::ResourceError resolve_resources(const core::ResourceLimits& limits,
+                                      std::uint64_t free_bytes,
+                                      std::uint64_t total_bytes,
+                                      int device_index,
+                                      const std::string& device_name,
+                                      core::ResourceSnapshot& out) {
+    out = core::ResourceSnapshot{};
+    out.requested = limits;
+    if (device_index < 0) {
+        fill_cpu_snapshot(limits, out);
+        return core::ResourceError::kOk;
+    }
+
+    out.device.index = device_index;
+    out.device.name = device_name;
+    out.device.total_memory_bytes = total_bytes;
+    out.device.free_memory_bytes = free_bytes;
+    out.device.power_min_mw = 0;
+    out.device.power_max_mw = 0;
+    out.device.nvml = false;
+
+    out.gpu = true;
+    const std::uint64_t reserve = reserve_bytes(total_bytes);
+    const std::uint64_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+    if (available == 0) {
+        // Zero is a real budget of zero bytes ("no VRAM"), never "no limit".
+        // An automatically selected device may fall back to the CPU (as it
+        // does when no GPU is visible); an explicit GPU request may not.
+        if (!limits.device && limits.allow_cpu_fallback) {
+            fill_cpu_snapshot(limits, out);
+            return core::ResourceError::kOk;
+        }
+        return core::ResourceError::kOutOfMemory;
+    }
+
+    const std::uint64_t requested = limits.vram_bytes.value_or(available);
+    out.pool_budget_bytes = std::min(requested, available);
+
+    // Power caps are applied through NVML in a later step: the request is
+    // recorded but not enforced.
+    out.power_limit_mw = limits.power_mw.value_or(0);
+    out.power_control = false;
+    out.max_parallel = limits.max_parallel.value_or(1);
+    return core::ResourceError::kOk;
+}
 
 std::unique_ptr<core::ResourceBackend> make_cuda_resource_backend() {
     return std::make_unique<CudaResourceBackend>();

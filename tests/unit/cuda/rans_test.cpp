@@ -472,3 +472,31 @@ TEST(cuda_rans_throughput) {
     std::printf("[ INFO ] rANS GPU decode (64 KiB frame, lanes=8): %.0f symbols/s, %.1f MiB/s\n",
                 bytes / seconds, bytes / seconds / (1024.0 * 1024.0));
 }
+
+TEST(cuda_rans_additional_device_bytes_is_per_slot) {
+    // No GPU needed: the check is pure arithmetic over the staging sizes.
+    using digamma::cuda::additional_device_bytes;
+    using digamma::cuda::RansDeviceStaging;
+
+    RansDeviceStaging cached;
+    cached.header_bytes = 4096;
+    cached.payload_bytes = 16;
+    cached.status_bytes = 8;
+
+    // The same call on the warmed workspace allocates nothing.
+    REQUIRE_EQ(additional_device_bytes(cached, cached), std::uint64_t{0});
+
+    // The payload slot grows while the total stays below the cached total: a
+    // total-based check would report 0 and let the call allocate over budget.
+    RansDeviceStaging needed = cached;
+    needed.header_bytes = 0;
+    needed.payload_bytes = cached.payload_bytes + 100;
+    REQUIRE(needed.payload_bytes + needed.header_bytes + needed.status_bytes <
+            cached.header_bytes + cached.payload_bytes + cached.status_bytes);
+    REQUIRE_EQ(additional_device_bytes(cached, needed), std::uint64_t{100});
+
+    // Slots that shrink contribute nothing; only growth counts.
+    RansDeviceStaging smaller;
+    smaller.frequency_bytes = 1;
+    REQUIRE_EQ(additional_device_bytes(cached, smaller), std::uint64_t{1});
+}

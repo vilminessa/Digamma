@@ -19,7 +19,7 @@
 #include <cuda_runtime.h>
 
 // Same reciprocal scheme as the CPU encoder (header only, no link dependency).
-#include "digamma/codec/rans/reciprocal.hpp"
+#include "digamma/codec/detail/rans/reciprocal.hpp"
 #include "cuda_error.hpp"
 #include "rans_internal.hpp"
 
@@ -248,6 +248,39 @@ std::size_t RansWorkspace::cached_host_bytes() const noexcept {
         total += entry.capacity;
     }
     return total;
+}
+
+RansDeviceStaging RansWorkspace::cached_decode_staging() const noexcept {
+    RansDeviceStaging staging;
+    if (impl_ == nullptr) {
+        return staging;
+    }
+    const auto capacity = [&](DeviceSlot slot) {
+        return static_cast<std::uint64_t>(
+            impl_->device[static_cast<std::size_t>(slot)].capacity);
+    };
+    staging.frequency_bytes = capacity(DeviceSlot::kFrequency);
+    staging.header_bytes = capacity(DeviceSlot::kHeader);
+    staging.block_bytes = capacity(DeviceSlot::kBlocks);
+    staging.descriptor_bytes = capacity(DeviceSlot::kDescriptors);
+    staging.payload_bytes = capacity(DeviceSlot::kPayload);
+    staging.output_bytes = capacity(DeviceSlot::kOutput);
+    staging.status_bytes = capacity(DeviceSlot::kStatuses);
+    return staging;
+}
+
+std::uint64_t additional_device_bytes(const RansDeviceStaging& cached,
+                                      const RansDeviceStaging& needed) noexcept {
+    const auto extra = [](std::uint64_t need, std::uint64_t have) {
+        return need > have ? need - have : 0;
+    };
+    return extra(needed.frequency_bytes, cached.frequency_bytes) +
+           extra(needed.header_bytes, cached.header_bytes) +
+           extra(needed.block_bytes, cached.block_bytes) +
+           extra(needed.descriptor_bytes, cached.descriptor_bytes) +
+           extra(needed.payload_bytes, cached.payload_bytes) +
+           extra(needed.output_bytes, cached.output_bytes) +
+           extra(needed.status_bytes, cached.status_bytes);
 }
 
 int RansWorkspace::block_size() const noexcept {

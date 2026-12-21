@@ -195,6 +195,8 @@ inline RansStatus map_status(Status status) {
             return RansStatus::kTruncated;
         case Status::kCorrupt:
         case Status::kInvalid:  // the device has no separate invalid code
+        case Status::kUnsupported:  // nor unsupported / OOM codes: treat them
+        case Status::kOutOfMemory:  // as a generic data failure
             return RansStatus::kCorrupt;
     }
     return RansStatus::kCorrupt;
