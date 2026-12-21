@@ -1,19 +1,40 @@
 cmake_minimum_required(VERSION 3.28)
 
+# Adding Digamma twice to the same build tree (two add_subdirectory calls, or a
+# second copy of the project) would create duplicate targets. The codec alias is
+# the marker that the tree is already part of this build.
+if(TARGET Digamma::codec)
+    message(STATUS "Digamma is already part of this build tree; skipping the repeated add_subdirectory")
+    return()
+endif()
+
 project(Digamma VERSION 0.1.0 LANGUAGES CXX)
 
-include(GNUInstallDirs)
-
+# The module directory is appended, never prepended, and every module carries a
+# Digamma prefix, so a host project's Options.cmake/Warnings.cmake cannot be
+# picked up by us and ours cannot be picked up by the host.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-include(Options)
-include(CudaSupport)
-include(Warnings)
+include(DigammaOptions)
+include(DigammaCudaSupport)
+include(DigammaWarnings)
+
+# GNUInstallDirs defines CMAKE_INSTALL_* (and overrides them from the host
+# project), so it is only needed when Digamma is allowed to influence install
+# paths: a top-level build or an embedded build with install rules enabled.
+if(DIGAMMA_INSTALL OR PROJECT_IS_TOP_LEVEL)
+    include(GNUInstallDirs)
+endif()
 
 if(DIGAMMA_BUILD_CLI AND NOT DIGAMMA_BUILD_ARCHIVER)
     message(FATAL_ERROR "DIGAMMA_BUILD_CLI requires DIGAMMA_BUILD_ARCHIVER (the CLI links digamma_core)")
 endif()
 if(DIGAMMA_BUILD_TESTS AND NOT DIGAMMA_BUILD_ARCHIVER)
     message(FATAL_ERROR "DIGAMMA_BUILD_TESTS requires DIGAMMA_BUILD_ARCHIVER (the test suite links digamma_core)")
+endif()
+if(DIGAMMA_BUILD_FUZZ AND NOT DIGAMMA_BUILD_TESTS)
+    message(WARNING
+        "DIGAMMA_BUILD_FUZZ is ON but DIGAMMA_BUILD_TESTS is OFF: "
+        "the fuzz harnesses are part of the test suite and will not be built")
 endif()
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -77,6 +98,10 @@ if(DIGAMMA_BUILD_ARCHIVER)
         digamma_codec
         digamma_fs
         digamma_util)
+    # The archiver targets must compile as C++20 even when the embedding
+    # project sets an older CMAKE_CXX_STANDARD (the codec targets state the
+    # same requirement on their own).
+    target_compile_features(digamma_core PUBLIC cxx_std_20)
     if(DIGAMMA_WITH_CUDA)
         target_link_libraries(digamma_core PUBLIC digamma_cuda)
     endif()
@@ -109,7 +134,7 @@ if(DIGAMMA_INSTALL)
     install(FILES "${DIGAMMA_GENERATED_DIR}/digamma/version.hpp"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/digamma")
 
-    install(FILES docs/EMBEDDING.md LICENSE README.md
+    install(FILES docs/EMBEDDING.md LICENSE README.md THIRD_PARTY_NOTICES.md
         DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 
     install(EXPORT DigammaTargets

@@ -1,4 +1,6 @@
-add_subdirectory(cli)
+if(DIGAMMA_BUILD_CLI)
+    add_subdirectory(cli)
+endif()
 add_subdirectory(core)
 add_subdirectory(format)
 add_subdirectory(codec)

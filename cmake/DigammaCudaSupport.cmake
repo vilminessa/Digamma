@@ -22,8 +22,16 @@ if(DIGAMMA_WITH_CUDA)
     if(NOT CMAKE_CUDA_COMPILER)
         find_program(DIGAMMA_NVCC_EXECUTABLE nvcc)
         if(DIGAMMA_NVCC_EXECUTABLE)
-            # FORCE also replaces a stale NOTFOUND left by an earlier failed check.
-            set(CMAKE_CUDA_COMPILER "${DIGAMMA_NVCC_EXECUTABLE}" CACHE FILEPATH "CUDA compiler" FORCE)
+            if(PROJECT_IS_TOP_LEVEL)
+                # FORCE also replaces a stale NOTFOUND left by an earlier failed check.
+                set(CMAKE_CUDA_COMPILER "${DIGAMMA_NVCC_EXECUTABLE}" CACHE FILEPATH "CUDA compiler" FORCE)
+            else()
+                # A plain variable is enough for check_language() and
+                # enable_language(), and it leaves the host project's cache
+                # alone (enable_language() itself still records the CUDA
+                # compiler and its settings there).
+                set(CMAKE_CUDA_COMPILER "${DIGAMMA_NVCC_EXECUTABLE}")
+            endif()
         endif()
     endif()
 
@@ -40,8 +48,12 @@ if(DIGAMMA_WITH_CUDA)
             "Install CUDA or configure with -DDIGAMMA_WITH_CUDA=OFF.")
     endif()
 
-    set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING
-        "CUDA architectures to build for (86 = Ampere, e.g. RTX 3060)")
+    if(PROJECT_IS_TOP_LEVEL)
+        # Top-level default only: an embedding project decides its own CUDA
+        # architectures, and enable_language() provides a fallback when unset.
+        set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING
+            "CUDA architectures to build for (86 = Ampere, e.g. RTX 3060)")
+    endif()
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)

@@ -12,6 +12,12 @@
 #include "digamma/codec/dglz.hpp"
 #include "digamma/version.hpp"
 
+// Supplied by the parent build from its project() version, so the header is
+// checked against an independent value instead of against itself.
+#ifndef DIGAMMA_EXPECTED_VERSION_STRING
+#error "DIGAMMA_EXPECTED_VERSION_STRING must be defined by the build"
+#endif
+
 namespace {
 
 bool check(bool condition, const char* what) {
@@ -45,9 +51,13 @@ int main() {
 
     bool ok = true;
 
-    // The generated version header is part of the installed package.
-    ok = check(std::string_view(digamma::kVersion) == std::string_view(DIGAMMA_VERSION_STRING),
-               "digamma/version.hpp is available and consistent") &&
+    // The generated version header is part of the installed package and must
+    // agree with the version the parent project was configured with.
+    ok = check(std::string_view(digamma::kVersion) == std::string_view(DIGAMMA_EXPECTED_VERSION_STRING),
+               "digamma::kVersion matches the project version") &&
+         ok;
+    ok = check(std::string_view(DIGAMMA_VERSION_STRING) == std::string_view(DIGAMMA_EXPECTED_VERSION_STRING),
+               "digamma/version.hpp macros match the project version") &&
          ok;
 
     const std::vector<std::byte> input = make_input();
