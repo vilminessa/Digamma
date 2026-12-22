@@ -193,13 +193,31 @@ public:
         args.block_count = static_cast<std::uint32_t>(descriptors.size());
         args.stream = stream_.handle();
         args.block_size = kBlockSize;
+        // Kernel-only timing for the report (best effort: events may fail).
+        cudaEvent_t start = nullptr;
+        cudaEvent_t stop = nullptr;
+        bool timed = cudaEventCreate(&start) == cudaSuccess &&
+                     cudaEventCreate(&stop) == cudaSuccess;
+        if (timed) {
+            cudaEventRecord(start, stream_.handle());
+        }
         if (const cudaError_t status = detail::rans_reconstruct_launch(args);
             status != cudaSuccess) {
             return BackendError::kDeviceError;
         }
+        if (timed) {
+            cudaEventRecord(stop, stream_.handle());
+        }
         if (const core::Result<void, core::ResourceError> synchronized = stream_.synchronize();
             !synchronized) {
             return BackendError::kDeviceError;
+        }
+        if (timed) {
+            float milliseconds = 0.0f;
+            cudaEventElapsedTime(&milliseconds, start, stop);
+            metrics_.reconstruct_ns += static_cast<std::uint64_t>(milliseconds * 1'000'000.0f);
+            cudaEventDestroy(start);
+            cudaEventDestroy(stop);
         }
 
         // --- Read back -----------------------------------------------------

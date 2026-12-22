@@ -227,6 +227,8 @@ struct BlockMetrics {
     std::uint64_t calls = 0;
     std::uint64_t accelerated_blocks = 0;
     std::uint64_t raw_bytes = 0;
+    // Kernel-only time of the LZ reconstruction launches (CUDA events).
+    std::uint64_t reconstruct_ns = 0;
 };
 
 class BlockBackend {
