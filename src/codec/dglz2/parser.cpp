@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <optional>
 
 namespace digamma::codec::dglz2 {
@@ -51,19 +53,96 @@ struct Candidate {
     int rep_index = -1;
 };
 
-// A repeated distance is cheaper than a new one: it spends one REP symbol
-// instead of three D bytes plus the REP code. So a rep match of equal length
-// beats a chain match, and rep0 - the cheapest code, with no move-to-front
-// shuffle - is worth one byte of length against a chain match. No price
-// table is involved, only these fixed orderings.
-bool better(const Candidate& candidate, const Candidate& current) {
-    if (candidate.length != current.length) {
-        if (candidate.rep_index == 0 && current.rep_index < 0 && candidate.length + 1 == current.length) {
-            return true;
-        }
-        return candidate.length > current.length;
+// --- token prices ----------------------------------------------------------
+//
+// Candidates are compared by estimated gain in bits, not by length: a match
+// covers `length` bytes that would otherwise be literals, and pays for its
+// entropy-coded streams (docs/DGLZ2.md §4.1, §5.1). The prices approximate the
+// measured stream sizes of the ratio report (tests/unit/codec/dglz2/
+// ratio_test.cpp): only their orderings and rough sizes matter, the arithmetic
+// is integer, so the parse stays deterministic.
+
+// A covered byte is one literal: LIT plus its share of the LL run length.
+constexpr std::int32_t kLiteralBits = 8;
+
+// ML stream: lz_value(length - 3). The stream is strongly peaked on the common
+// lengths (measured H ~ 0.8-2.5 bits), so the base is low; one extra bit per
+// doubling keeps long matches preferred without pricing them out.
+[[nodiscard]] constexpr std::int32_t ml_price(std::uint32_t length) noexcept {
+    // Base price plus one bit per doubling of the length.
+    return 2 + static_cast<std::int32_t>(std::bit_width(length) - 1);
+}
+
+// REP stream: rep0 dominates (measured 0.003-0.6 bits on prose and records),
+// the later MTF slots are rare (measured ~10 bits for rep1), and a new distance
+// (code 4) sits between them (0.4-8.8 bits depending on the corpus).
+constexpr std::int32_t kRepBits[4] = {1, 10, 11, 12};
+constexpr std::int32_t kNewDistanceRepBits = 3;
+
+// D0/D1/D2: the low byte is nearly uniform (measured ~8 bits); the upper bytes
+// are mostly zero - the cheapest symbol of their stream - and cost close to a
+// raw byte when they carry information.
+constexpr std::int32_t kD0Bits = 8;
+constexpr std::int32_t kDZeroBits = 1;
+constexpr std::int32_t kDNonZeroBits = 5;
+
+[[nodiscard]] constexpr std::int32_t distance_price(std::uint32_t distance) noexcept {
+    const std::uint32_t dcode = distance - 1;
+    std::int32_t bits = kD0Bits;
+    bits += (dcode >> 8) == 0 ? kDZeroBits : kDNonZeroBits;
+    bits += (dcode >> 16) == 0 ? kDZeroBits : kDNonZeroBits;
+    return bits;
+}
+
+// Bits the match token costs in the streams: the ML code, then either the REP
+// code or - for a new distance - the REP code "new" plus D0/D1/D2. Without REP
+// every match writes its distance bytes and no REP symbol.
+[[nodiscard]] std::int32_t match_price(const Candidate& candidate, bool rep) noexcept {
+    const std::int32_t ml = ml_price(candidate.length);
+    if (!rep) {
+        return ml + distance_price(candidate.distance);
+    }
+    if (candidate.rep_index >= 0) {
+        return ml + kRepBits[candidate.rep_index];
+    }
+    return ml + kNewDistanceRepBits + distance_price(candidate.distance);
+}
+
+// Estimated bits a candidate saves over coding its bytes as literals.
+[[nodiscard]] std::int32_t score(const Candidate& candidate, bool rep) noexcept {
+    return kLiteralBits * static_cast<std::int32_t>(candidate.length) - match_price(candidate, rep);
+}
+
+// A deferred byte is not a free literal: it is coded in LIT, whose measured
+// cost on the ratio corpora is ~4 bits, while the coverage term above values
+// every byte at 8. The lazy step therefore demands this much more gain before
+// it gives up the match at the current position. It also absorbs the few bits
+// of error of the price model.
+constexpr std::int32_t kLazyMargin = 4;
+
+// True when `candidate` saves more bits than `current`. On an equal gain the
+// REP code wins: it keeps the MTF state instead of shifting a distance in.
+bool better(const Candidate& candidate, const Candidate& current, bool rep) {
+    const std::int32_t candidate_score = score(candidate, rep);
+    const std::int32_t current_score = score(current, rep);
+    if (candidate_score != current_score) {
+        return candidate_score > current_score;
     }
     return candidate.rep_index >= 0 && current.rep_index < 0;
+}
+
+// Longest match length that can no longer beat `best` in the REP search, so
+// match_length() may stop there: a REP code can be up to that many bits
+// cheaper than the best token, and every whole 8 bits of it is worth one byte
+// of length. The ML price of the rep candidate is at least that of the
+// shortest match, which makes the bound conservative.
+[[nodiscard]] std::uint32_t rep_length_floor(const Candidate& best, int rep_index) noexcept {
+    const std::int32_t discount = match_price(best, true) - (ml_price(lz::kMinMatch) + kRepBits[rep_index]);
+    if (discount <= 0) {
+        return best.length;
+    }
+    const auto bytes = static_cast<std::uint32_t>((discount + 7) / 8);
+    return best.length > bytes ? best.length - bytes : 0;
 }
 
 std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps,
@@ -97,19 +176,23 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
         if (reps.find(distance) != static_cast<int>(index)) {
             continue;
         }
-        // Allow the comparison to reach the current best: a rep of equal
-        // length wins, and rep0 may give up one byte.
-        std::uint32_t best_length = best ? best->length : 0;
-        if (best && best->rep_index < 0 && best_length > 0) {
-            best_length -= 1;
+        // The best already is this distance (classified in the chain search):
+        // the exact length and the price are known, nothing can improve.
+        if (best && best->rep_index >= 0 && best->distance == distance) {
+            continue;
         }
+        // A rep match may be shorter than the current best and still save
+        // more bits through its cheaper code: let the search descend by the
+        // whole bytes the maximum price difference is worth.
+        const std::uint32_t floor =
+            best ? rep_length_floor(*best, static_cast<int>(index)) : std::uint32_t{0};
         const std::uint32_t length =
-            finder.match_length(position - distance, position, max_length, best_length);
+            finder.match_length(position - distance, position, max_length, floor);
         if (length < lz::kMinMatch) {
             continue;
         }
         const Candidate candidate{length, distance, static_cast<int>(index)};
-        if (!best || better(candidate, *best)) {
+        if (!best || better(candidate, *best, options.rep)) {
             best = candidate;
         }
     }
@@ -141,7 +224,9 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
             const std::optional<std::uint32_t> next_hash = finder.insert_upto_and_hash(position + 1);
             const std::optional<Candidate> next =
                 best_at(finder, reps, options, position + 1, total, next_hash);
-            if (next && next->length > match->length) {
+            // Defer when the next match saves more bits than this one, not
+            // merely when it is longer; the deferred byte costs kLazyMargin.
+            if (next && score(*next, options.rep) > score(*match, options.rep) + kLazyMargin) {
                 ++position;
                 match = next;
             } else {

@@ -197,6 +197,59 @@ TEST(fast_preset_searches_rep1) {
     REQUIRE(match_at(literals, kRun + 1) == nullptr);
 }
 
+TEST(parser_is_deterministic) {
+    // The prices are integer constants, so the parse is a pure function of
+    // (data, options): two runs must agree token for token.
+    for (const bool use_max : {false, true}) {
+        Config config;
+        config.max = use_max;
+        const ParseOptions options = parse_options_for(config);
+        for (const Corpus& corpus : dglz2_test::corpora()) {
+            const std::vector<Token> first = parse(corpus.data, options);
+            const std::vector<Token> second = parse(corpus.data, options);
+            REQUIRE_EQ(first.size(), second.size());
+            for (std::size_t index = 0; index < first.size(); ++index) {
+                REQUIRE_EQ(first[index].position, second[index].position);
+                REQUIRE_EQ(first[index].length, second[index].length);
+                REQUIRE_EQ(first[index].distance, second[index].distance);
+                REQUIRE_EQ(first[index].rep_index, second[index].rep_index);
+                REQUIRE_EQ(first[index].kind, second[index].kind);
+            }
+        }
+    }
+}
+
+TEST(compress_is_deterministic_with_rep) {
+    // Same property one level up: the packed payload is byte-identical.
+    Config config;
+    config.max = true;
+    config.adaptive = false;
+    config.rep = true;
+    const std::vector<std::byte> data = dglz2_test::rep_bytes(32 * 1024);
+    REQUIRE(dglz2_test::compress_ok(data, config) == dglz2_test::compress_ok(data, config));
+}
+
+TEST(cost_aware_lazy_prefers_shorter_rep) {
+    // Layout: "ABCDEFGH" + 8 X + "QWERTY" + 8 X + 8 Z. At the second X run
+    // (position 22) the chain offers an 8-byte match at distance 14, but one
+    // byte later the distance-1 REP0 match is 7 bytes long. By the price model
+    // the REP (7 bytes, ~1 bit) saves more bits than the new-distance match
+    // (8 bytes, D0/D1/D2 plus the REP code), so the parser takes the literal
+    // at 22 and the shorter REP match at 23. A length-only lazy step keeps the
+    // 8-byte chain match instead.
+    const std::vector<std::byte> data =
+        dglz2_test::bytes_from("ABCDEFGHXXXXXXXXQWERTYXXXXXXXXZZZZZZZZ");
+    const ParseOptions options = parse_options_for(Config{});
+    const std::vector<Token> tokens = parse(data, options);
+    check_mtf_invariant(data, tokens, options);
+    REQUIRE(match_at(tokens, 22) == nullptr);
+    const Token* match = match_at(tokens, 23);
+    REQUIRE(match != nullptr);
+    REQUIRE_EQ(match->length, 7u);
+    REQUIRE_EQ(match->distance, 1u);
+    REQUIRE_EQ(match->rep_index, std::int8_t{0});
+}
+
 TEST(chain_match_is_classified_against_rep) {
     // "ABCDEF" repeats at distance 9 ({9, 1, 1, 1}), then a run of six X: at
     // the second X the chain finds a 5-byte match at distance 1, which sits in
