@@ -26,10 +26,11 @@ namespace digamma::cuda {
     std::uint64_t vram_budget_bytes = kUnlimitedVramBytes, int device_index = -1);
 
 // Creates the CUDA LZ parse backend (decision kernel). For the length-based
-// parse the result is the CPU parser's token sequence exactly. Cost-aware jobs
-// (the max preset's priced pass) are declined for now, as is every job with a
-// zero VRAM budget: the codec falls back to the CPU parser, so the payload never
-// depends on the backend.
+// parse and for the greedy cost-aware pass (CostMode::kAuto with
+// search_all_reps) the result is the CPU parser's token sequence exactly. Jobs
+// the kernel cannot reproduce - a cost_mode that disagrees with its mirror, the
+// optimal DP - are declined, as is every job with a zero VRAM budget: the codec
+// falls back to the CPU parser, so the payload never depends on the backend.
 [[nodiscard]] std::unique_ptr<codec::dglz2::ParseBackend> make_cuda_parse_backend(
     std::uint64_t vram_budget_bytes = kUnlimitedVramBytes, int device_index = -1);
 

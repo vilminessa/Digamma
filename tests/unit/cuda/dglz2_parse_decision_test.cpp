@@ -316,10 +316,10 @@ TEST(cuda_dglz2_parse_backend_payloads_match_cpu) {
             continue;  // the 4 MiB corpus is for throughput, not for every config
         }
         for (const Config& config : configs) {
-            // The max configs are cost-aware: the CUDA parse backend declines
-            // them (see lz_decide.cu), so the codec parses on the CPU and the
-            // payload must still be the CPU one - that is exactly what this
-            // comparison proves, backend or no backend.
+            // The max configs are cost-aware and the backend accepts them now
+            // (the priced decide kernel reproduces the greedy pass): the payload
+            // must be the CPU one whether the backend accelerated the parse or
+            // fell back to the CPU parser.
             const auto cpu = digamma::codec::dglz2::compress(corpus.data, config);
             REQUIRE_EQ(cpu.status, Status::kOk);
             const auto gpu = digamma::codec::dglz2::compress(corpus.data, config, nullptr,
@@ -334,9 +334,9 @@ TEST(cuda_dglz2_parse_backend_payloads_match_cpu) {
     const digamma::codec::dglz2::ParseMetrics metrics = parse_backend->take_metrics();
     REQUIRE(metrics.calls > 0);
     REQUIRE(metrics.accelerated_calls > 0);
-    // At least the cost-aware max jobs were declined and fell back to the CPU
-    // parser, so the backend cannot have accelerated every call.
-    REQUIRE(metrics.calls > metrics.accelerated_calls);
+    // Every config here is reproducible by the kernel (CostMode::kAuto, no DP):
+    // nothing is declined and the payload parity above is the GPU's own.
+    REQUIRE_EQ(metrics.calls, metrics.accelerated_calls);
     std::printf("[ INFO ] DGLZ2 parse backend payload parity: %llu case(s), %llu call(s), "
                 "%llu accelerated\n",
                 static_cast<unsigned long long>(cases),
@@ -409,16 +409,17 @@ TEST(cuda_dglz2_decide_throughput) {
         if (!with_oracle) {
             return;
         }
-        // These options are cost-aware, where the decision kernel is not exact
-        // (no Pareto front): the oracle is checked against the CPU reference,
-        // never against the decide output.
+        // These options are cost-aware: the decision kernel reproduces the
+        // greedy priced pass exactly (lz_pass.cuh rebuilds the Pareto front from
+        // the hash chain), so the oracle's tokens are compared field by field
+        // with the CPU reference, exactly like the decide output.
         const std::vector<Token> reference = digamma::codec::dglz2::parse(data, options);
         const auto oracle_start = std::chrono::steady_clock::now();
         auto oracle = digamma::cuda::lz_parse_blocks(
             std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
         const auto oracle_stop = std::chrono::steady_clock::now();
         REQUIRE(oracle.ok());
-        REQUIRE_EQ(oracle.value()[0].size(), reference.size());
+        require_same_tokens(oracle.value()[0], reference, label, data.size(), options);
         const double oracle_ms =
             std::chrono::duration<double, std::milli>(oracle_stop - oracle_start).count();
         std::printf("[ INFO ] oracle %s (%zu KiB): wall %.1f MB/s (%.2f ms)\n", label,

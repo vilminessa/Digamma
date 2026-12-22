@@ -54,18 +54,19 @@ public:
             job.data.size() > std::numeric_limits<std::uint32_t>::max() - 2) {
             return {BackendError::kOk, Status::kInvalid};
         }
-        // The decision kernel mirrors CostMode::kAuto with the greedy parse
-        // (cost-aware exactly when search_all_reps is set); it cannot tell the
-        // modes apart itself, so the backend declines every job it would not
-        // reproduce bit for bit: any cost-aware job, a cost_mode that disagrees
-        // with that mirror, and the optimal DP. The codec then falls back to the
-        // CPU parser and the payload stays identical whichever backend is used.
+        // The decision kernel mirrors the CPU's greedy parse bit for bit,
+        // including the cost-aware priced pass (it rebuilds the Pareto front
+        // from the hash chain), but it cannot tell the cost modes apart: it is
+        // cost-aware exactly when search_all_reps is set. So the backend only
+        // declines what it would not reproduce: a cost_mode that disagrees with
+        // that mirror and the optimal DP. The codec then falls back to the CPU
+        // parser and the payload stays identical whichever backend is used.
         const bool cpu_cost_aware =
             job.options.cost_mode == codec::dglz2::CostMode::kOn ||
             (job.options.cost_mode == codec::dglz2::CostMode::kAuto &&
              job.options.search_all_reps);
         const bool kernel_cost_aware = job.options.search_all_reps;
-        if (cpu_cost_aware || cpu_cost_aware != kernel_cost_aware ||
+        if (cpu_cost_aware != kernel_cost_aware ||
             job.options.parse_mode == codec::dglz2::ParseMode::kOptimal) {
             return {BackendError::kDeclined, Status::kOk};
         }
