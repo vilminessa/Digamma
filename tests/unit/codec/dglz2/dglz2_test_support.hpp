@@ -17,7 +17,6 @@
 #include "digamma/codec/detail/dglz2/streams.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
-#include "digamma/codec/detail/dglz2/streams.hpp"
 #include "test.hpp"
 
 namespace dglz2_test {

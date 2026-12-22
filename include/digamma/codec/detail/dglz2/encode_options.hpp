@@ -25,6 +25,9 @@ namespace digamma::codec::dglz2 {
     // flag also turns the cost-aware pass on (CostMode::kAuto), which the
     // fast preset must not pay for.
     options.search_all_reps = config.max;
+    // Optimal DP is opt-in through Config; kAuto keeps the greedy walk.
+    options.parse_mode = config.parse_mode;
+    options.optimal_window = config.optimal_window;
     return options;
 }
 

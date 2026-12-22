@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 #include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
@@ -235,7 +235,7 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
         return Status::kTruncated;
     }
     for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
-        table.freq[symbol] = detail::load_u16_le(payload.data() + cursor + 2 * symbol);
+        table.freq[symbol] = load_u16_le(payload.data() + cursor + 2 * symbol);
     }
     cursor += kTableBytes;
     if (rans::total(table.freq) != rans::kScale) {
@@ -251,7 +251,7 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
 void append_table(const FrequencyTable& table, std::vector<std::byte>& out) {
     for (const std::uint16_t frequency : table.freq) {
         std::byte encoded[2];
-        detail::store_u16_le(encoded, frequency);
+        store_u16_le(encoded, frequency);
         out.push_back(encoded[0]);
         out.push_back(encoded[1]);
     }
@@ -831,7 +831,8 @@ struct PackScratch {
     struct PendingEncode {
         std::uint32_t raw_size = 0;
         std::uint32_t slot = 0;
-        std::size_t entry = 0;  // index of the directory record
+        std::uint32_t slot_size = 0;  // worst-case frame size reserved at `slot`
+        std::size_t entry = 0;        // index of the directory record
     };
     std::vector<EncodeFrameJob> frame_jobs;
     std::vector<PendingEncode> pending;
@@ -862,16 +863,21 @@ struct PackScratch {
                     job.table_index = static_cast<std::uint32_t>(index);
                     job.context = (index == 0 && lit_ctx) ? &context_model : nullptr;
                     job.symbols = slice;
+                    // Worst case of the encoder: header plus two payload bytes per symbol.
+                    const std::uint64_t slot_size = 4 + 8ull * lanes + 2ull * raw_size;
+                    if (slot_size > std::numeric_limits<std::uint32_t>::max() - slot_total) {
+                        return Status::kInvalid;  // the seam addresses slots with u32
+                    }
                     job.out_offset = static_cast<std::uint32_t>(slot_total);
                     frame_jobs.push_back(job);
-                    pending.push_back(PendingEncode{raw_size, job.out_offset, entry_index});
-
-                    // Worst case of the encoder: header plus two payload bytes per symbol.
-                    slot_total += 4 + 8ull * lanes + 2ull * raw_size;
+                    pending.push_back(PendingEncode{raw_size, job.out_offset,
+                                                    static_cast<std::uint32_t>(slot_size),
+                                                    entry_index});
+                    slot_total += slot_size;
                     total_symbols += raw_size;
                 } else {
                     std::byte* record = out.data() + directory_offset + entry_index * 8;
-                    detail::store_u32_le(record, raw_size);
+                    store_u32_le(record, raw_size);
                     Status status = Status::kInvalid;
                     if (index == 0 && lit_ctx) {
                         status =
@@ -889,13 +895,13 @@ struct PackScratch {
                     if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
                         return Status::kInvalid;
                     }
-                    detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
+                    store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
                     // `record` is dead after this insert may reallocate `out`.
                     out.insert(out.end(), frame.begin(), frame.end());
                 }
             } else if (!use_backend) {
                 std::byte* record = out.data() + directory_offset + entry_index * 8;
-                detail::store_u32_le(record, 0);
+                store_u32_le(record, 0);
             }
             ++entry_index;
             offset += raw_size;
@@ -927,12 +933,13 @@ struct PackScratch {
         for (std::size_t index = 0; index < pending.size(); ++index) {
             const PendingEncode& item = pending[index];
             const std::uint32_t frame_size = written[index];
-            if (frame_size == 0) {
+            // A backend is untrusted: its frame must fit the slot reserved for it.
+            if (frame_size == 0 || frame_size > item.slot_size) {
                 return Status::kInvalid;
             }
             std::byte* record = out.data() + directory_offset + item.entry * 8;
-            detail::store_u32_le(record, item.raw_size);
-            detail::store_u32_le(record + 4, frame_size);
+            store_u32_le(record, item.raw_size);
+            store_u32_le(record + 4, frame_size);
             out.insert(out.end(), slot_buffer.begin() + item.slot,
                        slot_buffer.begin() + item.slot + frame_size);
         }
@@ -946,8 +953,10 @@ struct PackScratch {
 // it; a backend is untrusted, and a garbage sequence would underflow stats_of
 // or index past the streams in build_streams.
 [[nodiscard]] bool tokens_are_consistent(const std::vector<Token>& tokens, std::uint32_t size,
-                                        std::uint8_t segment_shift) noexcept {
+                                        std::uint8_t segment_shift,
+                                        std::uint32_t max_window) noexcept {
     const std::uint32_t segments = num_segments(size, segment_shift);
+    std::uint32_t reps[4] = {1, 1, 1, 1};  // the decoder's MTF state
     std::uint64_t cursor = 0;
     for (const Token& token : tokens) {
         if (token.position != cursor) {
@@ -962,9 +971,31 @@ struct PackScratch {
         }
         if (token.kind == Token::Kind::kMatch) {
             if (token.length < lz::kMinMatchEnc || token.distance == 0 ||
-                token.distance > token.position || token.rep_index < -1 ||
+                token.distance > token.position || token.distance > max_window ||
+                token.rep_index < -1 ||
                 token.rep_index >= static_cast<std::int8_t>(kRepCount)) {
                 return false;
+            }
+            if (token.rep_index >= 0) {
+                const std::size_t index = static_cast<std::size_t>(token.rep_index);
+                if (reps[index] != token.distance) {
+                    return false;  // the REP code must match the MTF state
+                }
+                for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                    if (reps[earlier] == token.distance) {
+                        return false;  // not the canonical (earliest) slot
+                    }
+                }
+                const std::uint32_t chosen = reps[index];
+                for (std::size_t slot = index; slot > 0; --slot) {
+                    reps[slot] = reps[slot - 1];
+                }
+                reps[0] = chosen;
+            } else {
+                for (std::size_t slot = 3; slot > 0; --slot) {
+                    reps[slot] = reps[slot - 1];
+                }
+                reps[0] = token.distance;
             }
         } else if (token.kind != Token::Kind::kLiteralRun) {
             return false;
@@ -997,7 +1028,8 @@ struct PackScratch {
         }
         if (outcome.error == BackendError::kOk && ok(outcome.status) &&
             (!tokens.empty() || data.empty()) &&
-            tokens_are_consistent(tokens, static_cast<std::uint32_t>(data.size()), segment_shift)) {
+            tokens_are_consistent(tokens, static_cast<std::uint32_t>(data.size()), segment_shift,
+                                  options.max_window)) {
             // An empty or inconsistent sequence cannot be a real parse: a
             // buggy backend falls back instead of producing a corrupt payload.
             return tokens;
@@ -1293,8 +1325,8 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     ws.directory.resize(entry_count);
     std::vector<SegmentEntry>& directory = ws.directory;
     for (SegmentEntry& entry : directory) {
-        entry.raw_size = detail::load_u32_le(payload.data() + cursor);
-        entry.comp_size = detail::load_u32_le(payload.data() + cursor + 4);
+        entry.raw_size = load_u32_le(payload.data() + cursor);
+        entry.comp_size = load_u32_le(payload.data() + cursor + 4);
         cursor += 8;
     }
 

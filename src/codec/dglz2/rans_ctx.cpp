@@ -173,7 +173,9 @@ template <std::uint32_t CtxBits>
     std::byte* out_ptr = out.data();
     std::uint8_t previous = 0;
     std::uint32_t index = 0;
-    for (; index + kLanes <= raw_size; index += kLanes) {
+    // raw_size - index cannot overflow (index <= raw_size is the loop
+    // invariant); index + kLanes could wrap near 2^32.
+    for (; raw_size - index >= kLanes; index += kLanes) {
         const Status status = lit_group<CtxBits>(x, cursor, end, contexts, out_ptr, previous,
                                                 std::make_index_sequence<kLanes>{});
         if (status != Status::kOk) {

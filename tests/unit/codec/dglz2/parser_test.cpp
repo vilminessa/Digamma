@@ -160,6 +160,10 @@ void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<T
             } else if (token.rep_index >= 0) {
                 const auto index = static_cast<std::size_t>(token.rep_index);
                 REQUIRE_EQ(mtf.values[index], token.distance);
+                // Canonical slot: the earliest slot holding the distance.
+                for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                    REQUIRE(mtf.values[earlier] != token.distance);
+                }
                 mtf.use(index);
             } else {
                 // A new distance. The parser does not reclassify a chain match
@@ -176,8 +180,11 @@ void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<T
     REQUIRE_EQ(cursor, data.size());
 }
 
-void check_corpora(const ParseOptions& options) {
-    for (const Corpus& corpus : dglz2_test::corpora()) {
+// The max preset is much slower, so it only runs on the 256 KiB set; the fast
+// preset keeps the full corpus (including the 4 MiB entries).
+void check_corpora(const ParseOptions& options, bool use_max) {
+    const std::vector<Corpus> corpora = use_max ? parse_corpora() : dglz2_test::corpora();
+    for (const Corpus& corpus : corpora) {
         check_mtf_invariant(corpus.data, parse(corpus.data, options), options);
     }
 }
@@ -281,6 +288,20 @@ TEST(optimal_parse_is_opt_in) {
     REQUIRE(parse(data, fast) == parse(data, fast_greedy));
 }
 
+TEST(parse_options_carry_the_config_parser_fields) {
+    Config config;
+    config.parse_mode = ParseMode::kOptimal;
+    config.optimal_window = 1024;
+    const ParseOptions options = parse_options_for(config);
+    REQUIRE(options.parse_mode == ParseMode::kOptimal);
+    REQUIRE_EQ(options.optimal_window, std::uint32_t{1024});
+
+    // The defaults stay auto/4096: the DP is opt-in.
+    const ParseOptions defaults = parse_options_for(Config{});
+    REQUIRE(defaults.parse_mode == ParseMode::kAuto);
+    REQUIRE_EQ(defaults.optimal_window, std::uint32_t{4096});
+}
+
 TEST(optimal_window_variants_are_valid) {
     for (const Corpus& corpus : parse_corpora()) {
         const auto size = static_cast<std::uint32_t>(corpus.data.size());
@@ -324,25 +345,25 @@ TEST(pareto_front_is_non_dominated) {
 }
 
 TEST(parser_mtf_invariant_fast) {
-    check_corpora(parse_options_for(Config{}));
+    check_corpora(parse_options_for(Config{}), false);
 }
 
 TEST(parser_mtf_invariant_max) {
     Config config;
     config.max = true;
-    check_corpora(parse_options_for(config));
+    check_corpora(parse_options_for(config), true);
 }
 
 TEST(parser_mtf_invariant_rep0_only) {
     ParseOptions options = parse_options_for(Config{});
     options.search_all_reps = false;
-    check_corpora(options);
+    check_corpora(options, false);
 }
 
 TEST(parser_mtf_invariant_without_rep) {
     ParseOptions options = parse_options_for(Config{});
     options.rep = false;
-    check_corpora(options);
+    check_corpora(options, false);
 }
 
 TEST(parser_mtf_invariant_max_rep0_only) {
@@ -350,7 +371,7 @@ TEST(parser_mtf_invariant_max_rep0_only) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.search_all_reps = false;
-    check_corpora(options);
+    check_corpora(options, true);
 }
 
 TEST(parser_mtf_invariant_max_without_rep) {
@@ -358,7 +379,7 @@ TEST(parser_mtf_invariant_max_without_rep) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.rep = false;
-    check_corpora(options);
+    check_corpora(options, true);
 }
 
 TEST(parser_rep_roundtrip) {

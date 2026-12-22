@@ -47,7 +47,10 @@ inline constexpr std::uint8_t kKnownFlags = kFlagLz | kFlagRep | kFlagLitCtx;
 
 inline constexpr std::uint8_t kDefaultLanes = static_cast<std::uint8_t>(rans::kDefaultLanes);
 inline constexpr std::uint8_t kDefaultRansScaleBits = static_cast<std::uint8_t>(rans::kScaleBits);
-inline constexpr std::uint8_t kDefaultSegmentShift = 16;
+// The 64 KiB segmentation value: the only non-zero value the format allows.
+// It is NOT the Config default (that one is 0, one segment per block); the
+// name deliberately does not say "default".
+inline constexpr std::uint8_t kSegmentedShift = 16;
 inline constexpr std::uint32_t kDefaultSubstreamSize = lz::kSegmentSize;
 inline constexpr std::uint8_t kMinMatch = static_cast<std::uint8_t>(lz::kMinMatch);
 inline constexpr std::uint32_t kDefaultMaxMatch = lz::kMaxMatchEnc;
@@ -59,7 +62,7 @@ struct CodecParams {
     std::uint8_t lanes = kDefaultLanes;
     std::uint8_t rans_scale_bits = kDefaultRansScaleBits;
     std::uint8_t flags = kFlagLz | kFlagRep | kFlagLitCtx;
-    std::uint8_t segment_shift = kDefaultSegmentShift;
+    std::uint8_t segment_shift = kSegmentedShift;
     std::uint8_t min_match = kMinMatch;
     std::uint8_t lit_ctx_bits = kMaxLitCtxBits;
     std::uint8_t rep_count = kRepCount;

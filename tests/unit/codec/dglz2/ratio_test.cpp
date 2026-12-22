@@ -35,7 +35,7 @@
 //
 // Every header dglz2.cpp includes is pre-included first, so the rename macros
 // only rewrite names inside that file's own body.
-#include "byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 #include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/detail/dglz2/parser.hpp"
@@ -425,7 +425,7 @@ TEST(ratio_report) {
 // choice trades ratio against decode parallelism, so the numbers are printed
 // rather than asserted. Features are forced so the comparison isolates the
 // structure. Gain is relative to the default segment_shift 16 / lanes 8.
-TEST(parameter_sweep_report) {
+TEST(config_sweep_report) {
     if (!env_flag("DIGAMMA_RATIO_SWEEP")) {
         std::cout << "\n[sweep] skipped (set DIGAMMA_RATIO_SWEEP=1 to run)\n";
         return;

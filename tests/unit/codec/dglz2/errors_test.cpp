@@ -135,6 +135,30 @@ public:
     }
 };
 
+// A parse backend whose tokens cover the block and stay in bounds, but whose
+// REP code lies about the MTF state: rep_index 0 while rep[0] is still 1, the
+// distance being 2. Accepting it would make the payload decode to other bytes.
+class LyingRepParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "lying-rep";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, 10));
+        tokens.push_back(digamma::codec::dglz2::Token::match(10, 100, 2, 0));  // rep[0] is 1, not 2
+        tokens.push_back(digamma::codec::dglz2::Token::literal(110, size - 110));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
 FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
     FrameSlot slot;
     std::size_t offset = layout.frames_offset;
@@ -482,6 +506,19 @@ TEST(error_parse_backend_tokens_are_validated) {
     const std::vector<std::byte> decoded =
         decompress_ok(result.bytes, static_cast<std::uint32_t>(data.size()), params_of(Config{}));
     REQUIRE(decoded == data);
+}
+
+TEST(error_parse_backend_rep_tokens_are_validated) {
+    // In-bounds tokens whose REP code contradicts the MTF state are rejected
+    // too: the payload must be the CPU one, not a stream that decodes to other
+    // bytes.
+    const std::vector<std::byte> data = text_bytes(1000);
+    LyingRepParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
 }
 
 TEST(out_of_memory_is_reported) {

@@ -52,6 +52,12 @@ struct Config {
     bool rep = true;
     std::uint8_t lit_ctx_bits = 3;
     bool adaptive = true;
+    // Parser selection (opt-in): kAuto keeps the greedy priced walk of the max
+    // preset, kOptimal runs the windowed optimal DP with `optimal_window`
+    // positions of look-ahead, kGreedy forces the walk. Informational in the
+    // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
+    ParseMode parse_mode = ParseMode::kAuto;
+    std::uint32_t optimal_window = 4096;
 
     // Checks every field this version defines. compress(), decompress() and
     // params_of() reject an invalid configuration.
@@ -59,7 +65,7 @@ struct Config {
         if (lanes == 0 || lanes > rans::kMaxLanes) {
             return Status::kInvalid;
         }
-        if (segment_shift != 0 && segment_shift != kDefaultSegmentShift) {
+        if (segment_shift != 0 && segment_shift != kSegmentedShift) {
             return Status::kInvalid;
         }
         if (max_window == 0 || max_window > lz::kMaxWindow) {

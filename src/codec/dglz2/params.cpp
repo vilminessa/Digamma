@@ -2,7 +2,7 @@
 
 #include <new>
 
-#include "byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 
 namespace digamma::codec::dglz2 {
 namespace {
@@ -20,9 +20,9 @@ void write_params(const CodecParams& params, std::byte* out) noexcept {
     out[5] = static_cast<std::byte>(params.min_match);
     out[6] = static_cast<std::byte>(params.lit_ctx_bits);
     out[7] = static_cast<std::byte>(params.rep_count);
-    detail::store_u32_le(out + 8, params.substream_size);
-    detail::store_u32_le(out + 12, params.max_match);
-    detail::store_u32_le(out + 16, params.window);
+    store_u32_le(out + 8, params.substream_size);
+    store_u32_le(out + 12, params.max_match);
+    store_u32_le(out + 16, params.window);
     out[20] = static_cast<std::byte>(params.parse_mode);
     out[21] = static_cast<std::byte>(params.dist_mode);
     // out[22..23] reserved
@@ -43,7 +43,7 @@ bool CodecParams::valid() const noexcept {
     if ((flags & kKnownFlags) != flags || (flags & kFlagLz) == 0) {
         return false;
     }
-    if (segment_shift != 0 && segment_shift != kDefaultSegmentShift) {
+    if (segment_shift != 0 && segment_shift != kSegmentedShift) {
         return false;
     }
     if (min_match != kMinMatch) {
@@ -117,12 +117,12 @@ Status decode_params(std::span<const std::byte> data, CodecParams& out) noexcept
     parsed.min_match = std::to_integer<std::uint8_t>(data[5]);
     parsed.lit_ctx_bits = std::to_integer<std::uint8_t>(data[6]);
     parsed.rep_count = std::to_integer<std::uint8_t>(data[7]);
-    parsed.substream_size = detail::load_u32_le(data.data() + 8);
-    parsed.max_match = detail::load_u32_le(data.data() + 12);
-    parsed.window = detail::load_u32_le(data.data() + 16);
+    parsed.substream_size = load_u32_le(data.data() + 8);
+    parsed.max_match = load_u32_le(data.data() + 12);
+    parsed.window = load_u32_le(data.data() + 16);
     parsed.parse_mode = std::to_integer<std::uint8_t>(data[20]);
     parsed.dist_mode = std::to_integer<std::uint8_t>(data[21]);
-    if (detail::load_u16_le(data.data() + 22) != 0) {
+    if (load_u16_le(data.data() + 22) != 0) {
         return Status::kInvalid;
     }
 

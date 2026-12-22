@@ -390,19 +390,24 @@ private:
 };
 
 // Reference parse backend: the codec's own CPU parser, exactly the direct path
-// compress() took before the seam. It never declines and never throws.
+// compress() took before the seam. It never declines and never throws: an
+// allocation failure of the parser is reported as kOutOfMemory.
 class CpuParseBackend final : public ParseBackend {
 public:
     [[nodiscard]] const char* name() const noexcept override { return "cpu"; }
 
     [[nodiscard]] ParseOutcome parse(const ParseJob& job,
                                      std::vector<Token>& tokens) override {
-        ++metrics_.calls;
-        tokens = codec::dglz2::parse(job.data, job.options);
-        metrics_.bytes += job.data.size();
-        metrics_.tokens += tokens.size();
-        ++metrics_.accelerated_calls;
-        return {BackendError::kOk, Status::kOk};
+        try {
+            ++metrics_.calls;
+            tokens = codec::dglz2::parse(job.data, job.options);
+            metrics_.bytes += job.data.size();
+            metrics_.tokens += tokens.size();
+            ++metrics_.accelerated_calls;
+            return {BackendError::kOk, Status::kOk};
+        } catch (const std::bad_alloc&) {
+            return {BackendError::kOk, Status::kOutOfMemory};
+        }
     }
 
     [[nodiscard]] ParseMetrics take_metrics() noexcept override {
