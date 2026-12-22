@@ -140,37 +140,48 @@ Result<OpenedArchive> open_archive(const std::filesystem::path& path, const Code
 }
 
 Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t index) {
-    if (index >= archive.blocks.size()) {
-        return {CoreError::kFormatError, "block index " + std::to_string(index) + " out of range"};
-    }
-    const format::BlockIndexEntry& entry = archive.blocks[static_cast<std::size_t>(index)];
-
-    format::Result<std::vector<std::byte>> payload = archive.reader.read_block_payload(index);
-    if (!payload.ok()) {
-        // Reading the payload touches the filesystem: keep an I/O failure an
-        // I/O error instead of degrading it to a format error.
-        if (payload.error() == format::FormatError::kIoError) {
-            return {CoreError::kIoError, "cannot read block " + std::to_string(index)};
+    // The core API reports failures through Status, never exceptions: an
+    // allocation failure while unpacking (STORE assign, DGLZ2 resize, ...)
+    // becomes kOutOfMemory like in the chunk decoder.
+    try {
+        if (index >= archive.blocks.size()) {
+            return {CoreError::kFormatError, "block index " + std::to_string(index) + " out of range"};
         }
-        return format_status(payload.error(), "block " + std::to_string(index));
-    }
+        const format::BlockIndexEntry& entry = archive.blocks[static_cast<std::size_t>(index)];
 
-    std::vector<std::byte> data;
-    const Status status = decompress_codec(entry.codec_id, payload.value(), entry.uncompressed_size,
-                                           archive.codec_table, data, archive.codec_context);
-    if (!status.ok()) {
-        return status;
-    }
-    if (data.size() != entry.uncompressed_size) {
-        return {CoreError::kFormatError, "decompressed size mismatch in block " + std::to_string(index)};
-    }
-
-    if ((entry.flags & format::kBlkfChecksum) != 0 && entry.checksum_alg == 1) {
-        if (static_cast<std::uint64_t>(util::crc32c(data)) != entry.checksum) {
-            return {CoreError::kChecksumMismatch, "block " + std::to_string(index) + " checksum mismatch"};
+        format::Result<std::vector<std::byte>> payload = archive.reader.read_block_payload(index);
+        if (!payload.ok()) {
+            // Reading the payload touches the filesystem: keep an I/O failure an
+            // I/O error instead of degrading it to a format error.
+            if (payload.error() == format::FormatError::kIoError) {
+                return {CoreError::kIoError, "cannot read block " + std::to_string(index)};
+            }
+            return format_status(payload.error(), "block " + std::to_string(index));
         }
+
+        std::vector<std::byte> data;
+        const Status status = decompress_codec(entry.codec_id, payload.value(),
+                                               entry.uncompressed_size, archive.codec_table, data,
+                                               archive.codec_context);
+        if (!status.ok()) {
+            return status;
+        }
+        if (data.size() != entry.uncompressed_size) {
+            return {CoreError::kFormatError,
+                    "decompressed size mismatch in block " + std::to_string(index)};
+        }
+
+        if ((entry.flags & format::kBlkfChecksum) != 0 && entry.checksum_alg == 1) {
+            if (static_cast<std::uint64_t>(util::crc32c(data)) != entry.checksum) {
+                return {CoreError::kChecksumMismatch,
+                        "block " + std::to_string(index) + " checksum mismatch"};
+            }
+        }
+        return data;
+    } catch (const std::bad_alloc&) {
+        // No message: building one could allocate again while memory is short.
+        return {CoreError::kOutOfMemory};
     }
-    return data;
 }
 
 std::vector<std::string> entry_paths(const format::Toc& toc) {

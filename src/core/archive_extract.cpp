@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -207,7 +208,8 @@ private:
 
 }  // namespace
 
-Result<void> extract_archive(const std::filesystem::path& archive_path, const ExtractOptions& options) {
+Result<void> extract_archive(const std::filesystem::path& archive_path, const ExtractOptions& options)
+try {
     // Resource limits for the whole operation; the rANS backend they resolve
     // to is handed to the codec registry for every block decode.
     const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
@@ -523,10 +525,13 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
         return Result<void>(Status(CoreError::kOk, std::move(message)));
     }
     return {};
+} catch (const std::bad_alloc&) {
+    // The core API reports failures through Status, never exceptions.
+    return {CoreError::kOutOfMemory};
 }
 
 Result<TestReport> test_archive_report(const std::filesystem::path& archive_path,
-                                       const TestOptions& options) {
+                                       const TestOptions& options) try {
     const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
     const Result<ResourceScope, ResourceError> resource_scope =
         ResourceScope::begin(options.resources, *resource_backend);
@@ -604,9 +609,11 @@ Result<TestReport> test_archive_report(const std::filesystem::path& archive_path
     report.dglz2_backend = dglz2_backend->name();
     report.vram_budget_bytes = resource_scope.value().snapshot().pool_budget_bytes;
     return report;
+} catch (const std::bad_alloc&) {
+    return CoreError::kOutOfMemory;
 }
 
-Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) {
+Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) try {
     const Result<TestReport> report = test_archive_report(archive_path, options);
     if (!report.ok()) {
         return report.status();
@@ -617,6 +624,8 @@ Result<void> test_archive(const std::filesystem::path& archive_path, const TestO
                                        " block(s) not verified (unsupported checksum algorithm)"));
     }
     return {};
+} catch (const std::bad_alloc&) {
+    return {CoreError::kOutOfMemory};
 }
 
 }  // namespace digamma::core

@@ -20,7 +20,8 @@ namespace digamma::core {
 namespace {
 
 // CPU-only backend: no accelerator, no power control, no memory pool. It is
-// what make_resource_backend() returns until a CUDA / NVML backend exists.
+// what make_resource_backend() returns in a build without CUDA (with CUDA the
+// backend comes from src/cuda).
 class NullResourceBackend final : public ResourceBackend {
 public:
     ResourceError enumerate(std::vector<DeviceResources>& out) override {

@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/core/writer.hpp"
 #include "digamma/fs/path.hpp"
 #include "digamma/version.hpp"
 
@@ -436,13 +437,17 @@ ParseResult parse(std::span<const std::string> argv) {
                     break;
                 case OptionId::kDevice: {
                     core::ResourceLimits& resources = options.resources;
+                    options.resources_requested = true;
                     if (value == "auto") {
                         resources.device.reset();
+                        options.device_selector = "auto";
                     } else if (value == "cpu") {
                         resources.device = -1;
+                        options.device_selector = "cpu";
                     } else if (value == "gpu") {
                         resources.device.reset();
                         resources.allow_cpu_fallback = false;
+                        options.device_selector = "gpu";
                     } else {
                         std::string_view text = value;
                         if (starts_with(text, "gpu:")) {
@@ -456,16 +461,20 @@ ParseResult parse(std::span<const std::string> argv) {
                         }
                         resources.device = device;
                         resources.allow_cpu_fallback = false;
+                        options.device_selector = "gpu:" + std::to_string(device);
                     }
                     break;
                 }
                 case OptionId::kNoCpuFallback:
                     options.resources.allow_cpu_fallback = false;
+                    options.resources_requested = true;
                     break;
                 case OptionId::kCpuFallback:
                     options.resources.allow_cpu_fallback = true;
+                    options.resources_requested = true;
                     break;
                 case OptionId::kGpuMaxMemory:
+                    options.resources_requested = true;
                     if (!value.empty() && value.back() == '%') {
                         return fail(result, ParseError::kInvalidValue,
                             "percentage memory limits are not supported, use an absolute size "
@@ -671,7 +680,7 @@ void print_help(std::ostream& out) {
     out << "  --progress=MODE   auto, bar, plain, none or json\n";
     out << "  -bd               disable progress (same as --progress=none)\n";
     out << "  --dry-run         show what would be done (not supported yet)\n";
-    out << "  --codec=NAME      compression codec for add: store, dglz or dglz2\n";
+    out << "  --codec=NAME      compression codec for add: " << core::codec_name_list() << '\n';
     out << "  -p[PASS]          set a password (not supported yet)\n";
     out << "  --password[=PASS] set a password (not supported yet)\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";

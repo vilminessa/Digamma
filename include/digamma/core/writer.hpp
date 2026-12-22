@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "digamma/core/errors.hpp"
@@ -74,6 +75,10 @@ struct AddOptions {
 // Resolves a codec name ("store", "dglz", "dglz2") to its numeric id. Returns
 // nullopt for a name this build does not know.
 [[nodiscard]] std::optional<std::uint16_t> codec_id_by_name(std::string_view name) noexcept;
+
+// Lists the codecs this build knows in registry order, e.g.
+// "store, dglz or dglz2" (for help and error messages).
+[[nodiscard]] std::string codec_name_list();
 
 // True when the writer can produce blocks with codec `id` in this build: the
 // codec is registered and either is STORE or has a compressor.

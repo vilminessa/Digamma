@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -424,12 +425,18 @@ std::int64_t now_ns() {
 }  // namespace
 
 Result<void> create_archive(const std::filesystem::path& archive,
-                            std::span<const std::filesystem::path> items, const AddOptions& options) {
+                            std::span<const std::filesystem::path> items,
+                            const AddOptions& options) try {
     // Resolve the resource limits for the whole operation (RAII: restored on
-    // every exit path). The writer itself is CPU-only, so no rANS backend.
+    // every exit path). The writer itself is CPU-only, so it resolves a CPU
+    // snapshot: an explicit GPU selection must not reserve VRAM for work that
+    // can never use it.
     const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
+    ResourceLimits writer_limits = options.resources;
+    writer_limits.device = -1;
+    writer_limits.device_uuid.reset();
     const Result<ResourceScope, ResourceError> resource_scope =
-        ResourceScope::begin(options.resources, *resource_backend);
+        ResourceScope::begin(writer_limits, *resource_backend);
     if (!resource_scope.ok()) {
         return detail::resource_status(resource_scope.error());
     }
@@ -585,7 +592,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
         entry.codec_id = used;
         entry.name = text_bytes(codec->name);
         std::vector<std::byte> params;
-        if (const Status encoded = codec->encode_params(params); !encoded.ok()) {
+        if (const Status encoded =
+                codec->encode_params(options.compression == Compression::kMax, params);
+            !encoded.ok()) {
             return encoded;
         }
         entry.params = std::move(params);
@@ -712,6 +721,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
     }
     temp_guard.release();
     return {};
+} catch (const std::bad_alloc&) {
+    // The core API reports failures through Status, never exceptions.
+    return {CoreError::kOutOfMemory};
 }
 
 }  // namespace digamma::core

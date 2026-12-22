@@ -60,8 +60,8 @@ function(expect_content path expected)
 endfunction()
 
 # Overwrites one byte of a binary file with a different value. The byte is
-# XORed with 0xFF, which never yields a NUL. Only implemented on Windows,
-# where the test suite runs; the case is skipped elsewhere.
+# XORed with 0xFF, which never yields a NUL. Only implemented on Windows (via
+# PowerShell), where the CLI test suite runs; callers must skip elsewhere.
 function(corrupt_byte path offset)
     if(NOT WIN32)
         message(STATUS "byte corruption is only implemented on Windows, skipping")
@@ -223,14 +223,20 @@ elseif(CASE STREQUAL "codec_selection")
     expect_contains("${last_err}" "--codec")
 
 elseif(CASE STREQUAL "checksum_mismatch")
-    # 16 KiB of text, stored uncompressed, then one payload byte is flipped.
-    string(REPEAT "0123456789abcdef" 1024 payload)
-    file(WRITE "${work}/data.txt" "${payload}")
-    run_dgm(0 a -mx=0 archive.v6 data.txt)
-    # First block: 4096-aligned start + 32-byte block header; offset 4144 is
-    # inside the stored payload.
-    corrupt_byte("${work}/archive.v6" 4144)
-    run_dgm(5 t archive.v6)
+    # Byte corruption goes through PowerShell, so the case only runs on
+    # Windows; elsewhere it is skipped instead of failing.
+    if(WIN32)
+        # 16 KiB of text, stored uncompressed, then one payload byte is flipped.
+        string(REPEAT "0123456789abcdef" 1024 payload)
+        file(WRITE "${work}/data.txt" "${payload}")
+        run_dgm(0 a -mx=0 archive.v6 data.txt)
+        # First block: 4096-aligned start + 32-byte block header; offset 4144 is
+        # inside the stored payload.
+        corrupt_byte("${work}/archive.v6" 4144)
+        run_dgm(5 t archive.v6)
+    else()
+        message(STATUS "checksum_mismatch: byte corruption needs PowerShell, skipping")
+    endif()
 
 elseif(CASE STREQUAL "unsupported_checksum")
     file(WRITE "${work}/data.txt" "some data to pack into a block")
@@ -276,6 +282,9 @@ elseif(CASE STREQUAL "usage_errors")
     run_dgm(3 l archive.v6 -so)
     run_dgm(3 l archive.v6 --dry-run)
     run_dgm(3 l archive.v6 --codec=lzma)
+    # Resource switches are only accepted by commands that use or display them.
+    run_dgm(3 l archive.v6 --device=cpu)
+    expect_contains("${last_err}" "not supported by command")
     run_dgm(3 a archive.v6 a.txt --overwrite=skip)
 
 elseif(CASE STREQUAL "json_documents")
@@ -324,6 +333,10 @@ elseif(CASE STREQUAL "json_documents")
         fail("unexpected add schema: ${add_schema}")
     endif()
 
+    # One entry is singular in the human listing.
+    run_dgm(0 l second.v6)
+    expect_contains("${last_out}" "1 entry")
+
 elseif(CASE STREQUAL "utf8_names")
     file(WRITE "${work}/файл.txt" "привет\n")
     run_dgm(0 a "архив.v6" "файл.txt")
@@ -364,6 +377,11 @@ elseif(CASE STREQUAL "gpu_resources")
     expect_contains("${last_out}" "vram-limit 64.0 MiB")
     expect_contains("${last_out}" "cpu-fallback no")
 
+    # The selector that was requested is echoed, even when --cpu-fallback
+    # overrides the fallback bit afterwards.
+    run_dgm(0 i --device=gpu --cpu-fallback)
+    expect_contains("${last_out}" "device gpu, cpu-fallback yes")
+
     # An explicit device that does not exist is an error (independent of the
     # hardware: the index is out of range even with a GPU).
     run_dgm(2 t archive.v6 --device=1000)
@@ -387,7 +405,8 @@ elseif(CASE STREQUAL "gpu_resources")
     run_dgm(0 t archive.v6 --gpu-max-memory=1)
     expect_contains("${last_err}" "Checked 1 block")
 
-    # Default behaviour without --device stays on the CPU.
+    # Default behaviour without --device: auto selection (GPU when usable,
+    # CPU otherwise), and the archive still verifies.
     run_dgm(0 t archive.v6)
     expect_contains("${last_err}" "Checked 1 block")
 

@@ -103,8 +103,8 @@ public:
     [[nodiscard]] virtual ResourceStats stats() const = 0;
 };
 
-// Creates the backend for this build: the CPU stub until the CUDA backend
-// lands (DIGAMMA_HAS_CUDA selects it).
+// Creates the backend for this build: the CPU stub or the CUDA/NVML backend
+// (DIGAMMA_HAS_CUDA selects it).
 [[nodiscard]] std::unique_ptr<ResourceBackend> make_resource_backend();
 
 // RAII handle: apply() on begin, restore() exactly once on destruction.
