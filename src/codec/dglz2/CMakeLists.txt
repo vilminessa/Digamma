@@ -4,6 +4,7 @@
 set(DIGAMMA_CODEC_DGLZ2_SOURCES
     backend.cpp
     dglz2.cpp
+    filters.cpp
     match_finder.cpp
     params.cpp
     parser.cpp
