@@ -793,7 +793,7 @@ TEST(resources_and_rans_metrics) {
         REQUIRE(read_file(gpu.out_dir / "text" / "data.bin") == data);
     } else {
         REQUIRE(!selected.ok());
-        REQUIRE_EQ(selected.error(), CoreError::kUnsupportedEntry);
+        REQUIRE_EQ(selected.error(), CoreError::kInvalidArgument);
     }
 
     TestOptions gpu_test;
@@ -804,7 +804,7 @@ TEST(resources_and_rans_metrics) {
         REQUIRE(selected_test.value().rans_frames > 0);
     } else {
         REQUIRE(!selected_test.ok());
-        REQUIRE_EQ(selected_test.error(), CoreError::kUnsupportedEntry);
+        REQUIRE_EQ(selected_test.error(), CoreError::kInvalidArgument);
     }
 
     ExtractOptions missing = extract;
@@ -812,16 +812,13 @@ TEST(resources_and_rans_metrics) {
     missing.resources.device = 1000;  // no machine has this many devices
     const Result<void> refused = extract_archive(archive, missing);
     REQUIRE(!refused.ok());
-    REQUIRE_EQ(refused.error(), CoreError::kUnsupportedEntry);
+    REQUIRE_EQ(refused.error(), CoreError::kInvalidArgument);
 
+    // The writer is CPU-only: it resolves a CPU snapshot, so a GPU index is
+    // accepted but never reserves VRAM (and never requires a GPU).
     AddOptions add;
     add.resources.device = 0;
     const Result<void> add_result = create_archive(tree.root() / "gpu.v6", items, add);
-    if (gpu_available) {
-        REQUIRE(add_result.ok());
-    } else {
-        REQUIRE(!add_result.ok());
-        REQUIRE_EQ(add_result.error(), CoreError::kUnsupportedEntry);
-        REQUIRE(!std::filesystem::exists(tree.root() / "gpu.v6"));
-    }
+    REQUIRE(add_result.ok());
+    REQUIRE(std::filesystem::exists(tree.root() / "gpu.v6"));
 }
