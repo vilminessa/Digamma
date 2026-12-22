@@ -29,6 +29,18 @@ public:
         values_[0] = distance;
     }
 
+    // The slot holding `distance`, or -1. The state may hold one distance in
+    // several slots (it starts as {1, 1, 1, 1}); use() of any copy leaves the
+    // same state, so the earliest slot is the canonical index.
+    [[nodiscard]] int find(std::uint32_t distance) const noexcept {
+        for (std::size_t index = 0; index < values_.size(); ++index) {
+            if (values_[index] == distance) {
+                return static_cast<int>(index);
+            }
+        }
+        return -1;
+    }
+
 private:
     std::array<std::uint32_t, 4> values_{1, 1, 1, 1};
 };
@@ -60,7 +72,12 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
     std::optional<Candidate> best;
     if (hash) {
         if (const std::optional<Match> chain = finder.find_best(position, *hash, options.max_match)) {
-            best = Candidate{chain->length, chain->distance, -1};
+            // The chain may land on a distance the MTF state already holds:
+            // that is a REP, not a new distance. Classifying it here saves the
+            // D0/D1/D2 bytes and keeps the move-to-front update in sync with
+            // what the decoder will do.
+            const int rep_index = options.rep ? reps.find(chain->distance) : -1;
+            best = Candidate{chain->length, chain->distance, rep_index};
         }
     }
     if (!options.rep) {
@@ -75,15 +92,9 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
             continue;
         }
         // The MTF state may hold the same distance in several slots (it starts
-        // as {1, 1, 1, 1}): search each distinct distance once.
-        bool duplicate = false;
-        for (std::size_t earlier = 0; earlier < index; ++earlier) {
-            if (reps[earlier] == distance) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate) {
+        // as {1, 1, 1, 1}): search each distinct distance once, at its
+        // canonical slot.
+        if (reps.find(distance) != static_cast<int>(index)) {
             continue;
         }
         // Allow the comparison to reach the current best: a rep of equal

@@ -5,6 +5,7 @@ add_executable(digamma_dglz2_test
     lit_ctx_test.cpp
     match_finder_test.cpp
     params_test.cpp
+    parser_test.cpp
     ratio_test.cpp
     reconstruct_test.cpp
     registry_test.cpp
