@@ -72,6 +72,9 @@ constexpr std::int32_t kLiteralBits = 8;
 // ML stream: lz_value(length - 3). The stream is strongly peaked on the common
 // lengths (measured H ~ 0.8-2.5 bits), so the base is low; one extra bit per
 // doubling keeps long matches preferred without pricing them out.
+//
+// Precondition: length >= lz::kMinMatch. A match token is never shorter - the
+// decoder's own minimum is 3 - and length 0 would make bit_width() underflow.
 [[nodiscard]] constexpr std::int32_t ml_price(std::uint32_t length) noexcept {
     // Base price plus one bit per doubling of the length.
     return 2 + static_cast<std::int32_t>(std::bit_width(length) - 1);
@@ -83,13 +86,19 @@ constexpr std::int32_t kLiteralBits = 8;
 constexpr std::int32_t kRepBits[4] = {1, 10, 11, 12};
 constexpr std::int32_t kNewDistanceRepBits = 3;
 
-// D0/D1/D2: the low byte is nearly uniform (measured ~8 bits); the upper bytes
-// are mostly zero - the cheapest symbol of their stream - and cost close to a
-// raw byte when they carry information.
+// D0/D1/D2, from the stream entropies of the ratio report (forced REP+LIT_CTX):
+// D0 carries nearly all of the distance information and is close to uniform
+// (measured H ~ 8 bits); D1/D2 are zero for distances below 256 / 65536 and
+// the zero symbol is the cheapest of its stream (~1 bit), while a non-zero
+// upper byte is rare. The 5 bits of a non-zero upper byte are an empirical
+// middle ground (the measured per-symbol cost ranges ~2-6 bits depending on
+// the corpus), not an entropy estimate.
 constexpr std::int32_t kD0Bits = 8;
 constexpr std::int32_t kDZeroBits = 1;
 constexpr std::int32_t kDNonZeroBits = 5;
 
+// The D0/D1/D2 bytes a new distance writes; D1/D2 are only present (and only
+// priced) while the code needs them.
 [[nodiscard]] constexpr std::int32_t distance_price(std::uint32_t distance) noexcept {
     const std::uint32_t dcode = distance - 1;
     std::int32_t bits = kD0Bits;
@@ -112,16 +121,24 @@ constexpr std::int32_t kDNonZeroBits = 5;
     return ml + kNewDistanceRepBits + distance_price(candidate.distance);
 }
 
-// Estimated bits a candidate saves over coding its bytes as literals.
-[[nodiscard]] std::int32_t score(const Candidate& candidate, bool rep) noexcept {
-    return kLiteralBits * static_cast<std::int32_t>(candidate.length) - match_price(candidate, rep);
+// Estimated bits a candidate saves over coding its bytes as literals. 64-bit:
+// the format allows a match of up to 2^32 - 1 bytes, and 8 * length does not
+// fit 32 bits above 2^28 (the configured max_match is 1 MiB today, but the
+// parser only sees ParseOptions).
+[[nodiscard]] std::int64_t score(const Candidate& candidate, bool rep) noexcept {
+    return static_cast<std::int64_t>(kLiteralBits) * static_cast<std::int64_t>(candidate.length) -
+           static_cast<std::int64_t>(match_price(candidate, rep));
 }
 
 // True when `candidate` saves more bits than `current`. On an equal gain the
-// REP code wins: it keeps the MTF state instead of shifting a distance in.
+// REP code wins. The rule is harmless when the estimate is exactly equal: a
+// REP code is never more expensive than writing the distance, and it leaves
+// the MTF state in a different shape - for a duplicated distance use(i) and
+// insert(X) give different states - so one fixed tie-break keeps the parse
+// deterministic.
 bool better(const Candidate& candidate, const Candidate& current, bool rep) {
-    const std::int32_t candidate_score = score(candidate, rep);
-    const std::int32_t current_score = score(current, rep);
+    const std::int64_t candidate_score = score(candidate, rep);
+    const std::int64_t current_score = score(current, rep);
     if (candidate_score != current_score) {
         return candidate_score > current_score;
     }

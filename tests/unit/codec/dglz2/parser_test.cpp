@@ -158,6 +158,17 @@ void expect_match(const std::vector<Token>& tokens, std::uint32_t position, std:
     REQUIRE_EQ(token->rep_index, static_cast<std::int8_t>(rep_index));
 }
 
+void require_same_tokens(const std::vector<Token>& left, const std::vector<Token>& right) {
+    REQUIRE_EQ(left.size(), right.size());
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        REQUIRE_EQ(left[index].position, right[index].position);
+        REQUIRE_EQ(left[index].length, right[index].length);
+        REQUIRE_EQ(left[index].distance, right[index].distance);
+        REQUIRE_EQ(left[index].rep_index, right[index].rep_index);
+        REQUIRE_EQ(left[index].kind, right[index].kind);
+    }
+}
+
 }  // namespace
 
 TEST(parser_mtf_invariant_fast) {
@@ -246,25 +257,25 @@ TEST(fast_preset_searches_rep1) {
     REQUIRE(match_at(literals, kRun + 1) == nullptr);
 }
 
-TEST(parser_is_deterministic) {
-    // The prices are integer constants, so the parse is a pure function of
-    // (data, options): two runs must agree token for token.
-    for (const bool use_max : {false, true}) {
-        Config config;
-        config.max = use_max;
-        const ParseOptions options = parse_options_for(config);
-        for (const Corpus& corpus : dglz2_test::corpora()) {
-            const std::vector<Token> first = parse(corpus.data, options);
-            const std::vector<Token> second = parse(corpus.data, options);
-            REQUIRE_EQ(first.size(), second.size());
-            for (std::size_t index = 0; index < first.size(); ++index) {
-                REQUIRE_EQ(first[index].position, second[index].position);
-                REQUIRE_EQ(first[index].length, second[index].length);
-                REQUIRE_EQ(first[index].distance, second[index].distance);
-                REQUIRE_EQ(first[index].rep_index, second[index].rep_index);
-                REQUIRE_EQ(first[index].kind, second[index].kind);
-            }
-        }
+TEST(parser_is_deterministic_across_runs) {
+    // A parse is a pure function of (data, options): an unrelated parse in
+    // between - another corpus, the other preset, REP switched off, so every
+    // path the parser has (MTF state, rep search, literal runs) is exercised
+    // differently - must not change the tokens. This guards against hidden
+    // mutable state (static tables, cached REP state) instead of repeating
+    // the same call twice.
+    const std::vector<Corpus> corpora = dglz2_test::corpora();
+    const ParseOptions fast = parse_options_for(Config{});
+    Config max_config;
+    max_config.max = true;
+    ParseOptions other = parse_options_for(max_config);
+    other.rep = false;
+    const Corpus& interleaved = corpora.back();
+    for (const Corpus& corpus : corpora) {
+        const std::vector<Token> first = parse(corpus.data, fast);
+        (void)parse(interleaved.data, other);
+        const std::vector<Token> second = parse(corpus.data, fast);
+        require_same_tokens(first, second);
     }
 }
 
@@ -310,6 +321,42 @@ TEST(cost_aware_rep_beats_a_longer_chain_match) {
         const Token* match = match_at(tokens, kPosition);
         REQUIRE(match != nullptr);
         REQUIRE_EQ(match->length, 4u);
+        REQUIRE_EQ(match->distance, 1u);
+        REQUIRE_EQ(match->rep_index, std::int8_t{0});
+    }
+}
+
+TEST(price_floor_reaches_the_shortest_rep) {
+    // The shortest match the decoder accepts (3 bytes, REP only) against a
+    // 5-byte chain match at distance 1000. Prices: chain = ML(5)=4 + REP-new 3
+    // + D0/D1/D2 14 = 21 (score 19); REP0 = ML(3)=3 + 1 = 4 (score 20). The
+    // price difference is 17 bits, so the search floor drops to 5 - 3 = 2 and
+    // the 3-byte REP is found; a floor of best.length - 1 = 4 would never
+    // measure it, although it wins (by one bit).
+    //
+    // Filler never contains 'A' (every byte >= 0x80):
+    //   100:   the far copy of data[1100..1105) - the chain target
+    //   1099:  four A - the run 1099..1102, so REP0 is 3 bytes at 1100.
+    std::vector<std::byte> data = dglz2_test::random_bytes(1200, 5);
+    for (std::byte& value : data) {
+        value = static_cast<std::byte>(std::to_integer<std::uint8_t>(value) | 0x80u);
+    }
+    constexpr std::uint32_t kFar = 100;
+    constexpr std::uint32_t kPosition = 1100;
+    plant(data, kPosition - 1, {0x41, 0x41, 0x41, 0x41});
+    plant(data, kFar,
+          {0x41, 0x41, 0x41, std::to_integer<std::uint8_t>(data[kPosition + 3]),
+           std::to_integer<std::uint8_t>(data[kPosition + 4])});
+
+    for (const bool use_max : {false, true}) {
+        Config config;
+        config.max = use_max;
+        const ParseOptions options = parse_options_for(config);
+        const std::vector<Token> tokens = parse(data, options);
+        check_mtf_invariant(data, tokens, options);
+        const Token* match = match_at(tokens, kPosition);
+        REQUIRE(match != nullptr);
+        REQUIRE_EQ(match->length, 3u);
         REQUIRE_EQ(match->distance, 1u);
         REQUIRE_EQ(match->rep_index, std::int8_t{0});
     }
