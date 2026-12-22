@@ -113,13 +113,6 @@ constexpr std::int32_t kDNonZeroBits = 5;
     return kLiteralBits * static_cast<std::int32_t>(candidate.length) - match_price(candidate, rep);
 }
 
-// A deferred byte is not a free literal: it is coded in LIT, whose measured
-// cost on the ratio corpora is ~4 bits, while the coverage term above values
-// every byte at 8. The lazy step therefore demands this much more gain before
-// it gives up the match at the current position. It also absorbs the few bits
-// of error of the price model.
-constexpr std::int32_t kLazyMargin = 4;
-
 // True when `candidate` saves more bits than `current`. On an equal gain the
 // REP code wins: it keeps the MTF state instead of shifting a distance in.
 bool better(const Candidate& candidate, const Candidate& current, bool rep) {
@@ -224,9 +217,12 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
             const std::optional<std::uint32_t> next_hash = finder.insert_upto_and_hash(position + 1);
             const std::optional<Candidate> next =
                 best_at(finder, reps, options, position + 1, total, next_hash);
-            // Defer when the next match saves more bits than this one, not
-            // merely when it is longer; the deferred byte costs kLazyMargin.
-            if (next && score(*next, options.rep) > score(*match, options.rep) + kLazyMargin) {
+            // The lazy step stays length-based: the same deferral that pays for
+            // a cheaper REP code in the no-REP packing makes the token stream
+            // irregular and costs more when REP and LIT contexts are packed
+            // (measured +362 B on rep_records for -78 B without REP). Only the
+            // candidate choice above uses the prices.
+            if (next && next->length > match->length) {
                 ++position;
                 match = next;
             } else {

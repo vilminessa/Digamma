@@ -3,6 +3,7 @@
 // update), the fast preset must really try rep1..rep3, and the MTF rule of the
 // token stream must agree with the decoder's.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -229,25 +230,41 @@ TEST(compress_is_deterministic_with_rep) {
     REQUIRE(dglz2_test::compress_ok(data, config) == dglz2_test::compress_ok(data, config));
 }
 
-TEST(cost_aware_lazy_prefers_shorter_rep) {
-    // Layout: "ABCDEFGH" + 8 X + "QWERTY" + 8 X + 8 Z. At the second X run
-    // (position 22) the chain offers an 8-byte match at distance 14, but one
-    // byte later the distance-1 REP0 match is 7 bytes long. By the price model
-    // the REP (7 bytes, ~1 bit) saves more bits than the new-distance match
-    // (8 bytes, D0/D1/D2 plus the REP code), so the parser takes the literal
-    // at 22 and the shorter REP match at 23. A length-only lazy step keeps the
-    // 8-byte chain match instead.
-    const std::vector<std::byte> data =
-        dglz2_test::bytes_from("ABCDEFGHXXXXXXXXQWERTYXXXXXXXXZZZZZZZZ");
-    const ParseOptions options = parse_options_for(Config{});
-    const std::vector<Token> tokens = parse(data, options);
-    check_mtf_invariant(data, tokens, options);
-    REQUIRE(match_at(tokens, 22) == nullptr);
-    const Token* match = match_at(tokens, 23);
-    REQUIRE(match != nullptr);
-    REQUIRE_EQ(match->length, 7u);
-    REQUIRE_EQ(match->distance, 1u);
-    REQUIRE_EQ(match->rep_index, std::int8_t{0});
+TEST(cost_aware_rep_beats_a_longer_chain_match) {
+    // A 4-byte REP0 match against a 5-byte chain match at distance 70000. One
+    // REP symbol costs ~1 bit, a new distance spends its REP code plus
+    // D0/D1/D2 (~21 bits), so the shorter REP match saves 12 bits more; a pure
+    // length ordering keeps the chain match, and a one-byte search floor never
+    // even measures the 4-byte REP.
+    //
+    // Layout on filler that never contains 'A' (every byte >= 0x80):
+    //   1000:  "AAAAX"   <- the chain target
+    //   71000: "AAAAX"   <- and data[70999] = 'A': the run is 70999..71003,
+    //                       so the chain match is 5 bytes at distance 70000
+    //                       and the REP0 match is 4 bytes.
+    std::vector<std::byte> data = dglz2_test::random_bytes(72000, 1);
+    for (std::byte& value : data) {
+        value = static_cast<std::byte>(std::to_integer<std::uint8_t>(value) | 0x80u);
+    }
+    constexpr std::uint32_t kFar = 1000;
+    constexpr std::uint32_t kPosition = kFar + 70000;
+    const std::vector<std::byte> pattern = dglz2_test::bytes_from("AAAAX");
+    std::copy(pattern.begin(), pattern.end(), data.begin() + static_cast<std::ptrdiff_t>(kFar));
+    std::copy(pattern.begin(), pattern.end(), data.begin() + static_cast<std::ptrdiff_t>(kPosition));
+    data[kPosition - 1] = std::byte{'A'};
+
+    for (const bool use_max : {false, true}) {
+        Config config;
+        config.max = use_max;
+        const ParseOptions options = parse_options_for(config);
+        const std::vector<Token> tokens = parse(data, options);
+        check_mtf_invariant(data, tokens, options);
+        const Token* match = match_at(tokens, kPosition);
+        REQUIRE(match != nullptr);
+        REQUIRE_EQ(match->length, 4u);
+        REQUIRE_EQ(match->distance, 1u);
+        REQUIRE_EQ(match->rep_index, std::int8_t{0});
+    }
 }
 
 TEST(chain_match_is_classified_against_rep) {
