@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "stream_test_support.hpp"
+#include "workspace.hpp"  // src/codec/dglz2/workspace.hpp (internal)
 
 namespace {
 
@@ -113,4 +114,29 @@ TEST(stream_constructors_do_not_allocate) {
     // The threshold is back to normal.
     void* pointer = ::operator new(128);
     ::operator delete(pointer);
+}
+
+TEST(workspace_reuse_does_not_allocate) {
+    // Prime every buffer of the workspace and of the per-thread entropy
+    // backend with one full decode...
+    const std::vector<std::byte> input = text_bytes(16384);
+    const dglz2::CodecParams params = dglz2::params_of(dglz2::Config{});
+    const dglz2::Result payload = dglz2::compress(input);
+    REQUIRE_EQ(payload.status, Status::kOk);
+    dglz2::DecodeWorkspace workspace;
+    std::vector<std::byte> out(input.size());
+    REQUIRE_EQ(dglz2::decompress_into(payload.bytes, out, params, 16u << 20, workspace),
+               Status::kOk);
+    REQUIRE(out == input);
+
+    // ... then the same block again while every allocation of 64 bytes or
+    // more fails: a workspace that really reuses its buffers needs none.
+    bool decoded_ok = false;
+    {
+        FailWindow window(64);
+        decoded_ok =
+            dglz2::decompress_into(payload.bytes, out, params, 16u << 20, workspace) == Status::kOk;
+    }
+    REQUIRE(decoded_ok);
+    REQUIRE(out == input);
 }

@@ -53,7 +53,8 @@ constexpr std::size_t kStreamCount = 8;
         // more, so reject it before indexing (and before the shift below).
         return false;
     }
-    lit = LitModel{};
+    // The tables and LUTs may come from a previous block: overwrite them in
+    // place (build_lut keeps the capacity) instead of resetting the vectors.
     lit.ctx_bits = model.ctx_bits;
     lit.presence = model.presence;
     const std::size_t context_count = std::size_t{1} << model.ctx_bits;
@@ -179,7 +180,7 @@ public:
             return {BackendError::kOk, Status::kInvalid};
         }
         built_.fill(false);
-        LitModel lit_model;
+        LitModel& lit_model = lit_model_;
         bool lit_built = false;
         const rans::CoderParams params;
         for (const DecodeFrameJob& item : job.frames) {
@@ -210,7 +211,7 @@ public:
                     }
                     lit_built = true;
                 }
-                std::vector<std::byte> decoded;
+                std::vector<std::byte>& decoded = lit_decoded_;
                 const Status status =
                     decode_lit(frame.state, frame.lane_len, frame.payload, frame.raw_size,
                                max_output, lit_model, params, job.lanes, decoded);
@@ -334,6 +335,10 @@ private:
     Metrics metrics_{};
     std::array<rans::DecodeTable, 8> luts_{};  // one per DGLZ2 stream
     std::array<bool, 8> built_{};
+    // Reused across calls: the LIT model and the decoded literal buffer keep
+    // their capacity instead of being rebuilt for every block.
+    LitModel lit_model_{};
+    std::vector<std::byte> lit_decoded_;
 };
 
 // Reference block backend: the same decode_token_streams + reconstruct_into

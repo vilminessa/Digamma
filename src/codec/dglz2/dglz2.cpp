@@ -27,6 +27,7 @@
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "rans_ctx.hpp"
+#include "workspace.hpp"
 
 namespace digamma::codec::dglz2 {
 namespace {
@@ -40,12 +41,6 @@ constexpr std::size_t kStreamCount = dglz2::kStreamCount;
 
 // 256 frequencies of two bytes each.
 constexpr std::size_t kTableBytes = rans::kSymbols * 2;
-
-// One directory record per (stream, segment).
-struct SegmentEntry {
-    std::uint32_t raw_size = 0;
-    std::uint32_t comp_size = 0;
-};
 
 [[nodiscard]] std::uint8_t stream_bit(std::size_t index) noexcept {
     return static_cast<std::uint8_t>(1u << index);
@@ -1177,7 +1172,14 @@ private:
 
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                                  const CodecParams& params, std::uint32_t max_block_size,
-                                 Backend* entropy_backend, TokenBlock& out) {
+                                 Backend* entropy_backend, TokenBlock& out,
+                                 DecodeWorkspace* workspace = nullptr) {
+    // Every scratch buffer of the block lives in the workspace: an external
+    // one (batch decode) keeps its allocations across blocks, a local one
+    // behaves exactly like the previous stack locals.
+    DecodeWorkspace local;
+    DecodeWorkspace& ws = workspace != nullptr ? *workspace : local;
+
     if (params.version != kCodecParamsVersion) {
         // Unknown version: a feature of a later format, not corruption (the
         // same domain as decode_params() and the DGLZ v1 decoder).
@@ -1222,8 +1224,20 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
     std::size_t cursor = kHeaderSize;
 
+    // The token streams are filled in place: when the workspace keeps them
+    // from the previous block, their vectors keep their capacity.
+    TokenStreams& streams = out.streams;
+    for (std::vector<std::byte>& data : streams.data) {
+        data.clear();
+    }
+    for (std::vector<std::uint32_t>& sizes : streams.segment_sizes) {
+        sizes.clear();
+    }
+    streams.resize_segments(header.num_segments);
+
     // LIT context presence bitmap, then the context tables.
-    LitModel lit_model;
+    LitModel& lit_model = ws.lit_model;
+    lit_model.presence = 0;
     lit_model.ctx_bits = params.lit_ctx_bits;
     const std::size_t context_count = std::size_t{1} << params.lit_ctx_bits;
     if (lit_ctx) {
@@ -1247,7 +1261,7 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
 
     std::array<FrequencyTable, kStreamCount> tables{};
-    std::array<DecodeTable, kStreamCount> luts{};
+    std::array<DecodeTable, kStreamCount>& luts = ws.luts;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
@@ -1275,15 +1289,14 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     if (entry_count > (payload.size() - cursor) / 8) {
         return Status::kTruncated;
     }
-    std::vector<SegmentEntry> directory(entry_count);
+    ws.directory.clear();
+    ws.directory.resize(entry_count);
+    std::vector<SegmentEntry>& directory = ws.directory;
     for (SegmentEntry& entry : directory) {
         entry.raw_size = detail::load_u32_le(payload.data() + cursor);
         entry.comp_size = detail::load_u32_le(payload.data() + cursor + 4);
         cursor += 8;
     }
-
-    TokenStreams streams;
-    streams.resize_segments(header.num_segments);
 
     // First pass over the directory: validate every record (raw sizes, the
     // global raw budget and each frame size) before anything is reserved. A
@@ -1349,15 +1362,11 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     context_model.tables =
         std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
 
-    struct PendingFrame {
-        std::size_t stream = 0;
-        std::uint32_t segment = 0;
-        std::uint32_t raw_size = 0;
-        std::uint32_t out_offset = 0;
-    };
     FrameView frame;
-    std::vector<DecodeFrameJob> frame_jobs;
-    std::vector<PendingFrame> pending;
+    std::vector<DecodeFrameJob>& frame_jobs = ws.frame_jobs;
+    std::vector<PendingFrame>& pending = ws.pending;
+    frame_jobs.clear();
+    pending.clear();
     frame_jobs.reserve(entry_count);
     pending.reserve(entry_count);
     std::uint64_t total_raw = 0;
@@ -1417,7 +1426,8 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kCorrupt;  // bytes after the last frame
     }
 
-    std::vector<std::byte> token_buffer(static_cast<std::size_t>(total_raw));
+    std::vector<std::byte>& token_buffer = ws.token_buffer;
+    token_buffer.resize(static_cast<std::size_t>(total_raw));
     if (!frame_jobs.empty()) {
         const DecodeJob job{lanes, std::span<const rans::FrequencyTable>(tables), frame_jobs,
                             total_raw};
@@ -1434,7 +1444,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
 
     out.header = header;
-    out.streams = std::move(streams);
     return Status::kOk;
 }
 
@@ -1746,6 +1755,28 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
             return status;
         }
         return reconstruct_into_impl(block, params, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                       const CodecParams& params, std::uint32_t max_block_size,
+                       DecodeWorkspace& workspace) noexcept {
+    if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;
+    }
+    try {
+        // Same sequence as the plain path, but every scratch buffer of the
+        // block (and of the entropy backend, which is per thread) survives
+        // into the next call.
+        const Status status =
+            decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
+                                      max_block_size, nullptr, workspace.block, &workspace);
+        if (!ok(status)) {
+            return status;
+        }
+        return reconstruct_into_impl(workspace.block, params, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }

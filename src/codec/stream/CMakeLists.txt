@@ -6,5 +6,6 @@ set(DIGAMMA_CODEC_STREAM_SOURCES
 add_library(digamma_codec_stream OBJECT ${DIGAMMA_CODEC_STREAM_SOURCES})
 target_include_directories(digamma_codec_stream PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src/codec/dglz2"
     "${DIGAMMA_GENERATED_DIR}")
 digamma_set_warnings(digamma_codec_stream)

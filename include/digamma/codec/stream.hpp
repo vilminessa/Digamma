@@ -232,6 +232,14 @@ private:
 
 // --- Batch decoding (R7) ----------------------------------------------------
 
+namespace dglz2 {
+
+// Reusable decode scratch of the DGLZ2 decoder. It is an internal type: the
+// definition lives in src/codec/dglz2/workspace.hpp, not in the public API.
+struct DecodeWorkspace;
+
+}  // namespace dglz2
+
 // One block of a batch. `params` is the 24-byte parameter block of the codec
 // (empty means the codec defaults; it must be empty for STORE, like
 // DecompressStream(kCodecStore, params)); `expected_size` is the exact
@@ -276,10 +284,11 @@ struct BatchItemResult {
 // has no stream order or byte accounting to hang them on, so callers that need
 // aggregate limits check the payload/expected sizes themselves.
 //
-// The decoder keeps no per-block heap state: the codec scratch inside one
-// decompress_into() call is the only allocation (the public codec entry points
-// do not accept an external workspace), and it is reused by the allocator
-// across the blocks of a call and across calls.
+// The decoder keeps no per-block heap state: one workspace serves the whole
+// call (the plain overload owns a local one, the workspace overload uses the
+// caller's), so the codec scratch is rebuilt once instead of once per block.
+// The public codec entry points do not accept an external workspace yet, so
+// the DGLZ v1 and STORE blocks still allocate inside their own call.
 class BatchDecoder {
 public:
     explicit BatchDecoder(StreamLimits limits = {}) noexcept;
@@ -296,9 +305,22 @@ public:
                                 std::span<std::span<std::byte>> outputs,
                                 std::span<BatchItemResult> results) noexcept;
 
+    // Workspace-aware variant: the DGLZ2 blocks reuse the workspace buffers
+    // (src/codec/dglz2/workspace.hpp) instead of allocating them per block.
+    // DGLZ v1 and STORE decode as above; results and the return value are the
+    // same as the overload without a workspace.
+    [[nodiscard]] Status decode(std::span<const BatchBlock> blocks,
+                                std::span<std::span<std::byte>> outputs,
+                                std::span<BatchItemResult> results,
+                                dglz2::DecodeWorkspace& workspace) noexcept;
+
 private:
-    [[nodiscard]] BatchItemResult decode_one(const BatchBlock& block,
-                                             std::span<std::byte> out) noexcept;
+    [[nodiscard]] BatchItemResult decode_one(const BatchBlock& block, std::span<std::byte> out,
+                                             dglz2::DecodeWorkspace* workspace) noexcept;
+    [[nodiscard]] Status decode_blocks(std::span<const BatchBlock> blocks,
+                                       std::span<std::span<std::byte>> outputs,
+                                       std::span<BatchItemResult> results,
+                                       dglz2::DecodeWorkspace* workspace) noexcept;
 
     StreamLimits limits_{};
 };

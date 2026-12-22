@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "digamma/codec/detail/stream/block_prefix.hpp"
+#include "workspace.hpp"
 
 namespace digamma::codec {
 namespace {
@@ -560,7 +561,8 @@ Status DecompressStream::finish() noexcept {
 
 BatchDecoder::BatchDecoder(StreamLimits limits) noexcept : limits_(limits) {}
 
-BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std::byte> out) noexcept {
+BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std::byte> out,
+                                         dglz2::DecodeWorkspace* workspace) noexcept {
     const std::uint32_t expected = block.expected_size;
     if (expected > limits_.max_block_size) {
         return {Status::kInvalid, 0};
@@ -608,8 +610,12 @@ BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std:
                     return {parsed, 0};
                 }
             }
-            const Status decoded = dglz2::decompress_into(block.payload, out.first(expected), params,
-                                                          limits_.max_block_size);
+            const Status decoded =
+                workspace != nullptr
+                    ? dglz2::decompress_into(block.payload, out.first(expected), params,
+                                             limits_.max_block_size, *workspace)
+                    : dglz2::decompress_into(block.payload, out.first(expected), params,
+                                             limits_.max_block_size);
             return {decoded, ok(decoded) ? std::size_t{expected} : std::size_t{0}};
         }
         default:
@@ -620,13 +626,30 @@ BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std:
 Status BatchDecoder::decode(std::span<const BatchBlock> blocks,
                             std::span<std::span<std::byte>> outputs,
                             std::span<BatchItemResult> results) noexcept {
+    // One workspace for the whole call: even without an external one the
+    // blocks of this batch reuse each other's buffers.
+    dglz2::DecodeWorkspace workspace;
+    return decode_blocks(blocks, outputs, results, &workspace);
+}
+
+Status BatchDecoder::decode(std::span<const BatchBlock> blocks,
+                            std::span<std::span<std::byte>> outputs,
+                            std::span<BatchItemResult> results,
+                            dglz2::DecodeWorkspace& workspace) noexcept {
+    return decode_blocks(blocks, outputs, results, &workspace);
+}
+
+Status BatchDecoder::decode_blocks(std::span<const BatchBlock> blocks,
+                                   std::span<std::span<std::byte>> outputs,
+                                   std::span<BatchItemResult> results,
+                                   dglz2::DecodeWorkspace* workspace) noexcept {
     if (results.size() < blocks.size()) {
         return Status::kInvalid;  // nowhere to report the per-block outcome
     }
     Status overall = Status::kOk;
     for (std::size_t index = 0; index < blocks.size(); ++index) {
         const BatchItemResult item =
-            index < outputs.size() ? decode_one(blocks[index], outputs[index])
+            index < outputs.size() ? decode_one(blocks[index], outputs[index], workspace)
                                    : BatchItemResult{Status::kInvalid, 0};
         results[index] = item;
         if (overall == Status::kOk && item.status != Status::kOk) {
