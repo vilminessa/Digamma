@@ -590,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     else:  # pragma: no cover - argparse enforces the choices
         raise SystemExit(f"unknown command '{args.command}'")
     print_human(verdict)
-    save_json(args.json, verdict)
+    save_json(getattr(args, "json", None), verdict)
     return 0 if verdict["ok"] else 1
 
 

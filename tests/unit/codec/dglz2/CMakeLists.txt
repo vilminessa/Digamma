@@ -10,7 +10,8 @@ add_executable(digamma_dglz2_test
     reconstruct_test.cpp
     registry_test.cpp
     rep_test.cpp
-    roundtrip_test.cpp)
+    roundtrip_test.cpp
+    sweep_test.cpp)
 # digamma_codec_dglz2 is linked explicitly: OBJECT libraries reached through the
 # digamma_codec INTERFACE are not folded into digamma_core.lib. src/core is on
 # the include path because the registry is a private header of the core layer.

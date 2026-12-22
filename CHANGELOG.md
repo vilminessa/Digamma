@@ -101,9 +101,18 @@ of the first unreleased version.
 - **ByteSource**: one random-access source shared by the format and core
   readers. Canonical LEB128 moved into the codec layer, so `Digamma::codec`
   no longer depends on `util`.
+- **tests**: a `DIGAMMA_SWEEP=1`-gated DGLZ2 parameter sweep report
+  (`tests/unit/codec/dglz2/sweep_test.cpp`) over segment shift, lanes,
+  adaptive and preset on six corpora; it prints `[sweep]` payload-size and
+  decode-time lines and is skipped in a normal ctest run.
 
 ### Changed
 
+- DGLZ2 parser: master's cost-aware parser is kept over dev-b's alternative
+  ranking. The GPU parse oracle and decision kernel mirror it exactly, so the
+  alternative (fixed-bit score ranking, chain match reclassified as REP, a
+  price-based REP search floor) would have left the CPU and the GPU producing
+  different payloads. The `fast` preset keeps rep0-only search.
 - The CLI now reports and acts on the real feature set of `a/x/e/l/t/i`
   instead of the stub behaviour (see `docs/CLI.md`).
 - Codec parameters are taken from the TOC codec table, not duplicated in the
@@ -148,6 +157,7 @@ of the first unreleased version.
   available instead of failing on driverless CI runners.
 - STORE-path copies use `memmove` semantics, so overlapping input and output
   spans are safe.
+- `bench/perf_gate.py aa` no longer fails when `--json` is omitted.
 
 ### Security
 

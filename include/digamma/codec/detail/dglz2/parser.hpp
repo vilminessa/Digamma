@@ -89,7 +89,7 @@ struct ParseOptions {
     std::uint32_t max_window = lz::kMaxWindow;
     std::uint32_t max_match = lz::kMaxMatchEnc;
     bool rep = true;
-    bool search_all_reps = false;  // max preset: try rep0..rep3, else rep0 only
+    bool search_all_reps = false;  // true: try rep0..rep3 as candidates; false: rep0 only
     CostMode cost_mode = CostMode::kAuto;
     ParseMode parse_mode = ParseMode::kAuto;
     // Look-ahead window (positions) of the optimal DP (ParseMode::kOptimal).

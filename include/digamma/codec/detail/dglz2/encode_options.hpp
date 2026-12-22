@@ -21,6 +21,9 @@ namespace digamma::codec::dglz2 {
     options.max_window = config.max_window;
     options.max_match = lz::kMaxMatchEnc;
     options.rep = config.rep;
+    // Only the max preset searches every REP candidate: in the parser the
+    // flag also turns the cost-aware pass on (CostMode::kAuto), which the
+    // fast preset must not pay for.
     options.search_all_reps = config.max;
     return options;
 }
