@@ -134,13 +134,17 @@ if(DIGAMMA_INSTALL)
     install(FILES "${DIGAMMA_GENERATED_DIR}/digamma/version.hpp"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/digamma")
 
-    # The whole docs tree is installed so the relative links between the
-    # documents keep working in the installed package.
+    # The whole docs tree is installed under DOCDIR/docs so the relative links
+    # between the documents (and from README.md, which points at docs/...) keep
+    # working in the installed package.
     install(DIRECTORY docs/
-        DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs"
         FILES_MATCHING PATTERN "*.md")
-    install(FILES LICENSE README.md THIRD_PARTY_NOTICES.md
+    install(FILES LICENSE README.md CONTRIBUTING.md CHANGELOG.md THIRD_PARTY_NOTICES.md
         DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+    # Referenced by the docs (bench methodology and the corpus manifest).
+    install(FILES bench/README.md bench/corpora.json
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}/bench")
 
     install(EXPORT DigammaTargets
         NAMESPACE Digamma::
