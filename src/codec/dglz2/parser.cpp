@@ -32,8 +32,12 @@ public:
     }
 
     // The slot holding `distance`, or -1. The state may hold one distance in
-    // several slots (it starts as {1, 1, 1, 1}); use() of any copy leaves the
-    // same state, so the earliest slot is the canonical index.
+    // several slots (it starts as {1, 1, 1, 1}). The earliest slot is the
+    // canonical index: any slot holding the distance yields a stream the
+    // decoder reproduces (it applies use() to the code that was written), but
+    // use() of different copies leaves different states - on {1, 5, 1, 1},
+    // use(0) keeps the state and use(2) gives {1, 1, 5, 1} - so one fixed
+    // choice keeps the parse deterministic.
     [[nodiscard]] int find(std::uint32_t distance) const noexcept {
         for (std::size_t index = 0; index < values_.size(); ++index) {
             if (values_[index] == distance) {

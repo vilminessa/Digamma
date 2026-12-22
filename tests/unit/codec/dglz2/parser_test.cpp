@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -77,6 +78,14 @@ void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<T
             REQUIRE(token.distance <= options.max_window);
             REQUIRE(token.rep_index >= -1);
             REQUIRE(token.rep_index < 4);
+            // The decoder copies from the already decoded output, so every
+            // byte of the match must equal its source `distance` bytes back.
+            // Overlaps are fine: the copy reproduces the data's periodicity.
+            for (std::uint32_t offset = 0; offset < token.length; ++offset) {
+                REQUIRE_EQ(std::to_integer<std::uint32_t>(
+                               data[token.position - token.distance + offset]),
+                           std::to_integer<std::uint32_t>(data[token.position + offset]));
+            }
             if (!options.rep) {
                 // No REP stream: the decoder has no MTF state to consult, and
                 // a new distance must be long enough to pay for D0/D1/D2.
@@ -120,6 +129,35 @@ const Token* match_at(const std::vector<Token>& tokens, std::uint32_t position) 
     return nullptr;
 }
 
+// Filler for crafted streams: byte i at position i. No two positions share a
+// byte, so unplanted regions never match at any distance below 256 and every
+// match in the buffer is one the test planted.
+std::vector<std::byte> increasing_filler(std::size_t count) {
+    std::vector<std::byte> out(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        out[index] = static_cast<std::byte>(index & 0xFFu);
+    }
+    return out;
+}
+
+void plant(std::vector<std::byte>& data, std::uint32_t position,
+           std::initializer_list<std::uint8_t> bytes) {
+    std::size_t offset = 0;
+    for (const std::uint8_t value : bytes) {
+        data[position + offset] = static_cast<std::byte>(value);
+        ++offset;
+    }
+}
+
+void expect_match(const std::vector<Token>& tokens, std::uint32_t position, std::uint32_t length,
+                  std::uint32_t distance, int rep_index) {
+    const Token* token = match_at(tokens, position);
+    REQUIRE(token != nullptr);
+    REQUIRE_EQ(token->length, length);
+    REQUIRE_EQ(token->distance, distance);
+    REQUIRE_EQ(token->rep_index, static_cast<std::int8_t>(rep_index));
+}
+
 }  // namespace
 
 TEST(parser_mtf_invariant_fast) {
@@ -140,6 +178,22 @@ TEST(parser_mtf_invariant_rep0_only) {
 
 TEST(parser_mtf_invariant_without_rep) {
     ParseOptions options = parse_options_for(Config{});
+    options.rep = false;
+    check_corpora(options);
+}
+
+TEST(parser_mtf_invariant_max_rep0_only) {
+    Config config;
+    config.max = true;
+    ParseOptions options = parse_options_for(config);
+    options.search_all_reps = false;
+    check_corpora(options);
+}
+
+TEST(parser_mtf_invariant_max_without_rep) {
+    Config config;
+    config.max = true;
+    ParseOptions options = parse_options_for(config);
     options.rep = false;
     check_corpora(options);
 }
@@ -167,12 +221,6 @@ TEST(parser_rep_roundtrip) {
 }
 
 TEST(fast_preset_searches_rep1) {
-    // Both presets enable the full REP search: rep1..3 are real candidates.
-    REQUIRE(parse_options_for(Config{}).search_all_reps);
-    Config max_config;
-    max_config.max = true;
-    REQUIRE(parse_options_for(max_config).search_all_reps);
-
     // Layout: a match at distance 12 puts 12 at rep0 ({12, 1, 1, 1}); the run
     // of four X then a Y gives a 3-byte match at distance 1 - too short for the
     // chain (kMinMatchEnc), reachable only through rep1.
@@ -286,4 +334,59 @@ TEST(chain_match_is_classified_against_rep) {
         REQUIRE_EQ(match->length, 5u);
         REQUIRE_EQ(match->rep_index, std::int8_t{1});
     }
+}
+
+TEST(chain_match_reaches_later_mtf_slots) {
+    // Distances 40, 20 and 30 are inserted in that order, so the MTF state is
+    // {30, 20, 40, 1} when the block at distance 40 appears again: the
+    // classification must report slot 2. A later distance-1 chain match must
+    // report slot 3. search_all_reps is off, so the rep loop only looks at
+    // rep0 and every rep_index here comes from the chain classification.
+    std::vector<std::byte> data = increasing_filler(180);
+    plant(data, 0, {200, 201, 202, 203, 204});
+    plant(data, 40, {200, 201, 202, 203, 204});   // insert 40
+    plant(data, 50, {205, 206, 207, 208, 209});
+    plant(data, 70, {205, 206, 207, 208, 209});   // insert 20
+    plant(data, 80, {210, 211, 212, 213, 214});
+    plant(data, 110, {210, 211, 212, 213, 214});  // insert 30
+    plant(data, 150, {210, 211, 212, 213, 214});  // again at 40 -> slot 2
+    for (std::uint32_t position = 160; position < 166; ++position) {
+        data[position] = std::byte{220};  // six Z: distance-1 chain match
+    }
+
+    ParseOptions options = parse_options_for(Config{});
+    options.search_all_reps = false;
+    const std::vector<Token> tokens = parse(data, options);
+    check_mtf_invariant(data, tokens, options);
+    expect_match(tokens, 40, 5, 40, -1);
+    expect_match(tokens, 70, 5, 20, -1);
+    expect_match(tokens, 110, 5, 30, -1);
+    expect_match(tokens, 150, 5, 40, 2);
+    expect_match(tokens, 161, 5, 1, 3);
+}
+
+TEST(chain_match_skips_later_mtf_duplicates) {
+    // A period-3 pattern inserts 3, a six-X run puts 1 at rep1, and a repeated
+    // block inserts 5: the state is {5, 1, 3, 1}, with 1 duplicated in the
+    // non-adjacent slots 1 and 3. The distance-1 chain match at the second run
+    // must report slot 1, the earliest copy, not slot 3.
+    std::vector<std::byte> data = increasing_filler(110);
+    plant(data, 10, {230, 231, 232, 230, 231, 232, 230, 231});  // insert 3
+    for (std::uint32_t position = 40; position < 46; ++position) {
+        data[position] = std::byte{220};  // six X: chain distance 1 -> use(1)
+    }
+    plant(data, 70, {240, 241, 242, 243, 244});
+    plant(data, 75, {240, 241, 242, 243, 244});  // insert 5
+    for (std::uint32_t position = 100; position < 106; ++position) {
+        data[position] = std::byte{221};  // six Y: chain distance 1
+    }
+
+    ParseOptions options = parse_options_for(Config{});
+    options.search_all_reps = false;
+    const std::vector<Token> tokens = parse(data, options);
+    check_mtf_invariant(data, tokens, options);
+    expect_match(tokens, 13, 5, 3, -1);
+    expect_match(tokens, 41, 5, 1, 1);
+    expect_match(tokens, 75, 5, 5, -1);
+    expect_match(tokens, 101, 5, 1, 1);
 }
