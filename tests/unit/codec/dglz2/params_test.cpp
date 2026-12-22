@@ -134,7 +134,7 @@ TEST(params_of_maps_the_config) {
     Config tightened;
     tightened.max_window = 1u << 16;
     REQUIRE_EQ(params_of(tightened).window, std::uint32_t{1u << 16});
-    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{3});
+    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{2});
     REQUIRE_EQ(params_of(Config{}).parse_mode, std::uint8_t{0});
     Config strong;
     strong.max = true;
@@ -147,6 +147,30 @@ TEST(params_of_maps_the_config) {
                digamma::codec::dglz2::kFlagSparseTables);
     REQUIRE_EQ(params_of(Config{}).flags & digamma::codec::dglz2::kFlagSparseTables,
                std::uint8_t{0});
+}
+
+TEST(params_of_version_follows_the_features) {
+    using digamma::codec::dglz2::Config;
+    using digamma::codec::dglz2::params_of;
+    // Dense (the default): version 2, so a v2 decoder keeps reading it.
+    const CodecParams dense = params_of(Config{});
+    REQUIRE_EQ(dense.version, std::uint8_t{2});
+    REQUIRE_EQ(dense.flags & digamma::codec::dglz2::kFlagSparseTables, std::uint8_t{0});
+    CodecParams parsed;
+    REQUIRE_EQ(decode_params(encode_params(dense), parsed), Status::kOk);
+    REQUIRE_EQ(parsed.version, std::uint8_t{2});
+    REQUIRE(parsed.valid());
+
+    // Sparse permission is a v3 feature.
+    Config config;
+    config.sparse_tables = true;
+    const CodecParams sparse = params_of(config);
+    REQUIRE_EQ(sparse.version, std::uint8_t{3});
+    REQUIRE_EQ(sparse.flags & digamma::codec::dglz2::kFlagSparseTables,
+               digamma::codec::dglz2::kFlagSparseTables);
+    REQUIRE_EQ(decode_params(encode_params(sparse), parsed), Status::kOk);
+    REQUIRE_EQ(parsed.version, std::uint8_t{3});
+    REQUIRE(parsed.valid());
 }
 
 TEST(params_unknown_version_is_checked_first) {

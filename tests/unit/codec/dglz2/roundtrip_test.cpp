@@ -54,6 +54,24 @@ TEST(roundtrip_corpora_max) {
     }
 }
 
+TEST(dense_params_are_v2_and_decode) {
+    // A default archive must stay readable by a v2 reader: params_of() writes
+    // version 2 unless a v3 feature is requested.
+    const std::vector<std::byte> data = text_bytes(30000);
+    const Config config;
+    const std::vector<std::byte> payload = compress_ok(data, config);
+    const auto params = params_of(config);
+    REQUIRE_EQ(params.version, std::uint8_t{2});
+
+    std::vector<std::byte> encoded;
+    REQUIRE_EQ(digamma::codec::dglz2::encode_params(params, encoded), Status::kOk);
+    digamma::codec::dglz2::CodecParams parsed;
+    REQUIRE_EQ(digamma::codec::dglz2::decode_params(encoded, parsed), Status::kOk);
+    const std::vector<std::byte> restored =
+        decompress_ok(payload, static_cast<std::uint32_t>(data.size()), parsed);
+    REQUIRE(restored == data);
+}
+
 TEST(roundtrip_corpora_sparse_tables) {
     // The sparse table layout is an encoder choice: every corpus must
     // round-trip in both the dense and the sparse form.

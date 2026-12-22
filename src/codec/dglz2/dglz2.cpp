@@ -1707,7 +1707,10 @@ CodecParams params_of(const Config& config) noexcept {
         params.lanes = 0;
         return params;
     }
-    params.version = kCodecParamsVersion;
+    // Version 3 only when a v3 feature is actually requested: a default archive
+    // must stay readable by a v2 decoder. kCodecParamsVersion is the maximum,
+    // checks go through is_supported_params_version().
+    params.version = config.sparse_tables ? kCodecParamsVersion : kMinSupportedParamsVersion;
     params.lanes = static_cast<std::uint8_t>(config.lanes);  // validated 1..32
     params.flags = kFlagLz;
     if (config.rep) {
