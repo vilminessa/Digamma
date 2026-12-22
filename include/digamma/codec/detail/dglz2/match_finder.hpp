@@ -48,6 +48,12 @@ struct Match {
     std::uint32_t distance = 0;
 };
 
+// One non-dominated (length, distance) pair of a position.
+struct MatchCandidate {
+    std::uint32_t length = 0;
+    std::uint32_t distance = 0;
+};
+
 class MatchFinder {
 public:
     MatchFinder(std::span<const std::byte> data, MatchFinderParams params,
@@ -72,6 +78,15 @@ public:
     // Same search with the hash bucket of `position` already known.
     [[nodiscard]] std::optional<Match> find_best(std::uint32_t position, std::uint32_t hash,
                                                 std::uint32_t max_len) const;
+
+    // Enumerates the Pareto front of matches at `position`: every candidate is
+    // non-dominated, i.e. a shorter one is always closer, so longer lengths
+    // trade against larger distances. Written to `out` ordered by decreasing
+    // length (at most out.size() of them), the walk stops at nice_len like
+    // find_best. Returns the number of candidates written. Used by the optimal
+    // parse only; find_best is unchanged.
+    std::size_t find_pareto(std::uint32_t position, std::uint32_t hash, std::uint32_t max_len,
+                            std::span<MatchCandidate> out) const;
 
     // Length of the match between candidate and position (overlap included),
     // capped at max_len. `best_len` is the length already found at position:

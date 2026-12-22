@@ -331,27 +331,22 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
                 best = Candidate{chain->length, chain->distance, -1};
             }
         } else {
-            // The chain walk returns only the longest match, but a shorter one
-            // may sit at a much cheaper distance. Re-search with a decreasing
-            // length cap to enumerate a few alternatives (the chain is walked
-            // newest-first, so nearer candidates are found once the longest is
-            // excluded).
-            constexpr int kChainAlternatives = 4;
-            std::uint32_t cap = options.max_match;
-            for (int attempt = 0; attempt < kChainAlternatives; ++attempt) {
-                const std::optional<Match> chain = finder.find_best(position, *hash, cap);
-                if (!chain) {
-                    break;
+            // The Pareto front lists every non-dominated (length, distance)
+            // pair: a shorter match may sit at a much cheaper distance. The
+            // walk is bounded by the chain budget and nice_len.
+            std::array<MatchCandidate, 16> front{};
+            const std::size_t count =
+                finder.find_pareto(position, *hash, options.max_match, front);
+            for (std::size_t index = 0; index < count; ++index) {
+                const MatchCandidate& chain = front[index];
+                if (chain.length < lz::kMinMatchEnc) {
+                    continue;
                 }
-                Candidate candidate{chain->length, chain->distance, -1};
+                Candidate candidate{chain.length, chain.distance, -1};
                 price_candidate(candidate, *prices, data, position, options.rep);
                 if (!best || better_by_price(candidate, *best)) {
                     best = candidate;
                 }
-                if (chain->length <= lz::kMinMatchEnc) {
-                    break;
-                }
-                cap = chain->length - 1;
             }
         }
     }
@@ -460,6 +455,256 @@ std::vector<Token> parse_pass(std::span<const std::byte> data, const ParseOption
     return tokens;
 }
 
+// --- optimal parse ----------------------------------------------------------
+//
+// Windowed dynamic program over the block. cost[p] is the minimum price to
+// reach position p; transitions are a literal, a match (every length of the
+// match finder's Pareto front) and REP0..REP3. Only the best path per position
+// survives, so the node stores that path's REP/MTF state (like LZMA's
+// optimum), not a full (price, rep, run) state graph. LL values are charged
+// exactly when a literal run closes, which is why a node also keeps the open
+// run length; comparing nodes by "closed price + price of the open run" keeps
+// paths with different run lengths comparable.
+
+constexpr std::uint64_t kInfinitePrice = ~std::uint64_t{0};
+
+struct DpNode {
+    std::uint64_t price = kInfinitePrice;  // closed cost, 1/16 bit units
+    std::uint64_t key = kInfinitePrice;    // price + price of the open run
+    std::uint32_t previous = 0;
+    std::uint32_t length = 0;    // last step: 1 for a literal, the match length else
+    std::uint32_t distance = 0;  // last match distance
+    std::uint32_t run = 0;       // open literal run length
+    std::int8_t rep_index = -1;  // last match reused rep[rep_index]
+    bool match = false;         // last step was a match
+    std::array<std::uint32_t, 4> reps{1, 1, 1, 1};
+};
+
+std::uint32_t literal_byte_price(const PriceModel& prices, std::span<const std::byte> data,
+                                 std::uint32_t position) noexcept {
+    const std::uint8_t context = literal_context(data, position);
+    return prices.lit[context][std::to_integer<std::uint8_t>(data[position])];
+}
+
+// Price of the open literal run: one LL value when the run closes (at the next
+// match or at the end of the block).
+std::uint64_t open_run_price(const PriceModel& prices, std::uint32_t run) noexcept {
+    return run == 0 ? 0 : value_price(prices.ll, run);
+}
+
+// Deterministic tie-break: REP code first (rep0..rep3, then a new distance or a
+// literal), then the longer token, then the smaller distance, then a match.
+bool better_step(std::int8_t rep_index, std::uint32_t length, std::uint32_t distance, bool match,
+                 const DpNode& node) noexcept {
+    const auto rank = [](std::int8_t index) noexcept {
+        return index >= 0 ? static_cast<std::uint32_t>(index) : 4u;
+    };
+    if (rank(rep_index) != rank(node.rep_index)) {
+        return rank(rep_index) < rank(node.rep_index);
+    }
+    if (length != node.length) {
+        return length > node.length;
+    }
+    if (distance != node.distance) {
+        return distance < node.distance;
+    }
+    return match && !node.match;
+}
+
+void relax_node(std::vector<DpNode>& nodes, std::uint32_t target, std::uint64_t price,
+                std::uint64_t run_price, std::uint32_t from, std::uint32_t length,
+                std::uint32_t distance, std::int8_t rep_index, bool match, std::uint32_t run,
+                const std::array<std::uint32_t, 4>& reps) {
+    DpNode& node = nodes[target];
+    const std::uint64_t key = price + run_price;
+    if (key > node.key) {
+        return;
+    }
+    if (key == node.key && node.price != kInfinitePrice &&
+        !better_step(rep_index, length, distance, match, node)) {
+        return;
+    }
+    node.price = price;
+    node.key = key;
+    node.previous = from;
+    node.length = length;
+    node.distance = distance;
+    node.rep_index = rep_index;
+    node.match = match;
+    node.run = run;
+    node.reps = reps;
+}
+
+std::vector<Token> parse_optimal(std::span<const std::byte> data, const ParseOptions& options,
+                                const PriceModel& prices) {
+    const std::uint32_t total = static_cast<std::uint32_t>(data.size());
+    std::vector<Token> tokens;
+    if (total == 0) {
+        return tokens;
+    }
+
+    MatchFinder finder(data, options.match_finder, options.max_window);
+    // Bounds the window: tiny windows make the per-window state overhead
+    // dominate, huge ones make one commit lag behind by too much work.
+    const std::uint32_t window_limit = std::clamp(options.optimal_window, 64u, 65536u);
+    std::vector<DpNode> nodes(static_cast<std::size_t>(window_limit) + 1);
+    std::array<MatchCandidate, 16> front{};
+
+    // Carried from one window to the next: the REP/MTF state and the literal
+    // run that is still waiting for its closing LL value.
+    std::array<std::uint32_t, 4> reps{1, 1, 1, 1};
+    std::uint32_t pending_run = 0;
+    std::uint32_t pending_start = 0;
+
+    struct Step {
+        std::uint32_t previous;
+        std::uint32_t length;
+        std::uint32_t distance;
+        std::int8_t rep_index;
+        bool match;
+    };
+    std::vector<Step> steps;
+    steps.reserve(window_limit);
+
+    for (std::uint32_t base = 0; base < total; base += window_limit) {
+        const std::uint32_t window = std::min(window_limit, total - base);
+        for (DpNode& node : nodes) {
+            node = DpNode{};
+        }
+        nodes[0].price = 0;
+        nodes[0].key = open_run_price(prices, pending_run);
+        nodes[0].run = pending_run;
+        nodes[0].reps = reps;
+
+        for (std::uint32_t p = 0; p < window; ++p) {
+            const std::uint32_t position = base + p;
+            const std::optional<std::uint32_t> hash = finder.insert_upto_and_hash(position);
+            const DpNode& current = nodes[p];
+            if (current.price == kInfinitePrice) {
+                continue;
+            }
+            const std::uint32_t max_length =
+                std::min({total - position, window - p, options.max_match});
+            // Every match closes the open run with one LL value, empty or not;
+            // the LL price of the run is therefore always charged at closure.
+            const std::uint64_t ll_close = value_price(prices.ll, current.run);
+
+            relax_node(nodes, p + 1,
+                       current.price + literal_byte_price(prices, data, position),
+                       value_price(prices.ll, current.run + 1), p, 1, 0, -1, false,
+                       current.run + 1, current.reps);
+
+            if (max_length < lz::kMinMatch) {
+                continue;
+            }
+
+            if (hash) {
+                const std::size_t count = finder.find_pareto(position, *hash, max_length, front);
+                for (std::size_t index = 0; index < count; ++index) {
+                    const MatchCandidate& candidate = front[index];
+                    if (candidate.length < lz::kMinMatchEnc) {
+                        continue;
+                    }
+                    std::array<std::uint32_t, 4> next_reps = current.reps;
+                    for (std::size_t slot = next_reps.size() - 1; slot > 0; --slot) {
+                        next_reps[slot] = next_reps[slot - 1];
+                    }
+                    next_reps[0] = candidate.distance;
+                    const std::uint64_t price =
+                        current.price + ll_close +
+                        match_price(prices, candidate.length, candidate.distance, -1, options.rep);
+                    relax_node(nodes, p + candidate.length, price, 0, p, candidate.length,
+                               candidate.distance, -1, true, 0, next_reps);
+                }
+            }
+
+            if (options.rep) {
+                const std::size_t rep_limit =
+                    options.search_all_reps ? std::size_t{4} : std::size_t{1};
+                for (std::size_t index = 0; index < rep_limit; ++index) {
+                    const std::uint32_t distance = current.reps[index];
+                    if (distance == 0 || distance > position || distance > options.max_window) {
+                        continue;
+                    }
+                    bool duplicate = false;
+                    for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                        if (current.reps[earlier] == distance) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate) {
+                        continue;
+                    }
+                    const std::uint32_t length =
+                        finder.match_length(position - distance, position, max_length);
+                    if (length < lz::kMinMatch) {
+                        continue;
+                    }
+                    std::array<std::uint32_t, 4> next_reps = current.reps;
+                    const std::uint32_t chosen = next_reps[index];
+                    for (std::size_t slot = index; slot > 0; --slot) {
+                        next_reps[slot] = next_reps[slot - 1];
+                    }
+                    next_reps[0] = chosen;
+                    const std::uint64_t prefix =
+                        current.price + ll_close + prices.rep[index];
+                    // ML price is per value, so short lengths are cheap: relax
+                    // the short ones exactly and the full length, which bounds
+                    // the per-position work.
+                    for (std::uint32_t candidate_length = lz::kMinMatch;
+                         candidate_length <= length; ++candidate_length) {
+                        if (candidate_length > 8 && candidate_length != length) {
+                            continue;
+                        }
+                        const std::uint64_t price =
+                            prefix + value_price(prices.ml, candidate_length - lz::kMinMatch);
+                        relax_node(nodes, p + candidate_length, price, 0, p, candidate_length,
+                                   distance, static_cast<std::int8_t>(index), true, 0, next_reps);
+                    }
+                }
+            }
+        }
+
+        // Commit the window: backtrack its best path to the end.
+        const DpNode& last = nodes[window];
+        steps.clear();
+        std::uint32_t cursor = window;
+        while (cursor != 0) {
+            const DpNode& node = nodes[cursor];
+            steps.push_back(
+                Step{node.previous, node.length, node.distance, node.rep_index, node.match});
+            cursor = node.previous;
+        }
+        std::reverse(steps.begin(), steps.end());
+
+        std::uint32_t position = base;
+        for (const Step& step : steps) {
+            if (!step.match) {
+                ++pending_run;
+                ++position;
+                continue;
+            }
+            // The decoder expects one LL value per match: flush the run,
+            // possibly empty, right before the match.
+            tokens.push_back(Token::literal(pending_start, pending_run));
+            tokens.push_back(Token::match(position, step.length, step.distance, step.rep_index));
+            position += step.length;
+            pending_run = 0;
+            pending_start = position;
+        }
+        reps = last.reps;
+        if (pending_run == 0) {
+            pending_start = position;
+        }
+    }
+
+    if (pending_run > 0) {
+        tokens.push_back(Token::literal(pending_start, pending_run));
+    }
+    return tokens;
+}
+
 }  // namespace
 
 std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& options) {
@@ -470,19 +715,38 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
         return tokens;
     }
 
+    // Optimal DP is strictly opt-in: the max preset keeps the cost-aware
+    // greedy walk by default (the DP is tens to hundreds of times slower).
+    const bool optimal = options.parse_mode == ParseMode::kOptimal;
+
     // Second pass: price the first parse under its own entropy model, re-parse
-    // with those prices, then score the new parse under its own model too (the
-    // payload's tables are rebuilt from its tokens) and keep the cheaper one.
-    // Ties keep the first parse, so the result is deterministic.
+    // with those prices, then score every candidate under its own model too
+    // (the payload's tables are rebuilt from its tokens) and keep the cheapest.
+    // Ties keep the earlier candidate, so the result is deterministic: the
+    // length-based parse first, then the greedy priced one, then the DP.
     const PriceModel first_model = build_prices(tokens, data);
+    std::vector<Token> best = std::move(tokens);
+    std::uint64_t best_price = token_price(best, data, first_model, options.rep);
+
     std::vector<Token> priced = parse_pass(data, options, &first_model);
-    const PriceModel second_model = build_prices(priced, data);
-    const std::uint64_t first_price = token_price(tokens, data, first_model, options.rep);
-    const std::uint64_t second_price = token_price(priced, data, second_model, options.rep);
-    if (second_price < first_price) {
-        return priced;
+    {
+        const PriceModel model = build_prices(priced, data);
+        const std::uint64_t price = token_price(priced, data, model, options.rep);
+        if (price < best_price) {
+            best_price = price;
+            best = std::move(priced);
+        }
     }
-    return tokens;
+
+    if (optimal) {
+        std::vector<Token> optimal_tokens = parse_optimal(data, options, first_model);
+        const PriceModel model = build_prices(optimal_tokens, data);
+        const std::uint64_t price = token_price(optimal_tokens, data, model, options.rep);
+        if (price < best_price) {
+            best = std::move(optimal_tokens);
+        }
+    }
+    return best;
 }
 
 }  // namespace digamma::codec::dglz2

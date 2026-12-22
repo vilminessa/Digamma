@@ -154,4 +154,49 @@ std::optional<Match> MatchFinder::find_best(std::uint32_t position, std::uint32_
     return Match{best_length, best_distance};
 }
 
+std::size_t MatchFinder::find_pareto(std::uint32_t position, std::uint32_t hash,
+                                     std::uint32_t max_len,
+                                     std::span<MatchCandidate> out) const {
+    if (out.empty() || static_cast<std::size_t>(position) + 5 > data_.size()) {
+        return 0;
+    }
+    const std::uint32_t max_length =
+        static_cast<std::uint32_t>(std::min<std::size_t>(data_.size() - position, max_len));
+    std::uint32_t best_length = lz::kMinMatchEnc - 1;
+    std::uint32_t depth = 0;
+    std::size_t count = 0;
+    std::uint32_t candidate = head_[hash];
+    while (candidate != lz::kNil && depth < params_.max_chain) {
+        const std::uint32_t distance = position - candidate;
+        if (distance > max_window_) {
+            break;
+        }
+        ++depth;
+        const std::uint32_t length = match_length(candidate, position, max_length, best_length);
+        if (length > best_length) {
+            best_length = length;
+            const MatchCandidate entry{length, distance};
+            if (count < out.size()) {
+                out[count++] = entry;
+            } else {
+                // The front is longer than the caller's buffer: keep the
+                // longest match (the walk finds increasing lengths) and the
+                // shortest ones already stored.
+                out[out.size() - 1] = entry;
+            }
+            if (length >= params_.nice_len || length >= max_length) {
+                break;
+            }
+        }
+        candidate = prev_[candidate];
+        if (candidate != lz::kNil) {
+            prefetch(&prev_[candidate]);
+            prefetch(data_.data() + candidate);
+        }
+    }
+    // Collected shortest-first; the caller wants decreasing lengths.
+    std::reverse(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(count));
+    return count;
+}
+
 }  // namespace digamma::codec::dglz2

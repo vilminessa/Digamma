@@ -17,10 +17,16 @@
 // Cost-aware parse (the max preset, parse_mode 1): the first pass builds the
 // token streams, their histograms are turned into a price model (1/16 bit
 // units), and a second pass decides by price instead of length: literal price
-// per LIT context, ML price, REP code price or D0+D1+D2. REP codes are priced
-// individually and the lazy probe compares the next position with the current
-// match by price. The cheaper of the two parses (by modelled payload size) is
-// returned. The fast preset (parse_mode 0) keeps the length-based parse.
+// per LIT context, ML price, REP code price or D0+D1+D2. The cheaper of the
+// two parses (by modelled payload size) is returned.
+//
+// Optimal parse (ParseMode::kOptimal, opt-in): the priced pass is a windowed
+// dynamic program instead of a greedy walk. cost[p] is the minimum price to
+// reach position p, with transitions for a literal, a match (lengths from the
+// Pareto front of the match finder) and REP0..REP3. Each node keeps the
+// REP/MTF state of its best path, and LL values are charged when a literal run
+// closes. The window is ParseOptions::optimal_window. The fast preset
+// (parse_mode 0) keeps the length-based parse.
 
 #include <cstddef>
 #include <cstdint>
@@ -69,6 +75,15 @@ enum class CostMode : std::uint8_t {
     kOn,
 };
 
+// Selects the priced parser. kAuto keeps the greedy priced walk (the max
+// preset's default); kOptimal opts into the windowed optimal DP; kGreedy forces
+// the walk even when the preset would ask for more (tests, experiments).
+enum class ParseMode : std::uint8_t {
+    kAuto,
+    kGreedy,
+    kOptimal,
+};
+
 struct ParseOptions {
     MatchFinderParams match_finder = kFastParams;
     std::uint32_t max_window = lz::kMaxWindow;
@@ -76,6 +91,10 @@ struct ParseOptions {
     bool rep = true;
     bool search_all_reps = false;  // max preset: try rep0..rep3, else rep0 only
     CostMode cost_mode = CostMode::kAuto;
+    ParseMode parse_mode = ParseMode::kAuto;
+    // Look-ahead window (positions) of the optimal DP (ParseMode::kOptimal).
+    // Clamped to [64, 65536]; 4096 is the ratio/speed compromise.
+    std::uint32_t optimal_window = 4096;
 };
 
 // Splits data into tokens. A literal run of length 0 is emitted between two

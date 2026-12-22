@@ -241,9 +241,11 @@ TEST(error_raw_size_disagrees_with_frame) {
 
 TEST(error_cumulative_raw_budget) {
     // Two segments of one stream: each raw_size is within N on its own, the
-    // sum is not.
+    // sum is not. Segments are requested explicitly (the default is one).
     const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
-    std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.segment_shift = 16;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     REQUIRE_EQ(layout.num_segments, 2u);
 
@@ -260,7 +262,9 @@ TEST(error_global_raw_budget) {
     // Every stream's first segment claims N symbols: each stream is within the
     // per-stream bound, but together they exceed the global 4N budget.
     const std::vector<std::byte> data = text_bytes(64 * 1024 + 10);
-    std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.segment_shift = 16;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     REQUIRE_EQ(layout.num_segments, 2u);
     std::size_t streams = 0;
@@ -392,9 +396,12 @@ TEST(error_hostile_state) {
 }
 
 TEST(error_empty_entry_with_frame) {
-    // An entry with raw_size 0 must not claim a frame.
+    // An entry with raw_size 0 must not claim a frame. Two segments are
+    // requested explicitly (the default is one) so an empty entry exists.
     const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
-    std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.segment_shift = 16;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     std::size_t empty = layout.entry_count;
     for (std::size_t entry = 0; entry < layout.entry_count; ++entry) {

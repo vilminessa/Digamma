@@ -2,8 +2,10 @@
 // invariants of the block (coverage, bounds, REP/MTF consistency) and only
 // changes the fast preset when it is explicitly asked to.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -16,7 +18,10 @@ using dglz2_test::Corpus;
 using digamma::codec::dglz2::CostMode;
 using digamma::codec::dglz2::kFastParams;
 using digamma::codec::dglz2::kMaxParams;
+using digamma::codec::dglz2::MatchCandidate;
+using digamma::codec::dglz2::MatchFinder;
 using digamma::codec::dglz2::parse;
+using digamma::codec::dglz2::ParseMode;
 using digamma::codec::dglz2::ParseOptions;
 using digamma::codec::dglz2::Token;
 
@@ -133,4 +138,81 @@ TEST(cost_mode_auto_follows_the_preset) {
     ParseOptions maximum_on = maximum;
     maximum_on.cost_mode = CostMode::kOn;
     REQUIRE(parse(data, maximum) == parse(data, maximum_on));
+}
+
+TEST(optimal_parse_is_deterministic_and_valid) {
+    for (const Corpus& corpus : parse_corpora()) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        ParseOptions options = max_options();
+        options.parse_mode = ParseMode::kOptimal;
+        const std::vector<Token> first = parse(corpus.data, options);
+        REQUIRE(first == parse(corpus.data, options));
+        require_valid_tokens(first, size);
+    }
+}
+
+TEST(optimal_parse_is_opt_in) {
+    const std::vector<std::byte> data = dglz2_test::text_bytes(50000);
+    // Auto on the max preset keeps the cost-aware greedy walk: the DP is
+    // strictly opt-in because it is tens to hundreds of times slower.
+    ParseOptions automatic = max_options();
+    automatic.cost_mode = CostMode::kAuto;
+    ParseOptions greedy = automatic;
+    greedy.parse_mode = ParseMode::kGreedy;
+    REQUIRE(parse(data, automatic) == parse(data, greedy));
+
+    // Even an explicitly priced request does not turn the DP on.
+    ParseOptions priced = automatic;
+    priced.cost_mode = CostMode::kOn;
+    REQUIRE(parse(data, priced) == parse(data, greedy));
+
+    // The fast preset never enters the optimal path.
+    ParseOptions fast;
+    fast.match_finder = kFastParams;
+    fast.search_all_reps = false;
+    ParseOptions fast_greedy = fast;
+    fast_greedy.parse_mode = ParseMode::kGreedy;
+    REQUIRE(parse(data, fast) == parse(data, fast_greedy));
+}
+
+TEST(optimal_window_variants_are_valid) {
+    for (const Corpus& corpus : parse_corpora()) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        for (const std::uint32_t window : {64u, 512u, 2048u, 4096u}) {
+            ParseOptions options = max_options();
+            options.parse_mode = ParseMode::kOptimal;
+            options.optimal_window = window;
+            require_valid_tokens(parse(corpus.data, options), size);
+        }
+    }
+}
+
+TEST(pareto_front_is_non_dominated) {
+    const std::vector<std::byte> data = dglz2_test::text_bytes(256 * 1024);
+    MatchFinder finder(data, kMaxParams);
+    std::array<MatchCandidate, 16> front{};
+    std::size_t checked = 0;
+    for (std::uint32_t position = 0; position + 5 <= data.size(); position += 257) {
+        const std::optional<std::uint32_t> hash = finder.insert_upto_and_hash(position);
+        if (!hash) {
+            continue;
+        }
+        const std::size_t count = finder.find_pareto(position, *hash, 1u << 20, front);
+        for (std::size_t index = 0; index < count; ++index) {
+            REQUIRE(front[index].length >= digamma::codec::lz::kMinMatchEnc);
+            REQUIRE(front[index].distance > 0);
+            REQUIRE(front[index].distance <= position);
+            // The candidate is a real match of at least the reported length.
+            REQUIRE(finder.match_length(position - front[index].distance, position, 1u << 20) >=
+                    front[index].length);
+            // Non-dominated: lengths strictly decrease across the returned
+            // front and so do distances (a shorter match is always closer).
+            if (index > 0) {
+                REQUIRE(front[index].length < front[index - 1].length);
+                REQUIRE(front[index].distance < front[index - 1].distance);
+            }
+        }
+        ++checked;
+    }
+    REQUIRE(checked > 0);
 }
