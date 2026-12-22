@@ -179,8 +179,9 @@ with a one-block cache and verified as they are extracted.
    `--gpu-max-memory`), otherwise the CPU backends; `--cpu-fallback` /
    `--no-cpu-fallback` control the fallback, and `src/core/archive_extract.cpp`
    passes the backends to the codec registry through `CodecContext`.
-   NVML/power limits are still not implemented, and the writer still writes
-   DGLZ v1. The CPU build is complete without CUDA.
+   NVML/power limits are still not implemented; the writer's compress path is
+   not GPU-accelerated, and DGLZ v1 remains the default codec. The CPU build is
+   complete without CUDA.
 
 ## Platform notes
 

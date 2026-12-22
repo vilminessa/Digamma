@@ -197,10 +197,10 @@ Whether a Zarr chunk compresses depends on how it is stored:
 ### 4.3 JSON, logs and structured text
 
 A strong class: keys, punctuation and whitespace repeat, and indentation gives
-literal runs with predictable structure. One measured nuance: in `json_1m` only
-54 of 81 matches reused a distance, so the REP stream cost more than it saved
-and the adaptive encoder turns REP off ([DGLZ2.md](DGLZ2.md) §10.1, calibrated
-by measurement). DGLZ2 auto mode is the right choice; forcing REP can lose.
+literal runs with predictable structure. One measured nuance: in `json_1m` REP
+loses (4460 -> 5156 B without contexts), so the adaptive encoder turns it off
+([DGLZ2.md](DGLZ2.md) §10.1). DGLZ2 auto mode is the right choice; forcing REP
+can lose.
 
 ### 4.4 Text and source code
 

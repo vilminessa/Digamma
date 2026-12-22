@@ -57,7 +57,7 @@ metadata needed to decode it. For every block keep:
 
 | field | type | notes |
 | --- | --- | --- |
-| codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` media wrapper (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`) |
+| codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` media wrapper (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`); `0x12` is not in the umbrella dispatcher or the `.v6` registry yet |
 | uncompressed size | `std::uint32_t` | required by the block entry points, `push_block` and the batch decoder (the streaming `push` takes it from the payload prefix) |
 | codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 v2 block), serialised with `encode_params` |
 
@@ -84,9 +84,6 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
   `ok`, `failed` and the `std::error_code` bridge.
 - `digamma/codec/dglz/dglz.hpp`, `dglz/params.hpp` - DGLZ v1.
 - `digamma/codec/dglz2/dglz2.hpp`, `dglz2/params.hpp` - DGLZ2.
-- `digamma/codec/media/media.hpp` - the media wrapper codec (`0x12`,
-  `docs/MEDIA.md`): `Params`, `Config`, `compress`, `decompress`,
-  `params_of`, `encode_params`/`decode_params`.
 - A dispatcher by codec id: `compress`, `decompress`, `compress_into`,
   `decompress_into`, `find_codec`, `codec_name`, and
   `DIGAMMA_CODEC_API_VERSION` (currently 1).
@@ -94,6 +91,12 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
   `CompressStream`, `DecompressStream`, `StreamLimits`, `StreamBlock`,
   `BatchBlock`, `BatchItemResult`, `BatchDecoder`, `decode_batch` (see
   "Streaming and batch" below).
+
+The media wrapper codec (`0x12`, `docs/MEDIA.md`) is **not** part of the
+umbrella: include it explicitly with `#include "digamma/codec/media/media.hpp"`
+(it provides `media::Params`, `Config`, `compress`, `decompress`, `params_of`
+and `encode_params`/`decode_params`). It is not registered in the `.v6`
+container or in the umbrella dispatcher yet.
 
 The C++ namespace is `digamma::codec` (with `dglz`, `dglz2`, `media`, `rans`
 and `lz` sub-namespaces). Each codec has two call shapes:
@@ -365,11 +368,14 @@ if (decoder.finish() != Status::kOk) { /* truncated stream or limit hit */ }
 
 All codec functions are reentrant and keep no mutable global state: different
 blocks can be compressed or decompressed concurrently from different threads.
-Configuration objects are copied per call. The one exception is
-`dglz::RansBackend` (the optional acceleration seam, declared in
-`digamma/codec/dglz/backend.hpp` - the umbrella header deliberately does not
-include it): an instance keeps metrics and scratch buffers and is **not**
-thread-safe, so give each thread its own or serialise access.
+Configuration objects are copied per call. The exceptions are the backend
+objects of the acceleration seams: `dglz::RansBackend`
+(`digamma/codec/dglz/backend.hpp`) and `dglz2::Backend`, `dglz2::ParseBackend`
+and `dglz2::BlockBackend` (`digamma/codec/dglz2/backend.hpp`). An instance keeps
+metrics and scratch buffers and is **not** thread-safe: one instance per thread,
+or serialise access. The DGLZ backend header is deliberately not part of the
+umbrella (include it explicitly); the DGLZ2 backend types come in through
+`dglz2/dglz2.hpp`.
 
 A `CompressStream`, `DecompressStream` or `BatchDecoder` instance keeps its own
 state: one instance drives one stream and must not be used concurrently from
@@ -428,10 +434,12 @@ format version, not on the package version.
 
 The codec is always built, whatever the options. The defaults are computed
 from `PROJECT_IS_TOP_LEVEL`, so `add_subdirectory` users get the embedded
-defaults without setting anything; they can still enable any of them. The
-helper modules carry a `Digamma` prefix (`DigammaOptions.cmake`,
-`DigammaWarnings.cmake`, `DigammaCudaSupport.cmake`), so they cannot collide
-with a host project's modules.
+defaults without setting anything. They can still enable any option, with one
+dependency: `DIGAMMA_BUILD_CLI` and `DIGAMMA_BUILD_TESTS` require
+`DIGAMMA_BUILD_ARCHIVER` (configure fails otherwise). The helper modules carry
+a `Digamma` prefix (`DigammaOptions.cmake`, `DigammaWarnings.cmake`,
+`DigammaCudaSupport.cmake`), so they cannot collide with a host project's
+modules.
 
 `Digamma::codec` is a static library only (`digamma_codec.lib` on MSVC). There
 is no shared library yet. Digamma does not force a C runtime: with
@@ -455,7 +463,9 @@ to set `CMAKE_CXX_STANDARD` themselves.
 
 ## Checking an integration
 
-`tests/consumer/` contains three miniature projects built by CTest:
+`tests/consumer/` contains up to three miniature projects built by CTest
+(`find_package` is registered only when `DIGAMMA_INSTALL=ON`, because it needs
+an install tree):
 
 - `find_package`: installs the build tree into a temporary prefix and builds
   the shared `main.cpp` against `find_package(Digamma)`.
