@@ -45,6 +45,29 @@ inline std::string to_hex(std::span<const std::byte> data) {
     return out;
 }
 
+inline std::vector<std::byte> bytes_from_hex(std::string_view hex) {
+    REQUIRE(hex.size() % 2 == 0);
+    const auto nibble = [](char digit) -> std::uint8_t {
+        if (digit >= '0' && digit <= '9') {
+            return static_cast<std::uint8_t>(digit - '0');
+        }
+        if (digit >= 'a' && digit <= 'f') {
+            return static_cast<std::uint8_t>(digit - 'a' + 10);
+        }
+        if (digit >= 'A' && digit <= 'F') {
+            return static_cast<std::uint8_t>(digit - 'A' + 10);
+        }
+        REQUIRE(false);
+        return 0;
+    };
+    std::vector<std::byte> out;
+    out.reserve(hex.size() / 2);
+    for (std::size_t index = 0; index < hex.size(); index += 2) {
+        out.push_back(static_cast<std::byte>((nibble(hex[index]) << 4) | nibble(hex[index + 1])));
+    }
+    return out;
+}
+
 inline std::vector<std::byte> bytes_from(std::string_view text) {
     std::vector<std::byte> out;
     out.reserve(text.size());

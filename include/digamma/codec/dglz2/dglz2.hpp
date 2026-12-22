@@ -32,7 +32,11 @@ namespace digamma::codec::dglz2 {
 // Encoder settings. `max` selects the "max" preset (lazy2 parsing, all four
 // repeat candidates, longer chains); otherwise "fast". `rep` enables repeat
 // distances and `lit_ctx_bits` enables context-modelled literals (0 = off).
-// `segment_shift` is the segment size (16 => 64 KiB, 0 => one segment).
+// `segment_shift` is the segment size (16 => 64 KiB, 0 => one segment). The
+// default is 0: every frame repeats its 4 + 8*lanes byte header, so one frame
+// per stream is a large ratio win (sweep: never worse, +3-4% on text/json,
+// +14-17% on prose, +27-31% on test-data/text.txt); decode parallelism is kept
+// across the blocks of a batch. Set 16 to trade ratio for more frames.
 //
 // With `adaptive` (the default) the encoder may disable REP and LIT contexts
 // per block when they are not expected to pay off: a heuristic for blocks
@@ -42,7 +46,7 @@ namespace digamma::codec::dglz2 {
 struct Config {
     bool max = false;
     std::uint32_t lanes = rans::kDefaultLanes;
-    std::uint8_t segment_shift = 16;
+    std::uint8_t segment_shift = 0;
     std::uint32_t max_window = lz::kMaxWindow;
     std::uint32_t max_block_size = kMaxBlockSize;
     bool rep = true;

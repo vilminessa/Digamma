@@ -127,7 +127,10 @@ TEST(golden_payload_forced_features) {
     config.rep = true;
     config.lit_ctx_bits = 1;  // two LIT contexts
     const std::vector<std::byte> payload = compress_ok(data, config);
-    REQUIRE_EQ(dglz2_test::to_hex(payload), std::string(
+    // Captured with the old default segment_shift 16. The default is now 0, so
+    // byte 8 of the header (segment_shift) is the only difference; the old
+    // vector stays as a decode-only golden.
+    const std::string legacy_hex = std::string(
         "020d000064000000107f00000100000001000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000000340300000000000000000000000000"
@@ -257,7 +260,15 @@ TEST(golden_payload_forced_features) {
         "0080000000800000008000000080000000800000008000000000000000000000"
         "0000000000000000000000000000000000000000000000010000000000800000"
         "0080000000800000008000000080000000800000008000000080000000000000"
-        "000000000000000000000000000000000000000000000000000000"));
+        "000000000000000000000000000000000000000000000000000000");
+
+    std::string expected_hex = legacy_hex;
+    expected_hex[16] = '0';  // byte 8: segment_shift 0 instead of 0x10
+    expected_hex[17] = '0';
+    REQUIRE_EQ(dglz2_test::to_hex(payload), expected_hex);
+
+    const std::vector<std::byte> legacy = dglz2_test::bytes_from_hex(legacy_hex);
+    REQUIRE(decompress_ok(legacy, static_cast<std::uint32_t>(data.size()), params_of(config)) == data);
 }
 
 TEST(golden_payload_text_100) {
@@ -267,7 +278,9 @@ TEST(golden_payload_text_100) {
     // together with the matching change.
     const std::vector<std::byte> data = text_bytes(100);
     const std::vector<std::byte> payload = compress_ok(data, Config{});
-    REQUIRE_EQ(dglz2_test::to_hex(payload), std::string(
+    // Captured with the old default segment_shift 16; only header byte 8
+    // differs now. The old vector stays as a decode-only golden.
+    const std::string legacy_hex = std::string(
         "0201000064000000103f00000100000000000000000000000000000000000000"
         "0000000000000000000000000000000000000000000000000000000000000000"
         "0000000000000000000000000000000034030000000000000000000000000000"
@@ -379,7 +392,15 @@ TEST(golden_payload_text_100) {
         "8000000080000000800000000000000000000000000000000000000000000000"
         "0000000000000000000001000000000080000000800000008000000080000000"
         "8000000080000000800000008000000000000000000000000000000000000000"
-        "0000000000000000000000000000"));
+        "0000000000000000000000000000");
+
+    std::string expected_hex = legacy_hex;
+    expected_hex[16] = '0';  // byte 8: segment_shift 0 instead of 0x10
+    expected_hex[17] = '0';
+    REQUIRE_EQ(dglz2_test::to_hex(payload), expected_hex);
+
+    const std::vector<std::byte> legacy = dglz2_test::bytes_from_hex(legacy_hex);
+    REQUIRE(decompress_ok(legacy, static_cast<std::uint32_t>(data.size()), params_of(Config{})) == data);
 }
 
 TEST(header_matches_the_input) {
@@ -390,7 +411,7 @@ TEST(header_matches_the_input) {
     REQUIRE(header.has_value());
     REQUIRE_EQ(header->version, std::uint8_t{2});
     REQUIRE_EQ(header->uncompressed_size, static_cast<std::uint32_t>(data.size()));
-    REQUIRE_EQ(header->segment_shift, std::uint8_t{16});
+    REQUIRE_EQ(header->segment_shift, std::uint8_t{0});  // one segment by default
     REQUIRE((header->flags & digamma::codec::dglz2::kHdrFlagTablePerSegment) == 0);
     REQUIRE(header->stream_mask != 0);
 }
