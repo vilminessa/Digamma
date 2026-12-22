@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <new>
+#include <utility>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -113,6 +114,33 @@ struct FrameSlot {
     std::size_t entry = 0;
     std::size_t offset = 0;
     std::uint32_t size = 0;
+};
+
+// A parse backend that returns an exactly chosen token sequence: a test can
+// tell acceptance (the payload is packed from it) from rejection (the codec
+// silently falls back to the CPU parse, whose payload is known).
+class FixedParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    explicit FixedParseBackend(std::vector<digamma::codec::dglz2::Token> tokens)
+        : tokens_(std::move(tokens)) {}
+
+    [[nodiscard]] const char* name() const noexcept override {
+        return "fixed";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& /*job*/,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        tokens = tokens_;
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+
+private:
+    std::vector<digamma::codec::dglz2::Token> tokens_;
 };
 
 // A parse backend that returns a token sequence violating the block bounds:
@@ -475,6 +503,41 @@ TEST(error_parse_backend_tokens_are_validated) {
     const std::vector<std::byte> decoded =
         decompress_ok(result.bytes, static_cast<std::uint32_t>(data.size()), params_of(Config{}));
     REQUIRE(decoded == data);
+}
+
+TEST(parse_backend_accepts_a_three_byte_rep_match) {
+    // The CPU parser may emit a REP match of length 3 (kMinMatch, no distance
+    // bytes): a backend that returns the same must be accepted, not silently
+    // replaced by the CPU parser. A 3-byte match with a NEW distance cannot be
+    // represented and is still rejected, as is an out-of-range REP index.
+    using digamma::codec::dglz2::Token;
+    const std::vector<std::byte> data = dglz2_test::bytes_from("AAAAAAAAAA");
+    const auto size = static_cast<std::uint32_t>(data.size());
+    const std::vector<std::byte> cpu_payload = compress_ok(data, Config{});
+
+    // L(0,1) M(1,3,rep0) L(4,6): a valid sequence the CPU parser would not
+    // produce (it takes one 9-byte match), so acceptance shows as a payload
+    // that differs from the CPU one.
+    FixedParseBackend rep_backend({Token::literal(0, 1), Token::match(1, 3, 1, 0), Token::literal(4, 6)});
+    const auto rep_result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &rep_backend);
+    REQUIRE_EQ(rep_result.status, Status::kOk);
+    REQUIRE(rep_result.bytes != cpu_payload);
+    REQUIRE(decompress_ok(rep_result.bytes, size, params_of(Config{})) == data);
+
+    // Same shape with a new distance at length 3: rejected, so the payload is
+    // exactly the CPU parse's.
+    FixedParseBackend new_backend({Token::literal(0, 1), Token::match(1, 3, 1, -1), Token::literal(4, 6)});
+    const auto new_result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &new_backend);
+    REQUIRE_EQ(new_result.status, Status::kOk);
+    REQUIRE(new_result.bytes == cpu_payload);
+
+    // A REP index outside 0..3 stays invalid.
+    FixedParseBackend bad_rep_backend(
+        {Token::literal(0, 1), Token::match(1, 3, 1, 4), Token::literal(4, 6)});
+    const auto bad_rep_result =
+        digamma::codec::dglz2::compress(data, Config{}, nullptr, &bad_rep_backend);
+    REQUIRE_EQ(bad_rep_result.status, Status::kOk);
+    REQUIRE(bad_rep_result.bytes == cpu_payload);
 }
 
 TEST(out_of_memory_is_reported) {

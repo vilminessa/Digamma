@@ -966,7 +966,12 @@ struct PackScratch {
             return false;
         }
         if (token.kind == Token::Kind::kMatch) {
-            if (token.length < lz::kMinMatchEnc || token.distance == 0 ||
+            // A REP match writes no distance bytes and may be as short as
+            // kMinMatch; a new distance stays at kMinMatchEnc (docs/DGLZ2.md
+            // §5.1). The CPU parser emits exactly this.
+            const std::uint32_t min_length =
+                token.rep_index >= 0 ? lz::kMinMatch : lz::kMinMatchEnc;
+            if (token.length < min_length || token.distance == 0 ||
                 token.distance > token.position || token.rep_index < -1 ||
                 token.rep_index >= static_cast<std::int8_t>(kRepCount)) {
                 return false;

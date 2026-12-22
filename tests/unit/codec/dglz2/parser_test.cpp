@@ -280,13 +280,22 @@ TEST(parser_is_deterministic_across_runs) {
 }
 
 TEST(compress_is_deterministic_with_rep) {
-    // Same property one level up: the packed payload is byte-identical.
+    // Same property one level up, interleaved like the parse test: packing
+    // another corpus with other features in between must not change a byte.
     Config config;
     config.max = true;
     config.adaptive = false;
     config.rep = true;
     const std::vector<std::byte> data = dglz2_test::rep_bytes(32 * 1024);
-    REQUIRE(dglz2_test::compress_ok(data, config) == dglz2_test::compress_ok(data, config));
+    const std::vector<std::byte> first = dglz2_test::compress_ok(data, config);
+
+    Config other;
+    other.adaptive = false;
+    other.rep = false;
+    other.lit_ctx_bits = 0;
+    (void)dglz2_test::compress_ok(dglz2_test::mixed_bytes(), other);
+
+    REQUIRE(first == dglz2_test::compress_ok(data, config));
 }
 
 TEST(cost_aware_rep_beats_a_longer_chain_match) {
@@ -326,39 +335,50 @@ TEST(cost_aware_rep_beats_a_longer_chain_match) {
     }
 }
 
-TEST(price_floor_reaches_the_shortest_rep) {
+TEST(price_floor_tracks_the_price_discount) {
     // The shortest match the decoder accepts (3 bytes, REP only) against a
-    // 5-byte chain match at distance 1000. Prices: chain = ML(5)=4 + REP-new 3
-    // + D0/D1/D2 14 = 21 (score 19); REP0 = ML(3)=3 + 1 = 4 (score 20). The
-    // price difference is 17 bits, so the search floor drops to 5 - 3 = 2 and
-    // the 3-byte REP is found; a floor of best.length - 1 = 4 would never
-    // measure it, although it wins (by one bit).
+    // 5-byte chain match. Prices: chain = ML(5)=4 + REP-new 3 + D0/D1/D2;
+    // REP0 = ML(3)=3 + 1 = 4.
+    //   far  (distance 1000, D0/D1/D2 = 14): discount 17 -> floor 2. The
+    //        3-byte REP is measured and wins (score 20 against 19).
+    //   near (distance 200, D0/D1/D2 = 10): discount 13 -> floor 3. The
+    //        3-byte REP is NOT measured, because match_length() only returns
+    //        matches strictly longer than the floor. That costs nothing: at
+    //        equal length the REP scores 20 against 23, and an exact-floor
+    //        candidate could only win on the equal-score tie-break, which
+    //        needs the discount to be a whole number of bytes (16 here, not
+    //        13) - so no winner is lost at the strict boundary.
     //
-    // Filler never contains 'A' (every byte >= 0x80):
-    //   100:   the far copy of data[1100..1105) - the chain target
-    //   1099:  four A - the run 1099..1102, so REP0 is 3 bytes at 1100.
+    // Filler never contains 'A' (every byte >= 0x80), and the planted copy is
+    // only three A long, so it never shadows the run at kPosition - 1.
+    struct Scenario {
+        std::uint32_t distance;
+        std::uint32_t expected_length;
+        std::int8_t expected_rep;
+    };
+    constexpr std::uint32_t kPosition = 1100;
     std::vector<std::byte> data = dglz2_test::random_bytes(1200, 5);
     for (std::byte& value : data) {
         value = static_cast<std::byte>(std::to_integer<std::uint8_t>(value) | 0x80u);
     }
-    constexpr std::uint32_t kFar = 100;
-    constexpr std::uint32_t kPosition = 1100;
+    // Four A at 1099..1102: the REP0 match at 1100 is 3 bytes.
     plant(data, kPosition - 1, {0x41, 0x41, 0x41, 0x41});
-    plant(data, kFar,
-          {0x41, 0x41, 0x41, std::to_integer<std::uint8_t>(data[kPosition + 3]),
-           std::to_integer<std::uint8_t>(data[kPosition + 4])});
 
-    for (const bool use_max : {false, true}) {
-        Config config;
-        config.max = use_max;
-        const ParseOptions options = parse_options_for(config);
-        const std::vector<Token> tokens = parse(data, options);
-        check_mtf_invariant(data, tokens, options);
-        const Token* match = match_at(tokens, kPosition);
-        REQUIRE(match != nullptr);
-        REQUIRE_EQ(match->length, 3u);
-        REQUIRE_EQ(match->distance, 1u);
-        REQUIRE_EQ(match->rep_index, std::int8_t{0});
+    for (const Scenario scenario : {Scenario{1000, 3, 0}, Scenario{200, 5, -1}}) {
+        std::vector<std::byte> buffer = data;
+        plant(buffer, kPosition - scenario.distance,
+              {0x41, 0x41, 0x41, std::to_integer<std::uint8_t>(data[kPosition + 3]),
+               std::to_integer<std::uint8_t>(data[kPosition + 4])});
+        for (const bool use_max : {false, true}) {
+            Config config;
+            config.max = use_max;
+            const ParseOptions options = parse_options_for(config);
+            const std::vector<Token> tokens = parse(buffer, options);
+            check_mtf_invariant(buffer, tokens, options);
+            expect_match(tokens, kPosition, scenario.expected_length,
+                         scenario.expected_rep >= 0 ? 1u : scenario.distance,
+                         scenario.expected_rep);
+        }
     }
 }
 
