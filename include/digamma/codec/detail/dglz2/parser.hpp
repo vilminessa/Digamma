@@ -13,6 +13,14 @@
 //
 // A repeated match may be as short as kMinMatch (3) because no distance bytes
 // are spent on it; a new-distance match stays at kMinMatchEnc (4).
+//
+// Cost-aware parse (the max preset, parse_mode 1): the first pass builds the
+// token streams, their histograms are turned into a price model (1/16 bit
+// units), and a second pass decides by price instead of length: literal price
+// per LIT context, ML price, REP code price or D0+D1+D2. REP codes are priced
+// individually and the lazy probe compares the next position with the current
+// match by price. The cheaper of the two parses (by modelled payload size) is
+// returned. The fast preset (parse_mode 0) keeps the length-based parse.
 
 #include <cstddef>
 #include <cstdint>
@@ -46,9 +54,20 @@ struct Token {
                                     std::uint32_t distance, std::int8_t rep_index) noexcept {
         return Token{position, length, distance, rep_index, Kind::kMatch};
     }
+
+    [[nodiscard]] bool operator==(const Token&) const = default;
 };
 
 static_assert(sizeof(Token) == 16, "Token is the hot per-token type: keep it at 16 bytes");
+
+// Cost-aware parse selection. kAuto turns it on for the max preset
+// (parse_mode 1, i.e. search_all_reps) and leaves the fast preset on the
+// length-based parse; kOff/kOn force it (tests, experiments).
+enum class CostMode : std::uint8_t {
+    kAuto,
+    kOff,
+    kOn,
+};
 
 struct ParseOptions {
     MatchFinderParams match_finder = kFastParams;
@@ -56,6 +75,7 @@ struct ParseOptions {
     std::uint32_t max_match = lz::kMaxMatchEnc;
     bool rep = true;
     bool search_all_reps = false;  // max preset: try rep0..rep3, else rep0 only
+    CostMode cost_mode = CostMode::kAuto;
 };
 
 // Splits data into tokens. A literal run of length 0 is emitted between two

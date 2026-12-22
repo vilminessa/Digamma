@@ -429,6 +429,60 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
     }
 }
 
+// The cost-aware parse is an optimisation: on every corpus its packed payload
+// must not be larger than the length-based one (the acceptance rule of the
+// feature). Both parses are packed with the same feature variants and the best
+// variant of each is compared.
+TEST(cost_aware_parse_never_packs_larger) {
+    using namespace digamma::codec::dglz2;
+    std::vector<Corpus> corpora = dglz2_test::corpora();
+    corpora.push_back({"text_256k", dglz2_test::text_bytes(256 * 1024)});
+    corpora.push_back({"prose_256k", dglz2_test::prose_bytes(256 * 1024)});
+    corpora.push_back({"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)});
+
+    Config config;
+    config.max = true;
+    config.adaptive = false;
+    config.rep = true;
+    config.lit_ctx_bits = kMaxLitCtxBits;
+    ParseOptions options = parse_options_for(config);
+
+    for (const Corpus& corpus : corpora) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        BlockHeader base;
+        base.version = kFormatVersion;
+        base.flags = kHdrFlagWindowBlock;
+        base.uncompressed_size = size;
+        base.segment_shift = config.segment_shift;
+        base.num_segments = num_segments(size, config.segment_shift);
+
+        options.cost_mode = CostMode::kOff;
+        const std::vector<Token> plain = parse(corpus.data, options);
+        options.cost_mode = CostMode::kOn;
+        const std::vector<Token> priced = parse(corpus.data, options);
+
+        const auto packed_size = [&](const std::vector<Token>& tokens) {
+            std::vector<Token> expanded;
+            const bool differs = expand_short_matches(tokens, expanded);
+            std::size_t best = static_cast<std::size_t>(-1);
+            for (const bool rep : {false, true}) {
+                const bool use_expanded = !rep && differs;
+                const std::vector<Token>& list = use_expanded ? expanded : tokens;
+                TokenStreams streams;
+                REQUIRE(ok(build_streams(list, corpus.data, config, rep, streams,
+                                         stats_of(list, size))));
+                PackScratch scratch;
+                std::vector<std::byte> out;
+                REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits,
+                                      config.lanes, nullptr, scratch, out)));
+                best = std::min(best, out.size());
+            }
+            return best;
+        };
+        REQUIRE(packed_size(priced) <= packed_size(plain));
+    }
+}
+
 TEST(decode_speed_report) {
     // 1 MiB of prose: big enough to time, small enough for a debug build.
     // Evaluate the numbers on an optimised build: in Debug the per-token
