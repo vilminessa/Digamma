@@ -104,6 +104,9 @@ of the first unreleased version.
 
 ### Changed
 
+- DGLZ2: the `fast` preset now searches all repeat-distance candidates
+  (`rep0..rep3`) like `max`; the REP search width is a parser option instead
+  of a preset difference (`docs/DGLZ2.md`).
 - The CLI now reports and acts on the real feature set of `a/x/e/l/t/i`
   instead of the stub behaviour (see `docs/CLI.md`).
 - Codec parameters are taken from the TOC codec table, not duplicated in the
