@@ -25,9 +25,11 @@ namespace digamma::cuda {
 [[nodiscard]] std::unique_ptr<codec::dglz2::Backend> make_cuda_entropy_backend(
     std::uint64_t vram_budget_bytes = kUnlimitedVramBytes, int device_index = -1);
 
-// Creates the CUDA LZ parse backend (decision kernel). The result is the CPU
-// parser's token sequence exactly; a zero VRAM budget declines every job so
-// the codec falls back to the CPU parser.
+// Creates the CUDA LZ parse backend (decision kernel). For the length-based
+// parse the result is the CPU parser's token sequence exactly. Cost-aware jobs
+// (the max preset's priced pass) are declined for now, as is every job with a
+// zero VRAM budget: the codec falls back to the CPU parser, so the payload never
+// depends on the backend.
 [[nodiscard]] std::unique_ptr<codec::dglz2::ParseBackend> make_cuda_parse_backend(
     std::uint64_t vram_budget_bytes = kUnlimitedVramBytes, int device_index = -1);
 
