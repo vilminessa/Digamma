@@ -31,9 +31,9 @@ distance and length models are the weak point.
 Changes that improve the encoder without changing what a DGLZ2 decoder reads:
 
 - cost-aware / REP-aware parse: an estimated +1.5-3% on text;
-- parameter sweep `segment_shift = 0`, `lanes = 4` for small blocks:
-  structural gain - frames are 24.5%, lanes 14.5% and the directory 3.8% of the
-  payload;
+- parameter sweep for small blocks: `lanes = 4` (structural gain - frames are
+  24.5%, lanes 14.5% and the directory 3.8% of the payload); `segment_shift = 0`
+  is already the default and the sweep confirms it is never worse;
 - sparse table serialisation (needs params v3, so it lands with track 2).
 
 Gate: the MDE protocol below, per-corpus non-regression, and no more than 0.1%
@@ -98,6 +98,7 @@ bitwise max mode under a separate id.
 - The wire format is frozen for existing codec ids. A new model needs params
   v3 or a new codec id (see [FORMAT.md](FORMAT.md) §11 for the id ranges).
 - Ownership zones follow
-  [PARALLEL-DEVELOPMENT.md](PARALLEL-DEVELOPMENT.md).
+  [PARALLEL-DEVELOPMENT.md](PARALLEL-DEVELOPMENT.md); the media wrapper
+  (`0x12`, [MEDIA.md](MEDIA.md)) and its tests belong to zone B.
 - Every claim is measured or marked as an estimate. Reports live in the PR;
   this document only records decisions.

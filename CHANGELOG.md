@@ -58,8 +58,9 @@ of the first unreleased version.
   text/table and JSON output, progress modes (`auto`, `bar`, `plain`, `none`,
   `json`), `--strict-checksums`, and the commands `a`, `x`, `e`, `l`, `t`,
   `i`, `h` (`u` and `d` are parsed but not implemented yet).
-- **tests**: unit tests per module (util, fs, format, codec lz/rans/dglz/dglz2,
-  core, cli, cuda), golden vectors, negative tests, round-trip and CLI
+- **tests**: unit tests per module (util, fs, format,
+  codec lz/rans/dglz/dglz2/media, core, cli, cuda), golden vectors, negative
+  tests, round-trip and CLI
   integration tests. `tests/fuzz` ships decoder fuzz harnesses (libFuzzer, or a
   replay driver without it), enabled by `DIGAMMA_BUILD_FUZZ`. The `stream`
   fuzz target and the consumer checks cover the streaming and batch API.
@@ -67,10 +68,11 @@ of the first unreleased version.
   corpora, tool adapters (`dgm`, gzip, zstd), a verification gate
   (compress -> test -> decompress -> SHA-256), robust statistics (median,
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
+  The acceptance protocol lives in `bench/PERF-PROTOCOL.md`.
 - **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/MEDIA.md`,
   `docs/RANS.md`, `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`,
   `docs/EMBEDDING.md`, `docs/DATA-TYPES.md`, `docs/PARALLEL-DEVELOPMENT.md`,
-  the ADR log in `docs/adr/` (including ADR 0006, the DGLZ2 codec, and ADR 0007,
+  `docs/ROADMAP.md`, the ADR log in `docs/adr/` (including ADR 0006, the DGLZ2 codec, and ADR 0007,
   the media wrapper codec), this changelog, `CONTRIBUTING.md` and
   `THIRD_PARTY_NOTICES.md`.
 - **CI**: GitHub Actions workflow - Windows/MSVC build + tests, a best-effort
@@ -126,6 +128,12 @@ of the first unreleased version.
   decode-only. DGLZ2 selects its coding features adaptively per block.
 - CMake modules renamed to `DigammaOptions.cmake`, `DigammaWarnings.cmake` and
   `DigammaCudaSupport.cmake`.
+- DGLZ2 uses one segment per block by default (`Config::segment_shift = 0`,
+  `lanes = 8`): about 27% smaller payload on text. `segment_shift = 16`
+  remains available for frame-level parallelism.
+- `-mmt` now scales compression and extraction: the writer and reader run
+  blocks through a thread pool with an ordered commit, a byte-bounded queue
+  and an LRU block cache.
 - The benchmark no longer ships a third external archive-tool adapter.
 - DGLZ2 CPU encoder optimisations: the match finder's hash table is sized from
   the block (`hash_bits_for_size`, 2^16..2^22 buckets), the fast/max presets

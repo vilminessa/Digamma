@@ -84,7 +84,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `-mx=N` | `-mx=N`, `-mxN` | compression level 0..9 (§4.2) |
 | `-x PAT` | `-x PAT`, `-x!PAT`, `-x=PAT`, `--exclude PAT`, `--exclude=PAT` | exclude pattern, repeatable |
 | `-i PAT` | `-i PAT`, `-i!PAT`, `-i=PAT`, `--include PAT`, `--include=PAT` | include pattern, repeatable |
-| `-mmt` | `-mmt`, `-mmt=N`, `--threads=N` | thread count for `add`; `-mmt 4` is **not** accepted |
+| `-mmt` | `-mmt`, `-mmt=N`, `--threads=N` | worker thread count for `a`, `x` and `e`; `-mmt 4` is **not** accepted |
 | `-y`, `--yes` | `-y`, `--yes`, `-yes` | same as `--overwrite=all` |
 | `--overwrite=MODE` | `--overwrite=MODE`, `-overwrite=MODE` | `all`, `skip`, `rename`, `rename-new`, `none`, `ask` |
 | `-q`, `--quiet` | `-q`, `--quiet`, `-quiet` | repeatable counter |
@@ -134,12 +134,12 @@ and exit code 3 instead of silently ignoring them:
 full input walk and TOC read, and the commands do the real work atomically
 anyway. It will be added together with confirmation prompts.
 
-`-mmt[=N]` and `--threads=N` are parsed for every command, but only `add`
-uses them. A bare `-mmt` is accepted everywhere (outside `add` it has no
-effect); an explicit value (`-mmt=N`, `--threads=N`) is rejected outside `add`
-with `option '-mmt=N' is not supported by command '<name>'`. The v1 core packs
-single-threaded but validates the value (>= 1); `-mmt` without a number uses
-the hardware thread count.
+`-mmt[=N]` and `--threads=N` set the worker thread count for `a`, `x` and `e`
+(parallel block compression on add, parallel block decoding on extract). A bare
+`-mmt` is accepted everywhere (commands that do not use threads ignore it); an
+explicit value (`-mmt=N`, `--threads=N`) is rejected for commands that do not
+support it with `option '-mmt=N' is not supported by command '<name>'`. The
+value must be >= 1; `-mmt` without a number uses the hardware thread count.
 
 ### 4.2 Compression levels
 

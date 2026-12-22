@@ -103,9 +103,10 @@ encoded twice - once with all requested features, once without - and the
 strictly smaller payload wins (a tie prefers fewer features). Larger blocks do
 not guess: the encoder estimates the payload size of every allowed REP × LIT_CTX
 combination from the token histograms (Shannon entropy per stream, per context
-for LIT, plus the framing cost it always pays - 512 bytes per present table, a
-`4 + 8·lanes` frame header and an 8-byte directory record per non-empty
-(stream, segment) pair, and the LIT bitmap). The estimate replaces the heuristic
+for LIT, plus the framing cost it always pays - 512 bytes per present table, an
+8-byte directory record for every (present stream, segment) pair (empty
+segments included), a `4 + 8·lanes` frame header only for a non-empty pair,
+and the LIT bitmap). The estimate replaces the heuristic
 only when it beats the second-best combination by **at least 0.3%**; otherwise
 the heuristic decides: REP only when every match is a repeat, or when there are
 at least 256 repeat matches and they are at least half of all matches; LIT
@@ -255,7 +256,7 @@ scope for v1"), [EMBEDDING.md](EMBEDDING.md) ("Limitations"),
 | No sparse-file representation | holes are not encoded as holes ([FORMAT.md](FORMAT.md) §15) |
 | No precompressed or executable transforms | no gzip/PNG recompression, no BCJ/x86 filter (§3.2) |
 | 16 MiB distance window, 1 MiB match limit | no long-range references inside huge blocks; encoder matches are capped |
-| No optimal parse | lazy parser only ([DGLZ2.md](DGLZ2.md) §15) |
+| Optimal parse not on by default | the production configuration uses the lazy parser; the windowed DP is opt-in (`ParseMode::kOptimal`) ([DGLZ2.md](DGLZ2.md) §15) |
 | No C ABI | API-level, not data-type-level: the public interface is C++20 only |
 
 FORMAT.md §15 additionally lists encryption, multi-volume archives, recovery
