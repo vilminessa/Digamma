@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -320,6 +321,66 @@ void stream_distribution(const std::string& name, const std::vector<std::byte>& 
     }
 }
 
+bool env_flag(const char* name) {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    const bool set = _dupenv_s(&value, &length, name) == 0 && value != nullptr &&
+                     std::strtol(value, nullptr, 10) != 0;
+    std::free(value);
+    return set;
+#else
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strtol(value, nullptr, 10) != 0;
+#endif
+}
+
+std::string env_string(const char* name) {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    std::string out;
+    if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+        out = value;
+    }
+    std::free(value);
+    return out;
+#else
+    const char* value = std::getenv(name);
+    return value == nullptr ? std::string{} : std::string{value};
+#endif
+}
+
+std::vector<std::byte> read_file(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    REQUIRE(input.good());
+    std::vector<std::byte> data;
+    char buffer[1 << 16];
+    while (input.read(buffer, sizeof(buffer)) || input.gcount() > 0) {
+        const std::streamsize count = input.gcount();
+        const auto* begin = reinterpret_cast<const std::byte*>(buffer);
+        data.insert(data.end(), begin, begin + count);
+    }
+    return data;
+}
+
+// The sweep is slow in a Debug build, so it only runs when asked for:
+// DIGAMMA_RATIO_SWEEP=1 enables it, DIGAMMA_RATIO_CORPUS=<path> appends one
+// real file (for example test-data/text.txt).
+std::vector<Corpus> sweep_corpora() {
+    std::vector<Corpus> corpora;
+    corpora.push_back({"text_256k", dglz2_test::text_bytes(256 * 1024)});
+    corpora.push_back({"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)});
+    corpora.push_back({"prose_256k", dglz2_test::prose_bytes(256 * 1024)});
+    corpora.push_back({"mixed_200k", dglz2_test::mixed_bytes()});
+    corpora.push_back({"rep_records", dglz2_test::rep_bytes(64 * 1024)});
+    const std::string extra = env_string("DIGAMMA_RATIO_CORPUS");
+    if (!extra.empty()) {
+        corpora.push_back({"real_file", read_file(extra)});
+    }
+    return corpora;
+}
+
 std::vector<Corpus> report_corpora() {
     // The small corpora show the fixed overhead; the large ones are the block
     // sizes the container actually uses (>= 256 KiB).
@@ -356,6 +417,71 @@ TEST(ratio_report) {
         // The 1 MiB prose corpus must actually win by at least 5%.
         if (corpus.name == "prose_1m") {
             REQUIRE(v2_auto * 100 <= v1 * 95);
+        }
+    }
+}
+
+// segment_shift x lanes sweep (see sweep_corpora): the structural parameter
+// choice trades ratio against decode parallelism, so the numbers are printed
+// rather than asserted. Features are forced so the comparison isolates the
+// structure. Gain is relative to the default segment_shift 16 / lanes 8.
+TEST(parameter_sweep_report) {
+    if (!env_flag("DIGAMMA_RATIO_SWEEP")) {
+        std::cout << "\n[sweep] skipped (set DIGAMMA_RATIO_SWEEP=1 to run)\n";
+        return;
+    }
+    constexpr std::uint32_t kSegments[] = {16, 0};
+    constexpr std::uint32_t kLanes[] = {1, 2, 4, 8, 16, 32};
+
+    std::cout << "\n[sweep] payload bytes and gain vs segment_shift=16, lanes=8\n";
+    std::cout << "[sweep] corpus        preset  seg  lanes    payload     gain\n";
+    for (const Corpus& corpus : sweep_corpora()) {
+        for (const bool use_max : {false, true}) {
+            const auto make_config = [use_max](std::uint32_t segment, std::uint32_t lanes) {
+                Config config;
+                config.max = use_max;
+                config.adaptive = false;  // isolate the structural parameters
+                config.rep = true;
+                config.lit_ctx_bits = kMaxLitCtxBits;
+                config.segment_shift = static_cast<std::uint8_t>(segment);
+                config.lanes = lanes;
+                return config;
+            };
+            const std::size_t baseline = compress_ok(corpus.data, make_config(16, 8)).size();
+            std::size_t best_size = baseline;
+            std::uint32_t best_segment = 16;
+            std::uint32_t best_lanes = 8;
+            for (const std::uint32_t segment : kSegments) {
+                for (const std::uint32_t lanes : kLanes) {
+                    const std::size_t size = compress_ok(corpus.data, make_config(segment, lanes)).size();
+                    if (size < best_size) {
+                        best_size = size;
+                        best_segment = segment;
+                        best_lanes = lanes;
+                    }
+                    std::cout << "[sweep] " << std::left << std::setw(13) << corpus.name
+                              << std::setw(7) << (use_max ? "max" : "fast") << std::right
+                              << std::setw(3) << segment << std::setw(7) << lanes << std::setw(10)
+                              << size << std::setw(8) << fixed(gain(baseline, size), 1) << "%\n";
+                }
+            }
+            std::cout << "[sweep]   best: seg=" << best_segment << " lanes=" << best_lanes << " ("
+                      << best_size << " B, " << fixed(gain(baseline, best_size), 1) << "% vs default)\n";
+
+            // The real default configuration (adaptive feature choice, lanes 8):
+            // the structural decision must hold there too, not only with the
+            // features forced above.
+            const auto adaptive_size = [&corpus, use_max](std::uint32_t segment) {
+                Config config;
+                config.max = use_max;
+                config.segment_shift = static_cast<std::uint8_t>(segment);
+                return compress_ok(corpus.data, config).size();
+            };
+            const std::size_t adaptive_default = adaptive_size(16);
+            const std::size_t adaptive_single = adaptive_size(0);
+            std::cout << "[sweep]   adaptive (lanes 8): seg16=" << adaptive_default
+                      << " seg0=" << adaptive_single << " gain="
+                      << fixed(gain(adaptive_default, adaptive_single), 1) << "%\n";
         }
     }
 }
