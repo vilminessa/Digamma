@@ -68,6 +68,11 @@ struct ExtractOptions {
     // Resource limits for this operation; device = -1 forces the CPU.
     // Blocks are decoded through the resolved rANS backend.
     ResourceLimits resources{};
+    // Number of block decode workers. 1 (default) keeps the historical
+    // sequential path with a single-block cache; N > 1 decodes blocks in
+    // parallel through an N-slot LRU cache. The output files do not depend on
+    // it.
+    int threads = 1;
 };
 
 // Extracts every selected TOC entry below options.out_dir.
@@ -87,10 +92,12 @@ struct ExtractOptions {
 // be verified, the returned status is ok but carries a warning message
 // (status().message()), never an error.
 //
-// Blocks are decompressed on demand with a one-block cache and verified as
-// they are extracted (FORMAT.md §12.1); the whole archive is never held in
-// memory. Codec parameters come from the TOC codec table; a block whose codec
-// this build does not support fails with kUnsupportedEntry.
+// Blocks are decompressed on demand and verified as they are extracted
+// (FORMAT.md §12.1); the whole archive is never held in memory. With
+// ExtractOptions::threads > 1 a pool decodes blocks ahead of the extraction
+// loop through a bounded LRU cache; the files written are identical to the
+// sequential path. Codec parameters come from the TOC codec table; a block
+// whose codec this build does not support fails with kUnsupportedEntry.
 [[nodiscard]] Result<void> extract_archive(const std::filesystem::path& archive, const ExtractOptions& options);
 
 struct TestOptions {

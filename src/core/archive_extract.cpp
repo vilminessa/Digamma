@@ -1,15 +1,24 @@
 #include "digamma/core/reader.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <list>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,13 +38,23 @@ namespace {
 using detail::io_status;
 using detail::OpenedArchive;
 
-// Keeps the most recently used block decompressed; archives are read
-// sequentially, so one slot is enough to serve multi-block files.
-class BlockCache {
+// Supplies decompressed blocks to the extraction loop. get() returns a span
+// valid until the next get(); loaded_new() reports whether the block was
+// produced for the first time (ordered progress).
+class BlockSource {
 public:
-    explicit BlockCache(OpenedArchive& archive) : archive_(archive) {}
+    virtual ~BlockSource() = default;
+    virtual Result<std::span<const std::byte>> get(std::uint64_t index) = 0;
+    [[nodiscard]] virtual bool loaded_new() const noexcept = 0;
+};
 
-    Result<std::span<const std::byte>> get(std::uint64_t index) {
+// Sequential path (default): one decompressed block kept in memory. Archives
+// are read mostly sequentially, so one slot serves multi-block files.
+class SequentialBlockSource final : public BlockSource {
+public:
+    explicit SequentialBlockSource(OpenedArchive& archive) : archive_(archive) {}
+
+    Result<std::span<const std::byte>> get(std::uint64_t index) override {
         loaded_new_ = false;
         if (cached_ && *cached_ == index) {
             return std::span<const std::byte>(data_);
@@ -50,14 +69,233 @@ public:
         return std::span<const std::byte>(data_);
     }
 
-    // True when the last get() decompressed a block instead of hitting the cache.
-    [[nodiscard]] bool loaded_new() const noexcept { return loaded_new_; }
+    [[nodiscard]] bool loaded_new() const noexcept override { return loaded_new_; }
 
 private:
     OpenedArchive& archive_;
     std::optional<std::uint64_t> cached_;
     std::vector<std::byte> data_;
     bool loaded_new_ = false;
+};
+
+// Parallel path: a pool of decode workers fills an LRU cache bounded by bytes;
+// the extraction loop consumes blocks in order and waits only for the block it
+// needs next. A failure is stored per block and surfaced when the loop reaches
+// that block, so the first reported error is the lowest block index. All
+// access to OpenedArchive goes through the pool (load_block serialises the
+// underlying format reader I/O).
+class ParallelBlockSource final : public BlockSource {
+public:
+    ParallelBlockSource(OpenedArchive& archive, int threads, std::atomic_bool* cancel)
+        : archive_(archive), cancel_(cancel) {
+        const std::size_t workers = static_cast<std::size_t>(threads > 1 ? threads : 1);
+        slots_ = workers + 1;
+        std::size_t largest = 0;
+        for (const format::BlockIndexEntry& block : archive.blocks) {
+            largest = std::max<std::size_t>(largest, block.uncompressed_size);
+        }
+        max_bytes_ = std::max<std::size_t>(largest, 1) * slots_;
+        reported_.assign(archive.blocks.size(), false);
+        try {
+            workers_.reserve(workers);
+            for (std::size_t index = 0; index < workers; ++index) {
+                workers_.emplace_back([this] { worker_loop(); });
+            }
+        } catch (const std::system_error&) {
+            {
+                std::lock_guard lock(mutex_);
+                stop_ = true;
+                stop_status_ = {CoreError::kIoError, "cannot start the decode threads"};
+            }
+            cv_.notify_all();
+            join();
+            startup_status_ = {CoreError::kIoError, "cannot start the decode threads"};
+        }
+    }
+
+    ~ParallelBlockSource() override {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        join();
+    }
+
+    ParallelBlockSource(const ParallelBlockSource&) = delete;
+    ParallelBlockSource& operator=(const ParallelBlockSource&) = delete;
+
+    Result<std::span<const std::byte>> get(std::uint64_t index) override {
+        loaded_new_ = false;
+        std::unique_lock lock(mutex_);
+        if (!startup_status_.ok()) {
+            return startup_status_;
+        }
+        if (const auto hit = cache_.find(index); hit != cache_.end()) {
+            touch(hit);
+            last_ = hit->second.data;
+            // A prefetched block is already cached: still count its first
+            // delivery for ordered progress.
+            if (index < reported_.size() && !reported_[index]) {
+                reported_[index] = true;
+                loaded_new_ = true;
+            }
+            return std::span<const std::byte>(*last_);
+        }
+        if (const auto failed = errors_.find(index); failed != errors_.end()) {
+            return failed->second;
+        }
+        request(index);
+        prefetch(index);
+        cv_.wait(lock, [this, index] {
+            return stop_ || detail::is_cancelled(cancel_) || cache_.count(index) != 0 ||
+                   errors_.count(index) != 0;
+        });
+        // The lowest pending error wins over a later cancellation.
+        if (const auto failed = errors_.find(index); failed != errors_.end()) {
+            return failed->second;
+        }
+        if (detail::is_cancelled(cancel_)) {
+            stop_ = true;
+            stop_status_ = {CoreError::kInterrupted, "extraction cancelled"};
+        }
+        if (stop_) {
+            return stop_status_;
+        }
+        const auto hit = cache_.find(index);
+        touch(hit);
+        last_ = hit->second.data;
+        if (index < reported_.size() && !reported_[index]) {
+            reported_[index] = true;
+            loaded_new_ = true;
+        }
+        return std::span<const std::byte>(*last_);
+    }
+
+    [[nodiscard]] bool loaded_new() const noexcept override { return loaded_new_; }
+
+private:
+    struct Entry {
+        std::shared_ptr<const std::vector<std::byte>> data;
+        std::list<std::uint64_t>::iterator position;
+    };
+
+    void request(std::uint64_t index) {
+        if (requested_.count(index) != 0) {
+            return;
+        }
+        requested_.insert(index);
+        queue_.push_back(index);
+        cv_.notify_one();
+    }
+
+    // Keeps the next `slots_` blocks after `index` in flight.
+    void prefetch(std::uint64_t index) {
+        const std::uint64_t end = index + slots_;
+        while (next_prefetch_ <= end && next_prefetch_ < archive_.blocks.size()) {
+            request(next_prefetch_);
+            ++next_prefetch_;
+        }
+    }
+
+    void touch(std::map<std::uint64_t, Entry>::iterator hit) {
+        lru_.splice(lru_.begin(), lru_, hit->second.position);
+    }
+
+    // Inserts a decoded block, evicting least-recently-used entries while the
+    // byte budget would be exceeded. Blocks still held by the caller stay
+    // alive through shared_ptr even after eviction.
+    void insert(std::uint64_t index, std::vector<std::byte> data) {
+        const std::size_t size = data.size();
+        while (bytes_ + size > max_bytes_ && !lru_.empty()) {
+            const std::uint64_t victim = lru_.back();
+            lru_.pop_back();
+            const auto it = cache_.find(victim);
+            if (it != cache_.end()) {
+                bytes_ -= it->second.data->size();
+                requested_.erase(victim);  // may be requested again later
+                cache_.erase(it);
+            }
+        }
+        std::shared_ptr<const std::vector<std::byte>> shared =
+            std::make_shared<const std::vector<std::byte>>(std::move(data));
+        lru_.push_front(index);
+        bytes_ += size;
+        cache_.insert_or_assign(index, Entry{std::move(shared), lru_.begin()});
+    }
+
+    void worker_loop() {
+        for (;;) {
+            std::uint64_t index = 0;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+                if (stop_) {
+                    return;
+                }
+                index = queue_.front();
+                queue_.pop_front();
+            }
+
+            if (detail::is_cancelled(cancel_)) {
+                std::lock_guard lock(mutex_);
+                stop_ = true;
+                stop_status_ = {CoreError::kInterrupted, "extraction cancelled"};
+                cv_.notify_all();
+                return;
+            }
+
+            Result<std::vector<std::byte>> block = detail::load_block(archive_, index);
+            {
+                std::lock_guard lock(mutex_);
+                try {
+                    if (!block.ok()) {
+                        errors_.insert_or_assign(index, block.status());
+                    } else {
+                        insert(index, std::move(block.value()));
+                    }
+                    requested_.erase(index);
+                } catch (const std::bad_alloc&) {
+                    stop_ = true;
+                    stop_status_ = {CoreError::kOutOfMemory};
+                }
+            }
+            cv_.notify_all();
+        }
+    }
+
+    void join() {
+        for (std::thread& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+        workers_.clear();
+    }
+
+    OpenedArchive& archive_;
+    std::atomic_bool* cancel_ = nullptr;
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::uint64_t> queue_;
+    std::set<std::uint64_t> requested_;
+    std::map<std::uint64_t, Entry> cache_;
+    std::list<std::uint64_t> lru_;
+    std::map<std::uint64_t, Status> errors_;
+    std::shared_ptr<const std::vector<std::byte>> last_;
+    std::size_t bytes_ = 0;
+    std::size_t max_bytes_ = 0;
+    std::size_t slots_ = 2;
+    std::uint64_t next_prefetch_ = 0;
+    bool stop_ = false;
+    Status stop_status_;
+    Status startup_status_;
+    bool loaded_new_ = false;
+
+    // Main thread only: per-block first-delivery flags for progress.
+    std::vector<bool> reported_;
+    std::vector<std::thread> workers_;
 };
 
 bool matches_any(const std::vector<std::string>& patterns, const std::string& path) {
@@ -170,7 +408,13 @@ public:
         : options_(options), entries_total_(entries_total), bytes_total_(bytes_total) {}
 
     void block(std::uint64_t index) {
+        // Progress is ordered: a late event for an earlier block (a hardlink
+        // pointing back, an out-of-order extent) never moves the counter back.
+        if (reported_block_ && index <= block_index_) {
+            return;
+        }
         block_index_ = index;
+        reported_block_ = true;
         emit();
     }
 
@@ -204,6 +448,7 @@ private:
     std::uint64_t entries_done_ = 0;
     std::uint64_t bytes_done_ = 0;
     std::uint64_t block_index_ = 0;
+    bool reported_block_ = false;
 };
 
 }  // namespace
@@ -247,7 +492,12 @@ try {
         }
     }
 
-    BlockCache cache(archive);
+    std::unique_ptr<BlockSource> cache;
+    if (options.threads > 1) {
+        cache = std::make_unique<ParallelBlockSource>(archive, options.threads, options.cancel);
+    } else {
+        cache = std::make_unique<SequentialBlockSource>(archive);
+    }
     ProgressReporter progress(options, archive.toc.entries.size(), bytes_total);
     std::vector<std::pair<std::filesystem::path, std::int64_t>> directory_times;
     std::vector<std::string> skipped;
@@ -408,11 +658,11 @@ try {
                                     unverified_blocks.push_back(extent.block);
                                 }
                             }
-                            const Result<std::span<const std::byte>> block = cache.get(extent.block);
+                            const Result<std::span<const std::byte>> block = cache->get(extent.block);
                             if (!block.ok()) {
                                 return block.status();
                             }
-                            if (cache.loaded_new()) {
+                            if (cache->loaded_new()) {
                                 progress.block(extent.block);
                                 if (detail::is_cancelled(options.cancel)) {
                                     return {CoreError::kInterrupted, "extraction cancelled"};

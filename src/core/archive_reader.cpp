@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <string>
@@ -149,7 +150,15 @@ Result<std::vector<std::byte>> load_block(OpenedArchive& archive, std::uint64_t 
         }
         const format::BlockIndexEntry& entry = archive.blocks[static_cast<std::size_t>(index)];
 
-        format::Result<std::vector<std::byte>> payload = archive.reader.read_block_payload(index);
+        // The format reader owns one seekable byte source: serialise the I/O,
+        // then decompress outside the lock in parallel.
+        format::Result<std::vector<std::byte>> payload = [&archive, index] {
+            std::unique_lock<std::mutex> io_lock;
+            if (archive.read_mutex) {
+                io_lock = std::unique_lock<std::mutex>(*archive.read_mutex);
+            }
+            return archive.reader.read_block_payload(index);
+        }();
         if (!payload.ok()) {
             // Reading the payload touches the filesystem: keep an I/O failure an
             // I/O error instead of degrading it to a format error.

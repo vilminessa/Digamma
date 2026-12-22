@@ -39,10 +39,11 @@ struct AddOptions {
     // otherwise). The codec table of the TOC describes every codec actually
     // used by a block.
     std::optional<std::uint16_t> codec;
-    // Reserved for future parallel packing. v1 packs single-threaded, but the
-    // value must still be >= 1 (0 is rejected with kInvalidArgument).
+    // Number of compression workers. 1 (default) keeps the historical
+    // single-threaded behaviour; the archive bytes do not depend on it.
     int threads = 1;
-    // Optional progress sink, called on the calling thread. Must not throw.
+    // Optional progress sink. Called from the internal writer thread, one
+    // event at a time (never concurrently); it must not throw.
     std::function<void(const ProgressEvent&)> progress;
     // Polled between files, blocks and read chunks. When set, the operation
     // stops with CoreError::kInterrupted and the temporary archive is removed.
@@ -51,6 +52,10 @@ struct AddOptions {
     // Resolved through ResourceScope before any work starts; device = -1
     // forces the CPU. The writer itself never uses an accelerator backend.
     ResourceLimits resources{};
+    // Overrides the META creation timestamp (ns since the Unix epoch). Empty
+    // writes the current time; tests and reproducible builds set it so two
+    // runs can produce byte-identical archives.
+    std::optional<std::int64_t> created_ns;
 };
 
 // Creates `archive` from `items`. Files and directories are walked
@@ -62,8 +67,12 @@ struct AddOptions {
 // and a full block is compressed with the codec chosen by the compression
 // policy (or stored when compression does not help). The TOC is written
 // uncompressed, BLKX when there is at least one block, and no PATHX / FILE_HASH
-// in v1. Every codec used by a block gets a TOC codec table entry with its
-// default parameters (from the codec registry).
+// in v1. Every codec used by a block gets a TOC codec table entry with the
+// parameters of the encoder configuration that produced the blocks.
+//
+// With AddOptions::threads > 1 blocks are compressed by a pool while a writer
+// thread commits them in block order; the resulting archive is byte-identical
+// to the single-threaded one.
 //
 // The archive is written to a temporary file next to the destination and
 // atomically renamed into place on success; the temporary file is removed on

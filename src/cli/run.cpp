@@ -65,8 +65,8 @@ struct CommandCapabilities {
 constexpr CommandCapabilities kCapabilities[] = {
     // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry   strict res
     {CommandKind::kAdd, "add", true, false, false, true, true, false, false, false, false, false, true},
-    {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false, true, true},
-    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false, true, true},
+    {CommandKind::kExtract, "extract", true, true, false, false, true, false, false, true, false, true, true},
+    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, true, false, false, true, false, true, true},
     {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false, false, false},
     {CommandKind::kTest, "test", true, false, false, false, false, false, false, false, false, true, true},
     {CommandKind::kUpdate, "update", true, false, false, false, false, false, false, false, false, false, false},
@@ -681,6 +681,7 @@ ExitCode run_extract(const ParsedArgs& args, Session& session, bool strip_paths)
     options.includes = include_patterns(args);
     options.excludes = args.options.excludes;
     options.strict_checksums = args.options.strict_checksums;
+    options.threads = thread_count(args.options);
 
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();

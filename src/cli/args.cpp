@@ -666,7 +666,7 @@ void print_help(std::ostream& out) {
     out << "  -mx=N, -mxN       set compression level: 0=store, 1..5=fast, 6..9=max\n";
     out << "  -si               read the archive from stdin (not supported yet)\n";
     out << "  -so               write extracted data to stdout (not supported yet)\n";
-    out << "  -mmt[=N]          use N threads for add (no N: automatic)\n";
+    out << "  -mmt[=N]          use N threads for add and extract (no N: automatic)\n";
     out << "  --threads=N       use N threads for add\n";
     out << "  -x PAT, -x!PAT    exclude files matching pattern (repeatable)\n";
     out << "  --exclude PAT     exclude files matching pattern (repeatable)\n";
