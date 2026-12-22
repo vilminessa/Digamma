@@ -132,13 +132,14 @@ TEST(cuda_dglz2_parse_matches_cpu) {
                         token.position == cpu.position && token.length == cpu.length &&
                         token.distance == cpu.distance && token.rep_index == cpu.rep_index;
                     if (!same) {
-                        std::printf("[ DBG ] %s size=%zu chain=%u token %zu: GPU (%u,%u,%u,%u,%d) "
-                                    "CPU (%u,%u,%u,%u,%d)\n",
+                        std::printf("[ DBG ] %s size=%zu chain=%u lazy=%u rep=%d all=%d win=%u "
+                                    "token %zu: GPU (%u,%u,%u,%u,%d) CPU (%u,%u,%u,%u,%d)\n",
                                     corpus.name.c_str(), size, options.match_finder.max_chain,
-                                    index, token.kind, token.position, token.length,
-                                    token.distance, token.rep_index,
-                                    static_cast<unsigned>(cpu.kind), cpu.position, cpu.length,
-                                    cpu.distance, cpu.rep_index);
+                                    options.match_finder.lazy, options.rep ? 1 : 0,
+                                    options.search_all_reps ? 1 : 0, options.max_window, index,
+                                    token.kind, token.position, token.length, token.distance,
+                                    token.rep_index, static_cast<unsigned>(cpu.kind), cpu.position,
+                                    cpu.length, cpu.distance, cpu.rep_index);
                     }
                     REQUIRE(same);
                 }

@@ -12,7 +12,15 @@
 // per position in find_best_all.
 //
 // Determinism: every block writes its own token arena in strict token order
-// and no state crosses blocks, so the output is the CPU token sequence exactly.
+// and no state crosses blocks, so the output is the CPU token sequence exactly
+// - for the length-based parse.
+//
+// Limitation: the CPU's cost-aware second pass (CostMode::kAuto together with
+// search_all_reps) ranks every non-dominated chain candidate by price, and
+// that Pareto front is not part of LzDecideBlock: only the best chain match is
+// precomputed. Cost-aware parses therefore keep the length-based decision here
+// and the parity tests skip them explicitly; the oracle kernel (lz_parse.cu)
+// reproduces them exactly.
 
 #include <cstdint>
 
@@ -31,13 +39,36 @@ struct Candidate {
     int rep_index = -1;
 };
 
-// The CPU's rule: longer wins; on equal length a REP match beats a chain match,
-// and a REP candidate never replaces another REP (the earlier index stays).
-__device__ bool better(const Candidate& candidate, const Candidate& current) {
+// The CPU's length rule: longer wins; on equal length a REP match beats a
+// chain match, rep0 is worth one byte against a chain match, and a REP
+// candidate never replaces another REP (the earlier index stays).
+__device__ bool better_by_length(const Candidate& candidate, const Candidate& current) {
     if (candidate.length != current.length) {
+        if (candidate.rep_index == 0 && current.rep_index < 0 &&
+            candidate.length + 1 == current.length) {
+            return true;
+        }
         return candidate.length > current.length;
     }
     return candidate.rep_index >= 0 && current.rep_index < 0;
+}
+
+// MatchFinder::match_length: `best_len` is the length already found at
+// `position`, the function returns 0 early when it cannot be beaten.
+__device__ std::uint32_t measure_match(const std::uint8_t* data, std::uint32_t candidate,
+                                       std::uint32_t position, std::uint32_t max_len,
+                                       std::uint32_t best_len) {
+    if (best_len >= max_len) {
+        return 0;
+    }
+    if (data[candidate + best_len] != data[position + best_len]) {
+        return 0;
+    }
+    std::uint32_t length = 0;
+    while (length < max_len && data[candidate + length] == data[position + length]) {
+        ++length;
+    }
+    return length;
 }
 
 // Exact port of the parse() decision loop of src/codec/dglz2/parser.cpp for one
@@ -51,15 +82,6 @@ __device__ void decide_block(const LzDecideBlock& block) {
     const LzChainMatch* const chain = block.chain;
     LzParseToken* const tokens = block.tokens;
     const std::uint32_t capacity = block.token_capacity;
-
-    const auto match_length = [&](std::uint32_t candidate, std::uint32_t position,
-                                  std::uint32_t max_len) {
-        std::uint32_t length = 0;
-        while (length < max_len && data[candidate + length] == data[position + length]) {
-            ++length;
-        }
-        return length;
-    };
 
     const auto best_at = [&](const std::uint32_t* reps, std::uint32_t position,
                              Candidate& best) {
@@ -78,12 +100,31 @@ __device__ void decide_block(const LzDecideBlock& block) {
             if (distance == 0 || distance > position || distance > block.max_window) {
                 continue;
             }
-            const std::uint32_t length = match_length(position - distance, position, max_length);
+            // The MTF state may hold the same distance in several slots (it
+            // starts as {1, 1, 1, 1}): search each distinct distance once.
+            bool duplicate = false;
+            for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
+                if (reps[earlier] == distance) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            // Allow the comparison to reach the current best: a rep of equal
+            // length wins, and rep0 may give up one byte.
+            std::uint32_t best_length = have ? best.length : 0;
+            if (best_length > 0 && best.rep_index < 0) {
+                best_length -= 1;
+            }
+            const std::uint32_t length =
+                measure_match(data, position - distance, position, max_length, best_length);
             if (length < kMinMatch) {
                 continue;
             }
             const Candidate candidate{length, distance, static_cast<int>(index)};
-            if (!have || better(candidate, best)) {
+            if (!have || better_by_length(candidate, best)) {
                 best = candidate;
                 have = true;
             }
