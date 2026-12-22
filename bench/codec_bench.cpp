@@ -69,10 +69,33 @@
 
 // decode_impl() calls reconstruct() before its definition, relying on the
 // declaration in token_block.hpp. That declaration keeps the real name (it was
-// included above), so the renamed copy gets an equivalent one.
+// included above), so the renamed copy gets an equivalent one. The overloads of
+// the renamed entry points are declared here too: dglz2.cpp calls them before
+// their definitions, and the header declarations above keep the real names.
 namespace digamma::codec::dglz2 {
 [[nodiscard]] Status dglz2_bench_reconstruct(const TokenBlock& block, const CodecParams& params,
                                             std::vector<std::byte>& out);
+[[nodiscard]] Result dglz2_bench_compress(std::span<const std::byte> data, const Config& config,
+                                         Backend* entropy_backend);
+[[nodiscard]] Result dglz2_bench_compress(std::span<const std::byte> data, const Config& config,
+                                         Backend* entropy_backend, ParseBackend* parse_backend);
+[[nodiscard]] Result dglz2_bench_decompress(std::span<const std::byte> payload,
+                                           std::uint32_t expected_size, const CodecParams& params,
+                                           std::uint32_t max_block_size,
+                                           Backend* entropy_backend);
+[[nodiscard]] Result dglz2_bench_decompress(std::span<const std::byte> payload,
+                                           std::uint32_t expected_size, const Config& config,
+                                           Backend* entropy_backend);
+[[nodiscard]] Status dglz2_bench_decode_token_streams(std::span<const std::byte> payload,
+                                                     std::uint32_t expected_size,
+                                                     const CodecParams& params, TokenBlock& out,
+                                                     std::uint32_t max_block_size,
+                                                     Backend* entropy_backend);
+[[nodiscard]] Status dglz2_bench_decompress_into(std::span<const std::byte> payload,
+                                                std::span<std::byte> out,
+                                                const CodecParams& params,
+                                                std::uint32_t max_block_size,
+                                                BlockBackend* block_backend) noexcept;
 }  // namespace digamma::codec::dglz2
 
 #define compress dglz2_bench_compress
@@ -729,8 +752,9 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
             "dglz2.build_streams",
             data->size(),
             256,
-            [data, tokens, streams, config] {
-                REQUIRE(ok(build_streams(*tokens, *data, config, true, *streams)));
+            [data, tokens, streams, config, size] {
+                REQUIRE(ok(build_streams(*tokens, *data, config, true, *streams,
+                                         stats_of(*tokens, size))));
                 g_bench_sink = g_bench_sink ^ streams->data[0].size();
             },
             [streams] { return streams_digest(*streams); },
@@ -739,7 +763,7 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
 
     // One fully built stream set for the table/model/pack cases.
     auto streams = std::make_shared<TokenStreams>();
-    REQUIRE(ok(build_streams(*tokens, *data, config, true, *streams)));
+    REQUIRE(ok(build_streams(*tokens, *data, config, true, *streams, stats_of(*tokens, size))));
 
     {
         auto table = std::make_shared<rans::FrequencyTable>();
@@ -777,12 +801,14 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
         base.segment_shift = config.segment_shift;
         base.num_segments = num_segments(size, config.segment_shift);
         auto packed = std::make_shared<std::vector<std::byte>>();
+        auto pack_scratch = std::make_shared<PackScratch>();
         cases.push_back(BenchCase{
             "dglz2.pack_block",
             data->size(),
             128,
-            [streams, base, packed, config] {
-                REQUIRE(ok(pack_block(*streams, base, true, 3, config.lanes, *packed)));
+            [streams, base, packed, config, pack_scratch] {
+                REQUIRE(ok(pack_block(*streams, base, true, 3, config.lanes, nullptr,
+                                      *pack_scratch, *packed)));
                 g_bench_sink = g_bench_sink ^ packed->size();
             },
             [packed] { return sampled_digest(*packed); },

@@ -9,7 +9,7 @@ if(NOT DEFINED DIGAMMA_EXPECTED_VERSION_STRING)
 endif()
 
 # CMP0077: normal variables set by the host before add_subdirectory() must win
-# over Digamma's option() defaults (docs/EMBEDDING.md, "Options").
+# over Digamma's option() defaults (docs/EMBEDDING.md, "Building for embedding").
 set(DIGAMMA_BUILD_ARCHIVER ON)
 set(DIGAMMA_INSTALL ON)
 add_subdirectory("${DIGAMMA_SOURCE_DIR}" digamma)

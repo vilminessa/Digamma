@@ -139,6 +139,16 @@ TEST(cuda_resource_backend_apply_cpu_snapshot_resets_gpu_fields) {
     REQUIRE_EQ(stats.power_limit_mw, std::uint32_t{0});
 }
 
+TEST(cuda_resource_backend_explicit_zero_vram) {
+    // resolve and apply agree on an explicit zero budget: it is a real budget
+    // of zero bytes ("no VRAM") and cannot produce a usable snapshot.
+    const auto backend = make_cuda_resource_backend();
+    ResourceLimits limits;
+    limits.vram_bytes = 0;
+    ResourceSnapshot snapshot;
+    REQUIRE_EQ(backend->resolve(limits, snapshot), ResourceError::kOutOfMemory);
+}
+
 TEST(cuda_resource_backend_no_vram_policy) {
     // The pure policy behind resolve(), no GPU needed.
     constexpr std::uint64_t kTotal = 8ull << 30;

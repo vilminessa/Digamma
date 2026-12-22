@@ -314,6 +314,29 @@ TEST(validate_strict_checksums) {
                ParseError::kInvalidValue);
 }
 
+TEST(validate_codec) {
+    const auto check = [](std::initializer_list<const char*> args) {
+        return digamma::cli::validate(parse_args(args).args);
+    };
+
+    // add accepts every codec this build registers.
+    REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=store"}).ok());
+    REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=dglz"}).ok());
+    REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=dglz2"}).ok());
+
+    // An unknown name is a usage error, not a silent fallback to the default.
+    const ValidationResult unknown =
+        check({"dgm", "a", "archive.v6", "file.txt", "--codec=lzma"});
+    REQUIRE(!unknown.ok());
+    REQUIRE_EQ(unknown.error, ParseError::kInvalidValue);
+    REQUIRE(contains(unknown.message, "unknown codec 'lzma'"));
+
+    // Only add supports a codec.
+    const ValidationResult list = check({"dgm", "l", "archive.v6", "--codec=dglz"});
+    REQUIRE(!list.ok());
+    REQUIRE_EQ(list.error, ParseError::kInvalidValue);
+}
+
 // --- progress ---------------------------------------------------------------
 
 TEST(resolve_progress_mode) {
@@ -541,6 +564,52 @@ TEST(run_cli_info_shows_codecs) {
     const RunResult info = run({"dgm", "i", archive.c_str()});
     REQUIRE_EQ(info.code, ExitCode::kOk);
     REQUIRE(contains(info.out, "codec dglz (id 0x10, params 24 B)"));
+}
+
+TEST(run_cli_add_codec_selection) {
+    TempDir temp;
+    const std::string data(64 * 1024, 'a');
+    digamma::test::write_text_file(temp.path() / "data.txt", data);
+    const std::string file = temp.utf8() + "/data.txt";
+
+    // STORE: blocks are written uncompressed and the codec table stays empty.
+    const std::string store_archive = temp.utf8() + "/store.v6";
+    REQUIRE_EQ(run({"dgm", "a", "--codec=store", store_archive.c_str(), file.c_str()}).code,
+               ExitCode::kOk);
+    const RunResult store_info = run({"dgm", "i", store_archive.c_str()});
+    REQUIRE_EQ(store_info.code, ExitCode::kOk);
+    REQUIRE(contains(store_info.out, "codecs: none"));
+
+    // DGLZ2: the TOC carries its parameter block, so test and extract decode.
+    const std::string dglz2_archive = temp.utf8() + "/dglz2.v6";
+    REQUIRE_EQ(run({"dgm", "a", "--codec=dglz2", dglz2_archive.c_str(), file.c_str()}).code,
+               ExitCode::kOk);
+    const RunResult dglz2_info = run({"dgm", "i", dglz2_archive.c_str()});
+    REQUIRE_EQ(dglz2_info.code, ExitCode::kOk);
+    REQUIRE(contains(dglz2_info.out, "codec dglz2 (id 0x11, params 24 B)"));
+
+    REQUIRE_EQ(run({"dgm", "t", dglz2_archive.c_str()}).code, ExitCode::kOk);
+    const std::string out_dir = temp.utf8() + "/out";
+    REQUIRE_EQ(run({"dgm", "x", dglz2_archive.c_str(), "-o", out_dir.c_str(), "-y"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "out" / "data.txt"), data);
+
+    // No --codec keeps the DGLZ v1 default.
+    const std::string default_archive = temp.utf8() + "/default.v6";
+    REQUIRE_EQ(run({"dgm", "a", default_archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+    const RunResult default_info = run({"dgm", "i", default_archive.c_str()});
+    REQUIRE(contains(default_info.out, "codec dglz (id 0x10"));
+}
+
+TEST(run_cli_unknown_codec) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const RunResult result = run({"dgm", "a", archive.c_str(), file.c_str(), "--codec=lzma"});
+    REQUIRE_EQ(result.code, ExitCode::kUsage);
+    REQUIRE(contains(result.err, "unknown codec 'lzma'"));
 }
 
 TEST(run_cli_progress_json) {

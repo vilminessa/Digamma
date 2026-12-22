@@ -30,8 +30,10 @@ struct TokenBlock {
 [[nodiscard]] Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t expected_size,
                                          const Config& config, TokenBlock& out);
 
-// Rebuilds the block from entropy-decoded token streams.
-[[nodiscard]] Status reconstruct(const TokenBlock& block, std::vector<std::byte>& out);
+// Rebuilds the block from entropy-decoded token streams. max_window bounds
+// match distances exactly like decompress() (the payload does not carry it).
+[[nodiscard]] Status reconstruct(const TokenBlock& block, std::vector<std::byte>& out,
+                                 std::uint32_t max_window = lz::kMaxWindow);
 
 // Module-level dispatch kept for the seam tests and the codec registry path:
 // STORE passes bytes through unchanged; DGLZ calls compress()/decompress().

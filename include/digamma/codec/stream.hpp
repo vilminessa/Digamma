@@ -17,8 +17,12 @@
 //
 // Every entry point is noexcept and reports through codec::Status. Fatal
 // errors are sticky: once one is returned, every later call returns it too.
-// The only exception is next() retried with a larger output buffer (kInvalid
-// with written = the required size leaves the stream intact).
+// Two refusals are deliberately NOT fatal and leave the stream untouched:
+//   - next() with a too-small output buffer: kInvalid, written = the required
+//     size, retry with a larger buffer;
+//   - push() on a STORE stream (use push_block), and finish()/push_block()
+//     while a block is pending (drain it with next() first): the stream can
+//     still make progress afterwards.
 //
 // One instance drives one stream; instances share no state and can be used
 // independently (not concurrently on the same instance).
@@ -46,6 +50,8 @@ inline constexpr std::uint32_t kDefaultStreamBlockSize = 4u << 20;  // 4 MiB
 //   max_block_payload largest encoded payload of one block
 //   expected_total_out if set, finish() requires exactly this many output bytes
 struct StreamLimits {
+    // u32 like the block header's size field: kNoLimit does not fit here, use
+    // 0xFFFFFFFF for the largest block the format can describe.
     std::uint32_t max_block_size = 16u << 20;  // 16 MiB: a safe default, raise it if needed
     std::uint64_t max_total_in = kNoLimit;
     std::uint64_t max_total_out = kNoLimit;
@@ -82,8 +88,11 @@ public:
 
     CompressStream(const CompressStream&) = delete;
     CompressStream& operator=(const CompressStream&) = delete;
-    CompressStream(CompressStream&&) noexcept = default;
-    CompressStream& operator=(CompressStream&&) noexcept = default;
+    // After a move the source is reset to an empty stream with the same
+    // configuration and status (next() returns false, totals are zero); while
+    // the status is kOk it can be reused.
+    CompressStream(CompressStream&&) noexcept;
+    CompressStream& operator=(CompressStream&&) noexcept;
 
     [[nodiscard]] std::uint8_t codec_id() const noexcept { return codec_id_; }
     [[nodiscard]] Status status() const noexcept { return status_; }
@@ -92,9 +101,10 @@ public:
     [[nodiscard]] std::uint32_t block_size() const noexcept { return block_size_; }
 
     // Accepts input. `consumed` is the number of bytes taken from `data`; the
-    // rest belongs to the next call. A full block is encoded as soon as it is
-    // complete: kOk with consumed == 0 (or with less than data.size())
-    // means a block is ready - drain it with next() and push again.
+    // rest belongs to the next call. Whether a block is ready is reported by
+    // next(), not by `consumed`: a push that exactly fills a block returns kOk
+    // with consumed == data.size() and a pending block, while an empty push
+    // returns kOk with consumed == 0 and nothing pending.
     [[nodiscard]] Status push(std::span<const std::byte> data, std::size_t& consumed) noexcept;
 
     // Encodes the current partial block (if any). kInvalid while a block is
@@ -110,6 +120,7 @@ public:
 private:
     [[nodiscard]] Status fail(Status status) noexcept;
     [[nodiscard]] Status encode_pending() noexcept;
+    void reset_state() noexcept;
 
     std::uint8_t codec_id_ = dglz::kCodecDglz;
     StreamLimits limits_{};
@@ -145,8 +156,11 @@ public:
 
     DecompressStream(const DecompressStream&) = delete;
     DecompressStream& operator=(const DecompressStream&) = delete;
-    DecompressStream(DecompressStream&&) noexcept = default;
-    DecompressStream& operator=(DecompressStream&&) noexcept = default;
+    // After a move the source is reset to an empty stream with the same
+    // codec, parameters and status (pending_size() is 0, has_pending() is
+    // false); while the status is kOk it can be reused.
+    DecompressStream(DecompressStream&&) noexcept;
+    DecompressStream& operator=(DecompressStream&&) noexcept;
 
     [[nodiscard]] std::uint8_t codec_id() const noexcept { return codec_id_; }
     [[nodiscard]] Status status() const noexcept { return status_; }
@@ -154,9 +168,11 @@ public:
     [[nodiscard]] std::uint64_t total_out() const noexcept { return total_out_; }
 
     // Feeds stream bytes. `consumed` is the number of bytes taken from `data`.
-    // kOk with consumed == 0 means a decoded block is pending: drain it with
-    // next() and push again. An empty span is legal (it drains nothing and
-    // never loops). Not supported for a STORE stream (use push_block).
+    // Whether a decoded block is ready is reported by has_pending()/next(),
+    // not by `consumed`: a push can take everything and still leave a block
+    // pending, and an empty span is legal (kOk, consumed == 0; it drains
+    // nothing and never loops). Not supported for a STORE stream (use
+    // push_block).
     [[nodiscard]] Status push(std::span<const std::byte> data, std::size_t& consumed) noexcept;
 
     // Feeds one already-delimited block: the payload is `payload` and it
@@ -172,6 +188,10 @@ public:
     [[nodiscard]] std::uint32_t pending_size() const noexcept {
         return have_pending_ ? pending_size_ : 0;
     }
+
+    // True while a block is waiting for next(). Distinguishes "no block" from
+    // an empty STORE block, which pending_size() reports as 0 too.
+    [[nodiscard]] bool has_pending() const noexcept { return have_pending_; }
 
     // Decodes the pending block into `out`.
     //
@@ -194,6 +214,7 @@ private:
     [[nodiscard]] Status scan_prefix() noexcept;
     [[nodiscard]] Status begin_pending(std::uint32_t uncompressed_size) noexcept;
     [[nodiscard]] dglz::Config v1_config() const noexcept;
+    void reset_state() noexcept;
 
     std::uint8_t codec_id_ = dglz::kCodecStore;
     StreamLimits limits_{};
@@ -212,8 +233,9 @@ private:
 // --- Batch decoding (R7) ----------------------------------------------------
 
 // One block of a batch. `params` is the 24-byte parameter block of the codec
-// (empty means the codec defaults); `expected_size` is the exact uncompressed
-// size, required for every codec (STORE included).
+// (empty means the codec defaults; it must be empty for STORE, like
+// DecompressStream(kCodecStore, params)); `expected_size` is the exact
+// uncompressed size, required for every codec (STORE included).
 //
 // The 24-byte block is the TOC codec table entry, little-endian:
 //   0  u8   version (1 DGLZ, 2 DGLZ2)
@@ -246,6 +268,13 @@ struct BatchItemResult {
 // Decodes many blocks in one call. Each block is decoded straight into its
 // output span; a failure of one block never stops the others (every entry of
 // `results` is filled, the returned status is the first non-kOk one).
+//
+// Limits: only the per-block limits of StreamLimits are applied -
+// max_block_size (expected size) and max_block_payload (compressed payload of
+// one block, for STORE the payload itself). max_total_in, max_total_out and
+// expected_total_out describe one byte stream and are ignored here: a batch
+// has no stream order or byte accounting to hang them on, so callers that need
+// aggregate limits check the payload/expected sizes themselves.
 //
 // The decoder keeps no per-block heap state: the codec scratch inside one
 // decompress_into() call is the only allocation (the public codec entry points

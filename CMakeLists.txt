@@ -134,7 +134,12 @@ if(DIGAMMA_INSTALL)
     install(FILES "${DIGAMMA_GENERATED_DIR}/digamma/version.hpp"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/digamma")
 
-    install(FILES docs/EMBEDDING.md LICENSE README.md THIRD_PARTY_NOTICES.md
+    # The whole docs tree is installed so the relative links between the
+    # documents keep working in the installed package.
+    install(DIRECTORY docs/
+        DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+        FILES_MATCHING PATTERN "*.md")
+    install(FILES LICENSE README.md THIRD_PARTY_NOTICES.md
         DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 
     install(EXPORT DigammaTargets

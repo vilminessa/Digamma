@@ -87,6 +87,13 @@ struct Options {
     //   gpu        -> device nullopt, allow_cpu_fallback = false
     //   gpu:N or N -> device N, allow_cpu_fallback = false
     core::ResourceLimits resources;
+    // True when any --device/--cpu-fallback/--no-cpu-fallback/--gpu-max-memory
+    // switch was given (even one that equals the default), so commands can
+    // reject resource options they do not support.
+    bool resources_requested = false;
+    // The device selector exactly as requested ("auto", "cpu", "gpu",
+    // "gpu:N"/"N" normalised to "gpu:N"), for echoing in `dgm i`.
+    std::optional<std::string> device_selector;
 };
 
 struct ParsedArgs {

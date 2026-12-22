@@ -49,9 +49,33 @@
 // decode_impl() calls reconstruct() before its definition, relying on the
 // declaration in token_block.hpp. That declaration keeps the real name (it was
 // included above), so the renamed copy gets an equivalent one.
+// The overloads of the renamed entry points are declared here too: dglz2.cpp
+// calls them before their definitions, and the header declarations above keep
+// the real names.
 namespace digamma::codec::dglz2 {
 [[nodiscard]] Status dglz2_probe_reconstruct(const TokenBlock& block, const CodecParams& params,
                                             std::vector<std::byte>& out);
+[[nodiscard]] Result dglz2_probe_compress(std::span<const std::byte> data, const Config& config,
+                                         Backend* entropy_backend);
+[[nodiscard]] Result dglz2_probe_compress(std::span<const std::byte> data, const Config& config,
+                                         Backend* entropy_backend, ParseBackend* parse_backend);
+[[nodiscard]] Result dglz2_probe_decompress(std::span<const std::byte> payload,
+                                           std::uint32_t expected_size, const CodecParams& params,
+                                           std::uint32_t max_block_size,
+                                           Backend* entropy_backend);
+[[nodiscard]] Result dglz2_probe_decompress(std::span<const std::byte> payload,
+                                           std::uint32_t expected_size, const Config& config,
+                                           Backend* entropy_backend);
+[[nodiscard]] Status dglz2_probe_decode_token_streams(std::span<const std::byte> payload,
+                                                     std::uint32_t expected_size,
+                                                     const CodecParams& params, TokenBlock& out,
+                                                     std::uint32_t max_block_size,
+                                                     Backend* entropy_backend);
+[[nodiscard]] Status dglz2_probe_decompress_into(std::span<const std::byte> payload,
+                                                std::span<std::byte> out,
+                                                const CodecParams& params,
+                                                std::uint32_t max_block_size,
+                                                BlockBackend* block_backend) noexcept;
 }  // namespace digamma::codec::dglz2
 
 #define compress dglz2_probe_compress
@@ -142,7 +166,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     PackScratch pack_scratch;
     start = Clock::now();
     REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits, config.lanes,
-                          pack_scratch, packed)));
+                          nullptr, pack_scratch, packed)));
     phases.pack_ms = ms_since(start);
 
     start = Clock::now();
@@ -386,7 +410,7 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
                 PackScratch scratch;
                 std::vector<std::byte> out;
                 REQUIRE(ok(pack_block(streams, base, lit_ctx, config.lit_ctx_bits, config.lanes,
-                                      scratch, out)));
+                                      nullptr, scratch, out)));
                 packed[index] = out.size();
                 ++index;
             }

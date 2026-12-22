@@ -3,14 +3,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <vector>
 
 #include "rans_lit_test_util.hpp"
 
 using namespace lit_test;
+
+using digamma::cuda::RansDecodeLitInput;
+using digamma::cuda::RansEncodeLitInput;
+using digamma::cuda::Stream;
 
 namespace {
 
@@ -174,6 +180,108 @@ TEST(cuda_rans_encode_lit_deterministic) {
     const std::vector<std::byte> first = gpu_encode_lit(packed, data, 8);
     const std::vector<std::byte> second = gpu_encode_lit(packed, data, 8);
     REQUIRE(first == second);
+}
+
+TEST(cuda_rans_lit_throughput) {
+    // Not a parity test: prints the throughput of the LIT kernels so an
+    // optimization can be measured. Wall clock includes the host staging.
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    constexpr std::size_t frame_count = 32;
+    const std::size_t frame_size = 64 * 1024;  // the DGLZ2 segment shape
+    const std::size_t size = frame_count * frame_size;
+    const LitModel model = make_lit_model(3, presence_of(8), TableKind::kSkewed);
+    const PackedLitModel packed = pack_model(model);
+
+    // The inputs keep spans into this buffer, so it outlives the calls.
+    std::vector<std::vector<std::byte>> frame_data;
+    frame_data.reserve(frame_count);
+    for (std::size_t index = 0; index < frame_count; ++index) {
+        frame_data.push_back(make_context_data(3, 8, frame_size,
+                                               static_cast<std::uint32_t>(index + 5)));
+    }
+
+    auto stream = Stream::create();
+    REQUIRE(stream.ok());
+
+    const auto bench = [&](std::uint32_t lanes) {
+        std::vector<digamma::cuda::RansEncodeLitInput> inputs;
+        inputs.reserve(frame_count);
+        std::uint32_t slot = 0;
+        for (const std::vector<std::byte>& data : frame_data) {
+            digamma::cuda::RansEncodeLitInput input;
+            input.symbols = data;
+            input.out_offset = slot;
+            inputs.push_back(input);
+            slot += static_cast<std::uint32_t>(lit_slot_capacity(lanes, frame_size));
+        }
+
+        std::vector<std::byte> payload(slot);
+        const auto encode_once = [&]() {
+            auto stats = digamma::cuda::rans_encode_lit_frames(packed.model, lanes, inputs,
+                                                              payload, stream.value());
+            REQUIRE(stats.ok());
+        };
+        encode_once();  // warm-up
+        double encode_best = 1e9;
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            const auto start = std::chrono::steady_clock::now();
+            encode_once();
+            const auto stop = std::chrono::steady_clock::now();
+            encode_best = std::min(encode_best,
+                                   std::chrono::duration<double>(stop - start).count());
+        }
+
+        // Decode the frames the encoder just produced (header parsed per slot).
+        std::vector<digamma::cuda::RansDecodeLitInput> decode_inputs;
+        decode_inputs.reserve(frame_count);
+        for (std::size_t index = 0; index < frame_count; ++index) {
+            const std::size_t offset = inputs[index].out_offset;
+            const std::uint32_t raw = load_u32_le(payload.data() + offset);
+            std::uint64_t lane_total = 0;
+            for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+                lane_total += load_u32_le(payload.data() + offset + 4 + 4 * lanes + 4 * lane);
+            }
+            digamma::cuda::RansDecodeLitInput input;
+            input.frame = std::span<const std::byte>(payload.data() + offset,
+                                                    4 + 8 * lanes + lane_total);
+            input.raw_size = raw;
+            input.out_offset = static_cast<std::uint32_t>(index * frame_size);
+            decode_inputs.push_back(input);
+        }
+        std::vector<std::byte> output(size);
+        const auto decode_once = [&]() {
+            auto stats = digamma::cuda::rans_decode_lit_frames(packed.model, lanes, decode_inputs,
+                                                              output, stream.value());
+            REQUIRE(stats.ok());
+            REQUIRE_EQ(stats.value().status, digamma::cuda::RansStatus::kOk);
+            // Cheap content check: every frame decodes back to its input.
+            for (std::size_t index = 0; index < frame_count; ++index) {
+                REQUIRE(std::equal(output.begin() + index * frame_size,
+                                   output.begin() + (index + 1) * frame_size,
+                                   frame_data[index].begin()));
+            }
+        };
+        decode_once();  // warm-up
+        double decode_best = 1e9;
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            const auto start = std::chrono::steady_clock::now();
+            decode_once();
+            const auto stop = std::chrono::steady_clock::now();
+            decode_best = std::min(decode_best,
+                                   std::chrono::duration<double>(stop - start).count());
+        }
+
+        const double gib = static_cast<double>(size) / (1024.0 * 1024.0 * 1024.0);
+        std::printf("[ INFO ] LIT 32x64 KiB lanes=%u: encode %.3f GiB/s (%.2f ms) | decode "
+                    "%.3f GiB/s (%.2f ms)\n",
+                    lanes, gib / encode_best, encode_best * 1000.0, gib / decode_best,
+                    decode_best * 1000.0);
+    };
+    for (const std::uint32_t lanes : {1u, 8u, 32u}) {
+        bench(lanes);
+    }
 }
 
 TEST(cuda_rans_encode_lit_validation_errors) {

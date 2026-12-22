@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <span>
 #include <vector>
 
@@ -43,6 +44,17 @@ public:
 
     [[nodiscard]] RansDecodeOutcome decode(const RansDecodeJob& job,
                                            std::span<std::byte> out) override {
+        try {
+            return decode_frames(job, out);
+        } catch (const std::bad_alloc&) {
+            // The seam reports failures as statuses, never as exceptions:
+            // read_frame allocates the per-lane state and length vectors.
+            return {RansBackendError::kOk, Status::kOutOfMemory};
+        }
+    }
+
+    [[nodiscard]] RansDecodeOutcome decode_frames(const RansDecodeJob& job,
+                                                  std::span<std::byte> out) {
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > rans::kMaxLanes || job.tables.size() != lz::kStreamCount ||
             out.size() != job.total_raw) {

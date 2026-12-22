@@ -33,6 +33,11 @@ Status normalize(const std::array<std::uint64_t, kSymbols>& histogram,
     if (scale == 0 || scale > 0xFFFFu || total_samples == 0) {
         return Status::kInvalid;
     }
+    if (total_samples > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        // Remainders are tracked as int64 below: the casts and the subtraction
+        // would be undefined for a larger total.
+        return Status::kInvalid;
+    }
 
     // total_samples is documented as the sum of the histogram; reject a
     // mismatch instead of silently scaling by a wrong denominator.

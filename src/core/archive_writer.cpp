@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,7 +38,6 @@ namespace {
 
 using detail::codec_status;
 using detail::CodecEntry;
-using detail::default_compression_codec;
 using detail::find_codec;
 using detail::format_status;
 using detail::io_status;
@@ -322,11 +322,16 @@ private:
         std::span<const std::byte> payload = buffer_;
         // Kept alive until the payload is written: `payload` may point into it.
         std::vector<std::byte> compressed;
-        if (options_.compression != Compression::kStore) {
-            const CodecEntry* codec = default_compression_codec();
+        // Empty keeps the historical default (DGLZ v1). STORE never invokes a
+        // compressor, whatever the compression policy says.
+        const std::uint16_t requested_codec = options_.codec.value_or(format::kCodecDglz);
+        if (options_.compression != Compression::kStore &&
+            requested_codec != format::kCodecStore) {
+            const CodecEntry* codec = find_codec(requested_codec);
             if (codec == nullptr || codec->compress == nullptr) {
                 return {CoreError::kUnsupportedEntry,
-                        "no compression codec is registered in this build"};
+                        "compression codec " + std::to_string(requested_codec) +
+                            " is not available in this build"};
             }
             const Status status =
                 codec->compress(buffer_, options_.compression == Compression::kMax, compressed);
@@ -420,12 +425,18 @@ std::int64_t now_ns() {
 }  // namespace
 
 Result<void> create_archive(const std::filesystem::path& archive,
-                            std::span<const std::filesystem::path> items, const AddOptions& options) {
+                            std::span<const std::filesystem::path> items,
+                            const AddOptions& options) try {
     // Resolve the resource limits for the whole operation (RAII: restored on
-    // every exit path). The writer itself is CPU-only, so no rANS backend.
+    // every exit path). The writer itself is CPU-only, so it resolves a CPU
+    // snapshot: an explicit GPU selection must not reserve VRAM for work that
+    // can never use it.
     const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
+    ResourceLimits writer_limits = options.resources;
+    writer_limits.device = -1;
+    writer_limits.device_uuid.reset();
     const Result<ResourceScope, ResourceError> resource_scope =
-        ResourceScope::begin(options.resources, *resource_backend);
+        ResourceScope::begin(writer_limits, *resource_backend);
     if (!resource_scope.ok()) {
         return detail::resource_status(resource_scope.error());
     }
@@ -437,6 +448,15 @@ Result<void> create_archive(const std::filesystem::path& archive,
     }
     if (options.threads < 1) {
         return {CoreError::kInvalidArgument, "threads must be >= 1"};
+    }
+    if (options.codec.has_value()) {
+        const CodecEntry* codec = find_codec(*options.codec);
+        if (codec == nullptr ||
+            (*options.codec != format::kCodecStore && codec->compress == nullptr)) {
+            return {CoreError::kUnsupportedEntry,
+                    "compression codec " + std::to_string(*options.codec) +
+                        " is not available for writing in this build"};
+        }
     }
 
     SourceTree tree;
@@ -482,9 +502,15 @@ Result<void> create_archive(const std::filesystem::path& archive,
 #else
     meta.os = std::uint8_t{2};
 #endif
-    meta.compression_mode = text_bytes(options.compression == Compression::kMax  ? "max"
-                                       : options.compression == Compression::kStore ? "store"
-                                                                                    : "fast");
+    // Informational: STORE when blocks are never compressed, otherwise the
+    // preset the compression policy asks for.
+    const bool store_blocks =
+        options.compression == Compression::kStore ||
+        options.codec.value_or(format::kCodecDglz) == format::kCodecStore;
+    meta.compression_mode = text_bytes(store_blocks ? "store"
+                                                    : options.compression == Compression::kMax
+                                                          ? "max"
+                                                          : "fast");
     const std::vector<std::byte> meta_chunk =
         format::build_store_chunk(format::kChunkMeta, 1, format::encode_meta(meta));
     if (!write_bytes(out, meta_chunk)) {
@@ -566,7 +592,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
         entry.codec_id = used;
         entry.name = text_bytes(codec->name);
         std::vector<std::byte> params;
-        if (const Status encoded = codec->encode_params(params); !encoded.ok()) {
+        if (const Status encoded =
+                codec->encode_params(options.compression == Compression::kMax, params);
+            !encoded.ok()) {
             return encoded;
         }
         entry.params = std::move(params);
@@ -693,6 +721,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
     }
     temp_guard.release();
     return {};
+} catch (const std::bad_alloc&) {
+    // The core API reports failures through Status, never exceptions.
+    return {CoreError::kOutOfMemory};
 }
 
 }  // namespace digamma::core

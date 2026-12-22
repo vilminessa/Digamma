@@ -1,0 +1,130 @@
+// CUDA adapter for the DGLZ2 LZ parse backend seam: the decision kernel of the
+// GPU parser (parallel match finder, then the sequential decisions) behind the
+// ParseBackend contract. Token and ParseOptions come through the seam header.
+
+#include "digamma/cuda/dglz2_backend.hpp"
+
+#if DIGAMMA_HAS_CUDA
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "cuda_util.hpp"
+#include "digamma/codec/detail/dglz2/match_finder.hpp"
+#include "digamma/cuda/lz_parse.hpp"
+
+namespace digamma::cuda {
+namespace {
+
+using codec::dglz2::BackendError;
+using codec::dglz2::ParseJob;
+using codec::dglz2::ParseMetrics;
+using codec::dglz2::ParseOutcome;
+using codec::dglz2::Status;
+using codec::dglz2::Token;
+using detail::DeviceGuard;
+
+// Conservative peak of one parse: the match finder keeps the data plus a few
+// u32 arrays per position (hash, sorted, temp, prev, find_best output) and the
+// decision stage adds the chain matches and the token arena (20 bytes per
+// token, at most size + 2). The stages do not overlap, so their peak - not the
+// sum - bounds the call; the estimate keeps a wide margin.
+[[nodiscard]] std::uint64_t parse_estimate(std::size_t size, std::uint32_t hash_bits) noexcept {
+    const std::uint64_t positions = size;
+    const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
+    return 32 * positions + 16 * buckets + 65536;
+}
+
+class CudaParseBackend final : public codec::dglz2::ParseBackend {
+public:
+    CudaParseBackend(std::uint64_t vram_budget, int device)
+        : vram_budget_(vram_budget), device_(device) {}
+
+    [[nodiscard]] const char* name() const noexcept override { return "cuda"; }
+
+    [[nodiscard]] ParseOutcome parse(const ParseJob& job,
+                                     std::vector<Token>& tokens) override {
+        ++metrics_.calls;
+        const std::uint32_t hash_bits = codec::dglz2::hash_bits_for_size(job.data.size());
+        if (job.data.empty() ||
+            job.data.size() > std::numeric_limits<std::uint32_t>::max() - 2) {
+            return {BackendError::kOk, Status::kInvalid};
+        }
+        if (!budget_allows(parse_estimate(job.data.size(), hash_bits))) {
+            return {BackendError::kDeclined, Status::kOk};
+        }
+
+        const DeviceGuard guard(device_);
+        ParseParams params;
+        params.hash_bits = hash_bits;
+        params.max_chain = job.options.match_finder.max_chain;
+        params.nice_len = job.options.match_finder.nice_len;
+        params.lazy = job.options.match_finder.lazy;
+        params.max_window = job.options.max_window;
+        params.max_match = job.options.max_match;
+        params.rep = job.options.rep;
+        params.search_all_reps = job.options.search_all_reps;
+
+        const ParseBlock block{job.data, params};
+        auto parsed = lz_decide_blocks(std::span<const ParseBlock>(&block, 1), stream_);
+        if (!parsed) {
+            return {parsed.error() == core::ResourceError::kOutOfMemory
+                        ? BackendError::kOutOfMemory
+                        : BackendError::kDeviceError,
+                    Status::kOk};
+        }
+        const std::vector<ParseToken>& gpu = parsed.value()[0];
+        tokens.clear();
+        tokens.reserve(gpu.size());
+        for (const ParseToken& token : gpu) {
+            Token out;
+            out.kind = token.kind == 0 ? Token::Kind::kLiteralRun : Token::Kind::kMatch;
+            out.position = token.position;
+            out.length = token.length;
+            out.distance = token.distance;
+            out.rep_index = static_cast<std::int8_t>(token.rep_index);
+            tokens.push_back(out);
+        }
+        metrics_.bytes += job.data.size();
+        metrics_.tokens += tokens.size();
+        ++metrics_.accelerated_calls;
+        return {BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] ParseMetrics take_metrics() noexcept override {
+        const ParseMetrics result = metrics_;
+        metrics_ = ParseMetrics{};
+        return result;
+    }
+
+private:
+    [[nodiscard]] bool budget_allows(std::uint64_t bytes) const noexcept {
+        if (vram_budget_ == kUnlimitedVramBytes) {
+            return true;
+        }
+        if (vram_budget_ == 0) {
+            return false;  // zero is "no VRAM", never "unlimited"
+        }
+        return bytes <= vram_budget_;
+    }
+
+    std::uint64_t vram_budget_ = kUnlimitedVramBytes;
+    int device_ = -1;
+    Stream stream_;  // null stream by default: a valid handle
+    ParseMetrics metrics_{};
+};
+
+}  // namespace
+
+std::unique_ptr<codec::dglz2::ParseBackend> make_cuda_parse_backend(
+    std::uint64_t vram_budget_bytes, int device_index) {
+    return std::make_unique<CudaParseBackend>(vram_budget_bytes, device_index);
+}
+
+}  // namespace digamma::cuda
+
+#endif  // DIGAMMA_HAS_CUDA

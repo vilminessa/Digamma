@@ -127,9 +127,14 @@ int main() {
                 stream_ok = compressor.push(std::span<const std::byte>(input).subspan(offset, want),
                                             consumed) == Status::kOk;
                 offset += consumed;
+                bool delivered = false;
                 StreamBlock block;
                 while (compressor.next(block)) {
                     stream_bytes.insert(stream_bytes.end(), block.payload.begin(), block.payload.end());
+                    delivered = true;
+                }
+                if (consumed == 0 && !delivered) {
+                    stream_ok = false;  // no progress
                 }
             }
             stream_ok = stream_ok && compressor.finish() == Status::kOk;
@@ -149,6 +154,7 @@ int main() {
                 stream_ok = decoder.push(std::span<const std::byte>(stream_bytes).subspan(offset),
                                          consumed) == Status::kOk;
                 offset += consumed;
+                bool delivered = false;
                 for (;;) {
                     const std::uint32_t pending = decoder.pending_size();
                     std::vector<std::byte> buffer(pending);
@@ -162,6 +168,10 @@ int main() {
                     }
                     restored.insert(restored.end(), buffer.begin(),
                                     buffer.begin() + static_cast<std::ptrdiff_t>(written));
+                    delivered = true;
+                }
+                if (consumed == 0 && !delivered) {
+                    stream_ok = false;  // no progress
                 }
             }
             stream_ok = stream_ok && decoder.finish() == Status::kOk;
@@ -184,8 +194,14 @@ int main() {
             };
             BatchItemResult results[2];
             ok = check(decode_batch(blocks, outputs, results) == Status::kOk, "decode_batch") && ok;
-            ok = check(results[0].status == Status::kOk && store_buffer == input, "batch STORE") && ok;
-            ok = check(results[1].status == Status::kOk && dglz_buffer == input, "batch DGLZ") && ok;
+            ok = check(results[0].status == Status::kOk && results[0].written == input.size() &&
+                           store_buffer == input,
+                       "batch STORE") &&
+                 ok;
+            ok = check(results[1].status == Status::kOk && results[1].written == input.size() &&
+                           dglz_buffer == input,
+                       "batch DGLZ") &&
+                 ok;
         }
     }
 

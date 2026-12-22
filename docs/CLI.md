@@ -95,6 +95,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
+| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
 | `--cpu-fallback` | `--cpu-fallback`, `-cpu-fallback` | allow the CPU fallback (default) |
 | `--gpu-max-memory=SIZE` | `--gpu-max-memory=SIZE`, `-gpu-max-memory=SIZE` | GPU memory limit; K/M/G binary suffix, no suffix = MiB (§4.3) |
@@ -103,7 +104,7 @@ separators listed below. Long names may be written with **one or two dashes**
 Repetition rules:
 
 * Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
-  `--device`, `--gpu-max-memory`, `-p`) keep the **last** value.
+  `--device`, `--gpu-max-memory`, `--codec`, `-p`) keep the **last** value.
 * `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
   including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
@@ -125,7 +126,6 @@ and exit code 3 instead of silently ignoring them:
 | Switch | Message |
 |--------|---------|
 | `-p`, `--password` | `password support not implemented yet` |
-| `--codec=NAME` | `option '--codec' is not supported yet` |
 | `-so` | `option '-so' is not supported yet` |
 | `-si` | `option '-si' is not supported yet` |
 | `--dry-run` | `option '--dry-run' is not supported yet` |
@@ -180,6 +180,34 @@ Requested resources are validated and shown by `dgm i` (text and
 (`AddOptions`, `ExtractOptions`, `TestOptions`) for the resource layer to
 resolve.
 
+### 4.4 Codec selection
+
+`--codec=NAME` selects the block codec for `add`:
+
+| `NAME` | Id | Meaning |
+|--------|----|---------|
+| absent | `0x10` | DGLZ v1 (default; behaviour unchanged) |
+| `store` | `0x00` | store blocks uncompressed |
+| `dglz` | `0x10` | DGLZ v1 |
+| `dglz2` | `0x11` | DGLZ2 |
+
+`--codec=store` (like `-mx=0`) never compresses: every block is STORE and the
+TOC codec table stays empty, because STORE is implicit. With any other codec a
+block that does not get strictly smaller is still stored. DGLZ2 requires a TOC
+codec table entry, so an archive with DGLZ2 blocks carries its parameter block
+(visible in `dgm i`). The option is accepted by `a` only; another command
+rejects it with `option '--codec' is not supported by command '<name>'`.
+
+An unknown name, or a codec that is not registered in this build, is a usage
+error (exit 3):
+`unknown codec 'lzma' (expected store, dglz or dglz2)` or
+`codec 'dglz2' is not available in this build`.
+
+The compression level wins over the codec: with `-mx=0` (or `--codec=store`)
+blocks are stored uncompressed whatever codec was named, and no warning is
+emitted. `--codec=dglz2 -mx=0` therefore writes a STORE archive with no DGLZ2
+blocks and no codec table entry.
+
 ---
 
 ## 5. Overwrite modes
@@ -221,6 +249,11 @@ overwrite existing files? [y]es/[n]o/[a]ll/[s]kip/[r]ename:
 
 TTY detection is `is_tty(fd)` around `_isatty`/`isatty`; the CLI checks stderr
 (fd 2). Progress never goes to stdout.
+
+In `json` mode stderr is not pure NDJSON: ordinary human-readable lines
+(warnings, the final summary such as `Checked 1 block`, `dgm: extracted ...`)
+still appear next to the progress events. Only lines that are JSON objects with
+a `schema` field are `dgm.progress/1` events (§9.7); everything else is text.
 
 Cancellation: the first Ctrl+C requests cancellation (`cancel` flag polled by
 the core, which removes temporary files and returns `kInterrupted` → exit
@@ -336,6 +369,17 @@ instead.
 | `blocks_unverified` | integer | blocks decoded but not checksummed (unsupported algorithm) |
 | `bytes_checked` | integer | uncompressed bytes of `blocks_checked` |
 | `checksums_complete` | boolean | `false` when at least one block was not verified |
+| `entropy` | object | entropy backend counters (see below) |
+
+`entropy` object:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `rans_backend` | string | `name()` of the rANS backend used for DGLZ v1 entropy decoding (`cpu`, `cuda`, ...) |
+| `rans_accelerated_calls` | integer | rANS decode calls that ran on the accelerator |
+| `dglz2_backend` | string | `name()` of the DGLZ2 block backend |
+| `dglz2_accelerated_blocks` | integer | DGLZ2 blocks that ran on the accelerator |
+| `vram_budget_bytes` | integer | resolved VRAM budget of the operation (0 when running on the CPU) |
 
 ### 9.3 `dgm.info/1`
 
@@ -383,7 +427,7 @@ Response of `dgm a --json` (stdout).
 | `schema` | string | `"dgm.add/1"` |
 | `command` | string | `"add"` |
 | `archive` | string | archive path |
-| `items` | array of string | input paths as given |
+| `items` | array of string | input paths after `@listfile` expansion, in command-line order |
 | `ok` | boolean | `true` |
 
 ### 9.5 `dgm.extract/1`

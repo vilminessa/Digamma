@@ -21,6 +21,7 @@
 #include <span>
 #include <vector>
 
+#include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/common.hpp"
 #include "digamma/codec/dglz2/params.hpp"
 #include "digamma/codec/lz/common.hpp"
@@ -85,6 +86,18 @@ using Result = codec::Result;
 // container stores empty blocks with the STORE codec.
 [[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config = {});
 
+// Same, running the entropy stage through `entropy_backend` (nullptr = the CPU
+// reference). The payload stays byte-identical when the backend does.
+[[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config,
+                              Backend* entropy_backend);
+
+// Same, also running the LZ parse through `parse_backend` (nullptr = the CPU
+// parser). Either backend may be null independently. A parse backend that
+// declines or fails is replaced by the CPU parser; the payload stays
+// byte-identical when the backends do.
+[[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config,
+                              Backend* entropy_backend, ParseBackend* parse_backend);
+
 // Decodes a DGLZ2 payload that must expand to exactly expected_size bytes.
 // `params` is the TOC codec table entry of id 0x11 (required by the registry).
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
@@ -99,12 +112,29 @@ using Result = codec::Result;
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                                 const Config& config);
 
+// Same as the CodecParams overload, with an optional entropy backend
+// (nullptr = the CPU reference).
+[[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                const CodecParams& params, std::uint32_t max_block_size,
+                                Backend* entropy_backend);
+
+// Config-driven variant of the overload above.
+[[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
+                                const Config& config, Backend* entropy_backend);
+
 // Noexcept path: decompresses into `out`, whose size is the expected block
 // size. No codec exception crosses the boundary (allocation failures become
 // kOutOfMemory).
 [[nodiscard]] Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
                                      const CodecParams& params,
                                      std::uint32_t max_block_size = kMaxBlockSize) noexcept;
+
+// Same, optionally running the whole block (entropy + reconstruction) through
+// `block_backend` (nullptr = the CPU reference). A backend that declines lets
+// the CPU path answer.
+[[nodiscard]] Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                                     const CodecParams& params, std::uint32_t max_block_size,
+                                     BlockBackend* block_backend) noexcept;
 
 // Noexcept path: compresses into `out`. On success `written` is the payload
 // size. When `out` is too small, `written` is the required size and the status

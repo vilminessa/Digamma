@@ -23,32 +23,56 @@ struct Lcg {
 };
 
 std::vector<std::byte> make_data(std::uint32_t kind, std::size_t size, std::uint32_t seed) {
-    std::vector<std::byte> data;
-    switch (kind % 3) {
+    switch (kind % 4) {
         case 0:
-            data = text_bytes(size);
-            break;
+            return text_bytes(size);
         case 1:
-            data = random_bytes(size, seed);
-            break;
+            return random_bytes(size, seed);
+        case 2:
+            return mixed_bytes(size / 2, size - size / 2);
         default:
-            data = rep_bytes(size);
-            break;
+            return rep_bytes(size);
     }
-    return data;
 }
 
 }  // namespace
 
 TEST(stream_property_roundtrip) {
     Lcg lcg{0x12345678u};
-    for (int iteration = 0; iteration < 10; ++iteration) {
-        const std::size_t size = lcg.next() % 20000;
-        const std::uint32_t block_size = 1 + lcg.next() % 8192;
-        const std::uint8_t codec = (lcg.next() & 1) != 0 ? kCodecDglz2 : kCodecDglz;
-        const std::size_t chunk = 1 + lcg.next() % 3000;
-        const std::vector<std::byte> data = make_data(lcg.next(), size, lcg.next());
+    for (int iteration = 0; iteration < 60; ++iteration) {
+        const std::size_t size = lcg.next() % 12000;
+        // A floor on the block size keeps the block count (and the run time)
+        // bounded while still crossing many boundaries.
+        const std::uint32_t block_size = 256 + lcg.next() % 4096;
+        const std::size_t chunk = 1 + lcg.next() % 2000;
+        const std::uint32_t seed = lcg.next();
+        // Data shapes cycle with the iteration so every branch is covered.
+        const std::vector<std::byte> data = make_data(static_cast<std::uint32_t>(iteration), size, seed);
         const std::span<const std::byte> input(data);
+
+        if (iteration % 5 == 4) {
+            // STORE: every block is declared explicitly and copied through.
+            DecompressStream decoder = make_decoder(kCodecStore);
+            std::vector<std::byte> output;
+            std::size_t offset = 0;
+            while (offset < data.size()) {
+                const std::size_t take = std::min<std::size_t>(block_size, data.size() - offset);
+                REQUIRE_EQ(decoder.push_block(std::span<const std::byte>(data).subspan(offset, take),
+                                              static_cast<std::uint32_t>(take)),
+                           Status::kOk);
+                std::vector<std::byte> out(decoder.pending_size());
+                std::size_t written = 0;
+                REQUIRE_EQ(decoder.next(out, written), Status::kOk);
+                REQUIRE_EQ(written, take);
+                output.insert(output.end(), out.begin(), out.end());
+                offset += take;
+            }
+            REQUIRE_EQ(decoder.finish(), Status::kOk);
+            REQUIRE(output == data);
+            continue;
+        }
+
+        const std::uint8_t codec = (iteration % 2) == 0 ? kCodecDglz : kCodecDglz2;
 
         // Compression: every block decodes to the matching input slice.
         CompressStream compressor = make_compressor(codec, block_size);

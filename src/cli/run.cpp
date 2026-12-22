@@ -57,20 +57,21 @@ struct CommandCapabilities {
     bool supports_overwrite;
     bool supports_dry_run;
     bool supports_strict_checksums;
+    bool supports_resources;
 };
 
 // What each command accepts in v1. Anything false is rejected by validate()
 // with an explicit "not supported yet" error instead of being ignored.
 constexpr CommandCapabilities kCapabilities[] = {
-    // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry   strict
-    {CommandKind::kAdd, "add", true, false, false, false, true, false, false, false, false, false},
-    {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false, true},
-    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false, true},
-    {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false, false},
-    {CommandKind::kTest, "test", true, false, false, false, false, false, false, false, false, true},
-    {CommandKind::kUpdate, "update", true, false, false, false, false, false, false, false, false, false},
-    {CommandKind::kDelete, "delete", true, false, false, false, false, false, false, false, false, false},
-    {CommandKind::kInfo, "info", false, false, false, false, false, false, false, false, false, false},
+    // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry   strict res
+    {CommandKind::kAdd, "add", true, false, false, true, true, false, false, false, false, false, true},
+    {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false, true, true},
+    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false, true, true},
+    {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false, false, false},
+    {CommandKind::kTest, "test", true, false, false, false, false, false, false, false, false, true, true},
+    {CommandKind::kUpdate, "update", true, false, false, false, false, false, false, false, false, false, false},
+    {CommandKind::kDelete, "delete", true, false, false, false, false, false, false, false, false, false, false},
+    {CommandKind::kInfo, "info", false, false, false, false, false, false, false, false, false, false, true},
 };
 
 const CommandCapabilities* find_capabilities(CommandKind kind) {
@@ -374,6 +375,15 @@ void write_test_json(std::ostream& out, std::string_view archive, const core::Te
     writer.key("blocks_unverified").value(report.blocks_unverified);
     writer.key("bytes_checked").value(report.bytes_checked);
     writer.key("checksums_complete").value(report.checksums_complete);
+    // Entropy backend counters: a GPU run is visible here (backend name and
+    // accelerated work), so a silent CPU fallback cannot look accelerated.
+    writer.key("entropy").begin_object();
+    writer.key("rans_backend").value(report.rans_backend);
+    writer.key("rans_accelerated_calls").value(report.rans_accelerated_calls);
+    writer.key("dglz2_backend").value(report.dglz2_backend);
+    writer.key("dglz2_accelerated_blocks").value(report.dglz2_accelerated_blocks);
+    writer.key("vram_budget_bytes").value(report.vram_budget_bytes);
+    writer.end_object();
     writer.end_object();
     out << writer.str() << '\n';
 }
@@ -435,8 +445,14 @@ void write_info_json(std::ostream& out, std::string_view archive, const core::Ar
     out << writer.str() << '\n';
 }
 
-// Human-readable form of the requested device selection.
-std::string describe_device(const core::ResourceLimits& resources) {
+// Human-readable form of the requested device selection. The selector as
+// typed wins over the derived form, so `--device=gpu --cpu-fallback` still
+// reports "gpu" instead of collapsing to "auto".
+std::string describe_device(const Options& options) {
+    const core::ResourceLimits& resources = options.resources;
+    if (options.device_selector.has_value()) {
+        return *options.device_selector;
+    }
     if (!resources.device.has_value()) {
         return resources.allow_cpu_fallback ? "auto" : "gpu";
     }
@@ -446,7 +462,8 @@ std::string describe_device(const core::ResourceLimits& resources) {
     return "gpu:" + std::to_string(*resources.device);
 }
 
-void write_tool_info_json(std::ostream& out, const core::ResourceLimits& resources) {
+void write_tool_info_json(std::ostream& out, const Options& options) {
+    const core::ResourceLimits& resources = options.resources;
     JsonWriter writer;
     writer.begin_object();
     writer.key("schema").value(schema_id("info"));
@@ -458,7 +475,7 @@ void write_tool_info_json(std::ostream& out, const core::ResourceLimits& resourc
     writer.key("cuda").value(DIGAMMA_CUDA_ENABLED != 0);
     writer.end_object();
     writer.key("resources").begin_object();
-    writer.key("device").value(describe_device(resources));
+    writer.key("device").value(describe_device(options));
     writer.key("cpu_fallback").value(resources.allow_cpu_fallback);
     writer.key("vram_bytes");
     if (resources.vram_bytes.has_value()) {
@@ -617,6 +634,10 @@ ExitCode run_add(const ParsedArgs& args, Session& session) {
 
     core::AddOptions options;
     options.compression = compression_from_level(args.options.level);
+    if (args.options.codec.has_value()) {
+        // validate() resolved and checked the name already.
+        options.codec = core::codec_id_by_name(*args.options.codec);
+    }
     options.threads = thread_count(args.options);
 
     ProgressPrinter progress(session.progress, args.command, session.err);
@@ -713,7 +734,7 @@ ExitCode run_list(const ParsedArgs& args, Session& session) {
         }
         const std::vector<std::string> totals = {
             "", "", "", std::to_string(total_size), std::to_string(total_compressed),
-            std::to_string(entries.size()) + " entries"};
+            std::to_string(entries.size()) + (entries.size() == 1 ? " entry" : " entries")};
         session.out << format_listing_table(rows, totals) << '\n';
     }
     return ExitCode::kOk;
@@ -750,9 +771,30 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
                             << " not verified (unsupported checksum algorithm)";
             }
             session.err << '\n';
+            // Only when an accelerator was actually used: the default CPU
+            // output stays unchanged.
+            if (report.rans_accelerated_calls > 0 || report.dglz2_accelerated_blocks > 0) {
+                session.err << "entropy: rans " << report.rans_backend << " ("
+                            << report.rans_accelerated_calls << " call(s)), dglz2 "
+                            << report.dglz2_backend << " (" << report.dglz2_accelerated_blocks
+                            << " accelerated block(s)), vram budget "
+                            << format_bytes(report.vram_budget_bytes) << '\n';
+            }
         }
-        if (!report.checksums_complete && !result.status().message().empty()) {
-            print_warning(session.err, result.status().message());
+        // Warnings are diagnostics, not decoration: they are printed even with
+        // -q, like run_extract does.
+        if (!report.checksums_complete) {
+            std::string message;
+            if (report.blocks_unverified > 0) {
+                message = std::to_string(report.blocks_unverified) +
+                          (report.blocks_unverified == 1 ? " block" : " blocks") +
+                          " not verified (unsupported checksum algorithm)";
+            } else if (!result.status().message().empty()) {
+                message = result.status().message();
+            }
+            if (!message.empty()) {
+                print_warning(session.err, message);
+            }
         }
     }
     return ExitCode::kOk;
@@ -761,7 +803,7 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
 ExitCode run_info(const ParsedArgs& args, Session& session) {
     if (args.operands.empty()) {
         if (session.json) {
-            write_tool_info_json(session.out, args.options.resources);
+            write_tool_info_json(session.out, args.options);
         } else {
             session.out << "dgm " << kVersion << " (" << kProjectName << ")\n";
 #ifdef NDEBUG
@@ -772,7 +814,7 @@ ExitCode run_info(const ParsedArgs& args, Session& session) {
             session.out << "CUDA support: " << (DIGAMMA_CUDA_ENABLED != 0 ? "enabled" : "disabled")
                         << '\n';
             session.out << "commands: a x e l t u d i h (run 'dgm --help' for details)\n";
-            session.out << "resources: device " << describe_device(args.options.resources)
+            session.out << "resources: device " << describe_device(args.options)
                         << ", cpu-fallback "
                         << (args.options.resources.allow_cpu_fallback ? "yes" : "no")
                         << ", vram-limit "
@@ -980,12 +1022,31 @@ ValidationResult validate(const ParsedArgs& args) {
     if (options.password.has_value() && !capabilities->supports_password) {
         return make_validation_error(ParseError::kInvalidValue, "password support not implemented yet");
     }
-    if (options.codec.has_value() && !capabilities->supports_codec) {
-        return make_validation_error(ParseError::kInvalidValue, "option '--codec' is not supported yet");
+    if (options.codec.has_value()) {
+        if (!capabilities->supports_codec) {
+            return make_validation_error(ParseError::kInvalidValue,
+                                         "option '--codec' is not supported by command '" + command + "'");
+        }
+        const std::optional<std::uint16_t> codec_id = core::codec_id_by_name(*options.codec);
+        if (!codec_id.has_value()) {
+            return make_validation_error(ParseError::kInvalidValue,
+                                         "unknown codec '" + *options.codec + "' (expected " +
+                                             core::codec_name_list() + ")");
+        }
+        if (!core::codec_available_for_writing(*codec_id)) {
+            return make_validation_error(ParseError::kInvalidValue,
+                                         "codec '" + *options.codec + "' is not available in this build");
+        }
     }
     if (options.threads.has_value() && !capabilities->supports_threads) {
         return make_validation_error(ParseError::kInvalidValue,
                                      "option '-mmt=N' is not supported by command '" + command + "'");
+    }
+    if (options.resources_requested && !capabilities->supports_resources) {
+        return make_validation_error(
+            ParseError::kInvalidValue,
+            "options --device/--gpu-max-memory/--cpu-fallback are not supported by command '" +
+                command + "'");
     }
     if (options.stdout_output && !capabilities->supports_stdout) {
         return make_validation_error(ParseError::kInvalidValue, "option '-so' is not supported yet");

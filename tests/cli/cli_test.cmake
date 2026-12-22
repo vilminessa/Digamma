@@ -60,8 +60,8 @@ function(expect_content path expected)
 endfunction()
 
 # Overwrites one byte of a binary file with a different value. The byte is
-# XORed with 0xFF, which never yields a NUL. Only implemented on Windows,
-# where the test suite runs; the case is skipped elsewhere.
+# XORed with 0xFF, which never yields a NUL. Only implemented on Windows (via
+# PowerShell), where the CLI test suite runs; callers must skip elsewhere.
 function(corrupt_byte path offset)
     if(NOT WIN32)
         message(STATUS "byte corruption is only implemented on Windows, skipping")
@@ -175,15 +175,68 @@ elseif(CASE STREQUAL "overwrite_modes")
     endif()
     expect_contains("${err}" "overwrite")
 
-elseif(CASE STREQUAL "checksum_mismatch")
-    # 16 KiB of text, stored uncompressed, then one payload byte is flipped.
-    string(REPEAT "0123456789abcdef" 1024 payload)
+elseif(CASE STREQUAL "codec_selection")
+    # 64 KiB of a repeating pattern: compresses well, so a codec that works is
+    # actually invoked instead of falling back to STORE.
+    string(REPEAT "0123456789abcdef" 4096 payload)
     file(WRITE "${work}/data.txt" "${payload}")
-    run_dgm(0 a -mx=0 archive.v6 data.txt)
-    # First block: 4096-aligned start + 32-byte block header; offset 4144 is
-    # inside the stored payload.
-    corrupt_byte("${work}/archive.v6" 4144)
-    run_dgm(5 t archive.v6)
+
+    # Default: DGLZ v1, unchanged behaviour.
+    run_dgm(0 a default.v6 data.txt)
+    run_dgm(0 i default.v6)
+    expect_contains("${last_out}" "codec dglz (id 0x10")
+
+    # STORE: no codec table entry (STORE is implicit) and no compression.
+    run_dgm(0 a store.v6 data.txt --codec=store)
+    run_dgm(0 i --json store.v6)
+    string(JSON store_codecs LENGTH "${last_out}" codecs)
+    if(NOT store_codecs EQUAL 0)
+        fail("expected no codec table entries with --codec=store, got ${store_codecs}")
+    endif()
+    string(JSON store_size GET "${last_out}" size)
+    string(JSON store_compressed GET "${last_out}" compressed_size)
+    if(NOT store_size EQUAL store_compressed)
+        fail("--codec=store did not store blocks: ${store_compressed} of ${store_size} bytes")
+    endif()
+
+    # DGLZ2: the TOC gets its parameter block and the archive round-trips.
+    run_dgm(0 a dglz2.v6 data.txt --codec=dglz2)
+    run_dgm(0 i --json dglz2.v6)
+    string(JSON dglz2_id GET "${last_out}" codecs 0 id)
+    if(NOT dglz2_id EQUAL 17)
+        fail("expected the DGLZ2 codec (0x11) in the TOC, got id ${dglz2_id}")
+    endif()
+    string(JSON dglz2_size GET "${last_out}" size)
+    string(JSON dglz2_compressed GET "${last_out}" compressed_size)
+    if(dglz2_compressed GREATER_EQUAL dglz2_size)
+        fail("DGLZ2 did not compress the block: ${dglz2_compressed} of ${dglz2_size} bytes")
+    endif()
+    run_dgm(0 t dglz2.v6)
+    run_dgm(0 x dglz2.v6 -o out -y)
+    expect_content("${work}/out/data.txt" "${payload}")
+
+    # Unknown codec: usage error with a clear message. A codec on a command
+    # other than add is rejected too.
+    run_dgm(3 a bad.v6 data.txt --codec=lzma)
+    expect_contains("${last_err}" "unknown codec 'lzma'")
+    run_dgm(3 l dglz2.v6 --codec=dglz2)
+    expect_contains("${last_err}" "--codec")
+
+elseif(CASE STREQUAL "checksum_mismatch")
+    # Byte corruption goes through PowerShell, so the case only runs on
+    # Windows; elsewhere it is skipped instead of failing.
+    if(WIN32)
+        # 16 KiB of text, stored uncompressed, then one payload byte is flipped.
+        string(REPEAT "0123456789abcdef" 1024 payload)
+        file(WRITE "${work}/data.txt" "${payload}")
+        run_dgm(0 a -mx=0 archive.v6 data.txt)
+        # First block: 4096-aligned start + 32-byte block header; offset 4144 is
+        # inside the stored payload.
+        corrupt_byte("${work}/archive.v6" 4144)
+        run_dgm(5 t archive.v6)
+    else()
+        message(STATUS "checksum_mismatch: byte corruption needs PowerShell, skipping")
+    endif()
 
 elseif(CASE STREQUAL "unsupported_checksum")
     file(WRITE "${work}/data.txt" "some data to pack into a block")
@@ -229,6 +282,9 @@ elseif(CASE STREQUAL "usage_errors")
     run_dgm(3 l archive.v6 -so)
     run_dgm(3 l archive.v6 --dry-run)
     run_dgm(3 l archive.v6 --codec=lzma)
+    # Resource switches are only accepted by commands that use or display them.
+    run_dgm(3 l archive.v6 --device=cpu)
+    expect_contains("${last_err}" "not supported by command")
     run_dgm(3 a archive.v6 a.txt --overwrite=skip)
 
 elseif(CASE STREQUAL "json_documents")
@@ -277,6 +333,10 @@ elseif(CASE STREQUAL "json_documents")
         fail("unexpected add schema: ${add_schema}")
     endif()
 
+    # One entry is singular in the human listing.
+    run_dgm(0 l second.v6)
+    expect_contains("${last_out}" "1 entry")
+
 elseif(CASE STREQUAL "utf8_names")
     file(WRITE "${work}/файл.txt" "привет\n")
     run_dgm(0 a "архив.v6" "файл.txt")
@@ -303,6 +363,52 @@ elseif(CASE STREQUAL "not_implemented")
     expect_contains("${last_err}" "not implemented")
     run_dgm(2 d archive.v6)
     expect_contains("${last_err}" "not implemented")
+
+elseif(CASE STREQUAL "gpu_resources")
+    file(WRITE "${work}/a.txt" "alpha beta gamma\n")
+    run_dgm(0 a archive.v6 a.txt)
+
+    # The requested selection is echoed by `dgm i` (no device needed).
+    run_dgm(0 i --device=0)
+    expect_contains("${last_out}" "device gpu:0")
+    run_dgm(0 i --device=cpu)
+    expect_contains("${last_out}" "device cpu")
+    run_dgm(0 i --gpu-max-memory=64M --no-cpu-fallback)
+    expect_contains("${last_out}" "vram-limit 64.0 MiB")
+    expect_contains("${last_out}" "cpu-fallback no")
+
+    # The selector that was requested is echoed, even when --cpu-fallback
+    # overrides the fallback bit afterwards.
+    run_dgm(0 i --device=gpu --cpu-fallback)
+    expect_contains("${last_out}" "device gpu, cpu-fallback yes")
+
+    # An explicit device that does not exist is an error (independent of the
+    # hardware: the index is out of range even with a GPU).
+    run_dgm(2 t archive.v6 --device=1000)
+
+    # No GPU visible and no fallback allowed: the operation fails. The
+    # environment variable is read by the driver at process start, so a
+    # subprocess is needed.
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env CUDA_VISIBLE_DEVICES=-1
+                "${DGM}" t archive.v6 --no-cpu-fallback
+        WORKING_DIRECTORY "${work}"
+        RESULT_VARIABLE code
+        OUTPUT_VARIABLE out
+        ERROR_VARIABLE err)
+    if(NOT code EQUAL 2)
+        fail("dgm t --no-cpu-fallback without a device exited with ${code}, expected 2\nstdout: ${out}\nstderr: ${err}")
+    endif()
+
+    # A tiny --gpu-max-memory keeps decoding correct (fallback or partial
+    # acceleration); auto selection, so a no-device machine runs it on the CPU.
+    run_dgm(0 t archive.v6 --gpu-max-memory=1)
+    expect_contains("${last_err}" "Checked 1 block")
+
+    # Default behaviour without --device: auto selection (GPU when usable,
+    # CPU otherwise), and the archive still verifies.
+    run_dgm(0 t archive.v6)
+    expect_contains("${last_err}" "Checked 1 block")
 
 else()
     message(FATAL_ERROR "unknown CLI test case '${CASE}'")

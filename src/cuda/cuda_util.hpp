@@ -8,6 +8,34 @@
 
 namespace digamma::cuda::detail {
 
+// Saves the current device, switches to `device` and restores the previous
+// device on exit. A negative device or a failed switch leaves everything as it
+// is (the guard is then inert).
+class DeviceGuard {
+public:
+    explicit DeviceGuard(int device) : device_(device) {
+        if (device_ < 0 || cudaGetDevice(&previous_) != cudaSuccess) {
+            return;
+        }
+        if (previous_ == device_) {
+            return;
+        }
+        active_ = cudaSetDevice(device_) == cudaSuccess;
+    }
+    ~DeviceGuard() {
+        if (active_) {
+            cudaSetDevice(previous_);
+        }
+    }
+    DeviceGuard(const DeviceGuard&) = delete;
+    DeviceGuard& operator=(const DeviceGuard&) = delete;
+
+private:
+    int device_ = -1;
+    int previous_ = -1;
+    bool active_ = false;
+};
+
 // cudaMemGetInfo only queries the current device, so switch to `index`
 // temporarily and restore the previous device afterwards. Returns the raw
 // runtime status; on failure the output parameters are left untouched.

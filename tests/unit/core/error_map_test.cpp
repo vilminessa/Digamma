@@ -36,7 +36,7 @@ TEST(codec_status_maps_failures) {
 
 TEST(resource_status_maps_out_of_memory) {
     REQUIRE_EQ(resource_status(ResourceError::kOutOfMemory).code(), CoreError::kOutOfMemory);
-    REQUIRE_EQ(resource_status(ResourceError::kNotAvailable).code(), CoreError::kUnsupportedEntry);
+    REQUIRE_EQ(resource_status(ResourceError::kNotAvailable).code(), CoreError::kInvalidArgument);
     REQUIRE_EQ(resource_status(ResourceError::kInvalidArgument).code(), CoreError::kInvalidArgument);
     REQUIRE_EQ(resource_status(ResourceError::kDeviceError).code(), CoreError::kIoError);
 }

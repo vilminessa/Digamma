@@ -30,6 +30,11 @@ of the first unreleased version.
   payload, and the DGLZ2 second-generation codec (`0x11`, repeat distances,
   contextual literals). The codec registry lives in `core` and knows STORE
   `0x00`, DGLZ `0x10` and DGLZ2 `0x11`.
+- **media wrapper codec** (`0x12`, `docs/MEDIA.md`, ADR 0007): a
+  self-describing, versioned payload with per-entry recipes. Recipe 0 wraps one
+  DGLZ2 stream per entry (its `Params` is the DGLZ2 v2 parameter block) and
+  falls back to STORE when the compressed stream is not smaller. The container
+  registration is a separate PR.
 - **codec streams**: `digamma/codec/stream.hpp` in the umbrella header -
   `CompressStream` and `DecompressStream` (`push`/`flush`/`finish`/`next`,
   block boundaries found from the payload prefix, `push_block` for STORE,
@@ -43,8 +48,11 @@ of the first unreleased version.
   backend. The CUDA resource backend is wired in when `DIGAMMA_WITH_CUDA=ON`;
   NVML and power limits are not implemented yet.
 - **cuda**: optional CUDA backend - device, buffer and checksum helpers, the
-  rANS encode/decode kernels covered by unit tests, and the resource backend.
-  The kernels are not connected to CLI decoding yet.
+  rANS encode/decode kernels (plain and contextual LIT) covered by
+  differential tests against the CPU, the entropy and block backends, the GPU
+  LZ parser (a parity oracle plus a two-stage decision kernel behind the
+  `ParseBackend` seam) and the resource backend. The GPU decode path is wired
+  into the archiver and CLI through `--device`, with the CPU as fallback.
 - **cli**: the `dgm` executable with its own command-style argument parser,
   UTF-8 argv handling, semantic validation, error mapping and exit codes,
   text/table and JSON output, progress modes (`auto`, `bar`, `plain`, `none`,
@@ -59,11 +67,12 @@ of the first unreleased version.
   corpora, tool adapters (`dgm`, gzip, zstd), a verification gate
   (compress -> test -> decompress -> SHA-256), robust statistics (median,
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
-- **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
-  `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`,
-  the ADR log in
-  `docs/adr/` (including ADR 0006, the DGLZ2 codec), this changelog,
-  `CONTRIBUTING.md` and `THIRD_PARTY_NOTICES.md`.
+- **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/MEDIA.md`,
+  `docs/RANS.md`, `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`,
+  `docs/EMBEDDING.md`, `docs/DATA-TYPES.md`, `docs/PARALLEL-DEVELOPMENT.md`,
+  the ADR log in `docs/adr/` (including ADR 0006, the DGLZ2 codec, and ADR 0007,
+  the media wrapper codec), this changelog, `CONTRIBUTING.md` and
+  `THIRD_PARTY_NOTICES.md`.
 - **CI**: GitHub Actions workflow - Windows/MSVC build + tests, a best-effort
   Linux/GCC job with ASan/UBSan, and a best-effort CUDA compile gate.
 - **codec API for embedding**: the public umbrella `digamma/codec/dglz.hpp`,
@@ -75,9 +84,16 @@ of the first unreleased version.
   `DIGAMMA_BUILD_ARCHIVER`, `DIGAMMA_BUILD_CLI`, `DIGAMMA_BUILD_TESTS` and
   `DIGAMMA_INSTALL`, consumer tests and `docs/EMBEDDING.md`.
 - **rANS backend seam**: `dglz::RansBackend` with a CPU reference backend and
-  an optional CUDA backend (`CudaRansBackend`).
+  an optional CUDA backend (`CudaRansBackend`). The DGLZ2 seam
+  (`dglz2::Backend`, `dglz2::BlockBackend`) follows the same pattern with a
+  CPU reference and a CUDA implementation.
 - **GPU selection in the CLI**: `--device`, `--cpu-fallback` /
   `--no-cpu-fallback`, `--gpu-max-memory`, and resource reporting in `dgm i`.
+- **codec selection in the CLI**: `dgm a --codec=<store|dglz|dglz2>` picks the
+  block codec (default DGLZ v1, so existing behaviour is unchanged) and
+  `AddOptions` carries the codec id to the writer. Unknown or unavailable
+  codecs are usage errors; the TOC codec table gets real DGLZ2 parameters from
+  the encoder configuration.
 - **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
   code 2).
 - **fs**: a saturating FILETIME/Unix-ns conversion helper
@@ -102,6 +118,16 @@ of the first unreleased version.
 - CMake modules renamed to `DigammaOptions.cmake`, `DigammaWarnings.cmake` and
   `DigammaCudaSupport.cmake`.
 - The benchmark no longer ships a third external archive-tool adapter.
+- DGLZ2 CPU encoder optimisations: the match finder's hash table is sized from
+  the block (`hash_bits_for_size`, 2^16..2^22 buckets), the fast/max presets
+  carry the chain depth, nice length and lazy budget (8/128, 32/96, 1/2),
+  feature selection estimates the payload size of every REP × LIT_CTX
+  combination from token histograms and only overrides the heuristic with a
+  0.3% margin, overlapped copies go through a faster `copy_match`, and
+  per-stream `EncodeModel`s replace per-segment model rebuilds.
+- Merged `dev-b` (media wrapper codec, DGLZ2 CPU optimisations, benchmark
+  harness and corpora) into the CUDA-first branch; `src/codec/dglz2/dglz2.cpp`
+  and `tests/fuzz/README.md` were the only conflicts.
 - Repository hygiene: `.gitignore` covers editor, environment and Python
   artifacts, and the CI workflow declares `permissions: contents: read`. Re-adding the same Digamma tree is a no-op
   (guarded on `Digamma::codec`), `DIGAMMA_BUILD_FUZZ=ON` without tests warns,

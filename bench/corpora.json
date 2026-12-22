@@ -44,38 +44,38 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "size": 7898,
-          "sha256": "bef2dd832e9a1fb23e16fc1292510627ddc3b5b57d1efce205f00582b6c068a9"
+          "size": 9435,
+          "sha256": "2666426bd0bdc0e96c47876ae05acc32d229622b9e2e72ec3ccbc39bcafae1e3"
         },
         {
-          "path": "docs/DGLZ2.md",
-          "size": 27382,
-          "sha256": "6a0dbe8f831925ccdf9e0c824c43fa9743570c1fa5d394c3319d939da416b45b"
+          "path": "docs/EMBEDDING.md",
+          "size": 23344,
+          "sha256": "eb90a518fb035c5be67998d2dd10ca2de2274ab9781b8d0e01148ccc5dfac1bd"
         },
         {
-          "path": "docs/adr/0005-mit-license-and-dependencies.md",
-          "size": 2532,
-          "sha256": "7133d6984714cd07b5bbf81614be747f360a63d1ca7a02cbe03f270a4df94066"
+          "path": "docs/adr/0007-media-wrapper-codec.md",
+          "size": 4352,
+          "sha256": "5a63b88e210f89a1308befbf2ec83543cbd5b164e86ba3cbf09865daaf9561ea"
         },
         {
-          "path": "include/digamma/codec/detail/lz/copy_match.hpp",
-          "size": 7621,
-          "sha256": "4e51f106731056cee81f19a9e24c47ac9788f449413e9a249869eb97e5686114"
+          "path": "include/digamma/codec/detail/lz/header.hpp",
+          "size": 1798,
+          "sha256": "3a4799d09c9e08c83c22aff9ccb6a313791ee4fc27dfb1a647ef4d25247f64f1"
         },
         {
-          "path": "include/digamma/codec/detail/rans/reciprocal.hpp",
-          "size": 1760,
-          "sha256": "3f76d56f43d59c50aeff5769f7e18d192408d052934d4c881fd5f852426d0fa6"
+          "path": "include/digamma/codec/dglz/backend.hpp",
+          "size": 3989,
+          "sha256": "328b8f51ec6281ece9e8c4c0e14ffd70e94430467b04acf83e49fa08af501ffa"
         },
         {
-          "path": "include/digamma/codec/lz/common.hpp",
-          "size": 1063,
-          "sha256": "71fcc09cdf465667da45229057ca6f5c122ee40ca1118d2cd37534cb66765ba4"
+          "path": "include/digamma/codec/status.hpp",
+          "size": 4690,
+          "sha256": "e0fd2fb5fe9fc0f2c1186b3439625762d89c7db99a4320135d5feaa72bf657eb"
         },
         {
-          "path": "include/digamma/core/writer.hpp",
-          "size": 3038,
-          "sha256": "360289ffca2a0c4b897612439b9eb87954d0ce6da03c37c203f0940d5342a16c"
+          "path": "include/digamma/cuda/dglz2_backend.hpp",
+          "size": 1437,
+          "sha256": "a9ec288153456c84c12a29bd359cb1de7d1b052e862d741542e96ccedc96416d"
         },
         {
           "path": "include/digamma/format/constants.hpp",
@@ -83,39 +83,39 @@
           "sha256": "afc8419c9944a0dbc1f57ef416c0ea241fb5038a883c6f3bfb1a09e6457e2579"
         },
         {
-          "path": "include/digamma/fs/time.hpp",
-          "size": 4371,
-          "sha256": "e3bab23f342f86fa360effe65fff0bca08a00a4b004e57cea04c8f8bd6f4cd95"
+          "path": "include/digamma/fs/walk.hpp",
+          "size": 2104,
+          "sha256": "2f2544bd4d3a2f5eff89968f6b9040daa97c0879b9d7a5356a3a78c14bd0469c"
         },
         {
-          "path": "src/cli/output.hpp",
-          "size": 3773,
-          "sha256": "4a98d22bdcce20fb3825d78df7b3aac3076d3a770d57c0ebf8f12ef0bc53b32a"
+          "path": "src/cli/run.hpp",
+          "size": 3551,
+          "sha256": "e5bd510a7e51b11250e0197a9e18dbeaf327e3571a7f55e0907e3e48776b1403"
         },
         {
-          "path": "src/codec/dglz2/parser.cpp",
-          "size": 6123,
-          "sha256": "e65693fe02bd1d8cd3752accf0758b41fc89929ff015c4daf5c2785677539bb2"
+          "path": "src/codec/dglz2/streams.cpp",
+          "size": 3169,
+          "sha256": "9efc3fe7cf9f2a3e00bc253b2b1e1fbf866552af6e1f83f1696f96a1605d377e"
         },
         {
-          "path": "src/codec/media/payload.cpp",
-          "size": 13594,
-          "sha256": "e24f5252ab1afdd733e8194d921d3fdc02b65ff0e498e99c28868f2708ff155a"
+          "path": "src/codec/rans/model.cpp",
+          "size": 5781,
+          "sha256": "2d83b484137853d8dc52361ccc011eb06cd6dbb0c4a7ead4be8162e96db21804"
         },
         {
-          "path": "src/core/archive_writer.cpp",
-          "size": 26709,
-          "sha256": "3a55c42c640bf91e0f8f1bcfeede31a9ba9e13169f531568ecfcd6a057c99a54"
+          "path": "src/core/errors.cpp",
+          "size": 1260,
+          "sha256": "dec902e920415988151298b8e8d4bfa41b77315c40eaabf1988837f34410a5b9"
         },
         {
-          "path": "src/cuda/cuda_util.hpp",
-          "size": 1185,
-          "sha256": "4d80cfec8b373046215740b7fc982a2d8ace854cb7a8be5c0f3ab81b283e3caa"
+          "path": "src/cuda/lz_decide.cpp",
+          "size": 11092,
+          "sha256": "050bc6063429e1c2a692ecf8de44e64d5361bca8787ba130cebf91516454e6b3"
         },
         {
-          "path": "src/format/file_header.cpp",
-          "size": 4986,
-          "sha256": "754a19a4cc9569bf08cccd268889124600d3107f92ef291fe60172c2837a758e"
+          "path": "src/format/chunk.cpp",
+          "size": 5681,
+          "sha256": "f8ffa601b732549cc233bcbb439454351ce45f042296191caa96072c187e0c97"
         },
         {
           "path": "src/util/byte_io.cpp",
@@ -123,44 +123,44 @@
           "sha256": "cc7142005c3e0254f66bd23c815e1d09ab1204fcb198cdbb17d84a670235fc7f"
         },
         {
-          "path": "tests/fuzz/fuzz_format_reader.cpp",
-          "size": 2757,
-          "sha256": "1a48fb0961c8dea32243c9b4499045cc50ba04c7f4ef01d0b89753251b5cdbac"
+          "path": "tests/fuzz/fuzz_inputs.hpp",
+          "size": 4350,
+          "sha256": "4d7854a6136118e0f33d7ff22fa8d9a4fd50c79cf04f2064d799b790f48116d0"
         },
         {
-          "path": "tests/roundtrip/extract_test.cpp",
-          "size": 10656,
-          "sha256": "139c642689d0883c2ffda28a2e31dd6a919b27038a979fcb8edad0af4535f85e"
+          "path": "tests/roundtrip/roundtrip_test.cpp",
+          "size": 35232,
+          "sha256": "b393bfa8045ff74985d4538adfb1abc04e89e3ff265f99032afd7915d2d72215"
         },
         {
-          "path": "tests/unit/codec/dglz/backend_seam_test.cpp",
-          "size": 8887,
-          "sha256": "59d8c7b114680f98ff273f3697cbfbd82ecd54607ab3b4939ab76cf75c9762af"
+          "path": "tests/unit/codec/dglz/params_test.cpp",
+          "size": 7180,
+          "sha256": "4136fb34cf5f61a957225b88f7462ca55901fbc0fe8df8480c811eacbf3b4b33"
         },
         {
-          "path": "tests/unit/codec/dglz2/match_finder_test.cpp",
-          "size": 4370,
-          "sha256": "4ac084faf2a80c14af3a74768d267e8bd607924df961b67c317e7f3e247a7623"
+          "path": "tests/unit/codec/dglz2/ratio_test.cpp",
+          "size": 24649,
+          "sha256": "9d53ae383f16a2b18144c4de9ed9d218d5b3dfbe6ef43aa56763c2214556817a"
         },
         {
-          "path": "tests/unit/codec/lz/lz_vectors_test.cpp",
-          "size": 4282,
-          "sha256": "ac38a2f41fc00411a709e4ae2ae9874023b95dd84ffb1ce49dd71e25d3d3688f"
+          "path": "tests/unit/codec/rans/golden_test.cpp",
+          "size": 8337,
+          "sha256": "883c506f655a24da71f9ffef46eeaa987e9eeec66b382ff50d44a799a708006d"
         },
         {
-          "path": "tests/unit/codec/stream/decompress_test.cpp",
-          "size": 20647,
-          "sha256": "535a9c971342927ed52bd0e447fd7a2dbcd963214dc29a2adb353e7b1713a7e1"
+          "path": "tests/unit/core/error_map_test.cpp",
+          "size": 2476,
+          "sha256": "08e485b8a5586c605a2e38d187e255c795ac7d96d0d9fd1182f66216fa9c59f1"
         },
         {
-          "path": "tests/unit/cuda/device_test.cpp",
-          "size": 2857,
-          "sha256": "5b631c7c18137d7c66aaf5c43aeaac17724c261d01455347e14b1ad716646d1c"
+          "path": "tests/unit/cuda/dglz2_parse_test.cpp",
+          "size": 5753,
+          "sha256": "8ff6b19e1886380636475a68831621332116fb895f3d95ce4ee4a6d5bc4a7645"
         },
         {
-          "path": "tests/unit/format/golden_test.cpp",
-          "size": 7577,
-          "sha256": "c4be36c56d881d6dbfa0285af070697d1993b9ccb708d003822e932f82707481"
+          "path": "tests/unit/format/format_test_util.hpp",
+          "size": 2575,
+          "sha256": "f6e5f7f40c4130bf20ffcdad0214d5517ef876821768ae21a7f360de85f4f6e7"
         },
         {
           "path": "tests/unit/util/varint_test.cpp",
@@ -178,8 +178,8 @@
       "files": [
         {
           "path": "all.md",
-          "size": 328784,
-          "sha256": "0564037f9dbf542aad9f2e07b7fee67d7a591bd5810231d26b691bddde66ec80"
+          "size": 339622,
+          "sha256": "0d9232e976427850033ac7fc4d9d41f4520bcc92a596ff1468c09b587e1554a8"
         }
       ]
     },
@@ -1207,8 +1207,8 @@
       "files": [
         {
           "path": "text.md",
-          "size": 8390013,
-          "sha256": "54f855b13eed75da7b3a4fd80c286244558aa1960dda82d713ea97950308a265"
+          "size": 8388896,
+          "sha256": "8bd9006c38a89fe8983c609de80bbe01324d8520b49149d17fc787d538622c54"
         }
       ]
     },
@@ -1224,8 +1224,8 @@
       "files": [
         {
           "path": "text.md",
-          "size": 1049540,
-          "sha256": "39a03fe543c858f300e7dee212dc54451237771b0e8408832ff0c8a5b12502a9"
+          "size": 1048863,
+          "sha256": "e789feb79c5dc36964faebd5bd7dd7c95c272110ae32880ec800c1664a9b7209"
         }
       ]
     },
@@ -1244,33 +1244,7 @@
           "msvcrt.dll"
         ]
       },
-      "files": [
-        {
-          "path": "dgm.exe",
-          "size": 558080,
-          "sha256": "6e3edf951d54cc105d8c239d5aeb574e2d79001009bbcbed0644f9508a5b63dc"
-        },
-        {
-          "path": "kernel32.dll",
-          "size": 862048,
-          "sha256": "4851a2b1b4feda8c7ed37d2fae1452bc16cfee8b302268898793f162bb39466f"
-        },
-        {
-          "path": "msvcrt.dll",
-          "size": 716144,
-          "sha256": "e045e776fe219818f50793ceb5024cb020f3e6a04c04d97a7712e4117025e9d9"
-        },
-        {
-          "path": "ntdll.dll",
-          "size": 2575072,
-          "sha256": "7506e16aad8457c41b51983d98eb7fedf58b3f9a0cf006bc4702d83637adf0e6"
-        },
-        {
-          "path": "ucrtbase.dll",
-          "size": 1399664,
-          "sha256": "451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2"
-        }
-      ]
+      "files": []
     },
     {
       "name": "numeric-8m",
@@ -1314,17 +1288,17 @@
         {
           "path": "variant-a.bin",
           "size": 16777216,
-          "sha256": "92ec00e418242ead49c7d18fa024df49db21570b91cf2813a2785803e9333383"
+          "sha256": "8e91baf36236fb56160139e181a3f588cd815dc829cdb60467e886abc7ce1093"
         },
         {
           "path": "variant-b.bin",
           "size": 16777216,
-          "sha256": "e5a242ad660f8f818ec344c743446f588204d619733f5ac60299719bb4b4eea5"
+          "sha256": "1baa0c9664b7a3f5dff96907306d144113ece6300a27715adf4fd0c8d46d66c4"
         },
         {
           "path": "variant-c.bin",
           "size": 16777216,
-          "sha256": "943f07fc393656f71e8d5327cfec3d9d945d8a183f9f7f80e85f0559aedde4b0"
+          "sha256": "8fca7d7c1d82d60805c50c7555f232985f705af1f43058c5dfbe059d5dee9e21"
         }
       ]
     },
@@ -1604,8 +1578,8 @@
       "files": [
         {
           "path": "compressed/archive.zip",
-          "size": 1035665,
-          "sha256": "3f3e996cfa6da1044e636bc5b2ae9f9e3568e30ed2aacc818a67c541e6335c0f"
+          "size": 1034463,
+          "sha256": "b1b38edd5eee772d4c8157fdcec40785184d9c0e17eb2a4f7154757fa9236dd2"
         },
         {
           "path": "compressed/random.bin",
@@ -1664,8 +1638,8 @@
         },
         {
           "path": "text/notes.md",
-          "size": 2097367,
-          "sha256": "9a17857399106798cf962865c93e324cb363a5d1beb4f78ec8459be0ede0c727"
+          "size": 2098358,
+          "sha256": "4877c5a94ba8f90dcba60eec74199dd54aed742730ffc5c3396bb8c825f256c3"
         },
         {
           "path": "text/records.json",

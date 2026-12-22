@@ -18,8 +18,9 @@ and archives use the `.v6` extension.
 - **Compression**: DGLZ, an LZ layer entropy-coded with interleaved rANS lanes
   (see [docs/DGLZ.md](docs/DGLZ.md)), plus the second-generation DGLZ2 codec
   (id `0x11`, see [docs/DGLZ2.md](docs/DGLZ2.md)); solid blocks, per-block codec
-  ids, STORE fallback. `-mx=0..9` selects store/fast/max presets. The CLI still
-  writes only DGLZ v1: `--codec` is rejected.
+  ids, STORE fallback. `-mx=0..9` selects store/fast/max presets, and
+  `--codec=<store|dglz|dglz2>` picks the block codec explicitly (the default
+  stays DGLZ v1).
 - **Extraction**: safe path validation (no escapes from the output directory),
   overwrite modes (`ask`, `all`, `skip`, `rename`, `rename-new`, `none`),
   atomic file publication, include/exclude wildcards, mtime restoration. Hard
@@ -37,9 +38,9 @@ and archives use the `.v6` extension.
 - CMake >= 3.28
 - A C++20 compiler: MSVC (primary), GCC or Clang
 - Optional: CUDA 12.x for the CUDA backend (`DIGAMMA_WITH_CUDA=ON`). The CUDA
-  resource backend is wired in and the rANS kernels are implemented and covered
-  by tests, but they are not connected to CLI decoding yet; NVML and power
-  limits are absent.
+  resource backend and the GPU rANS/DGLZ2 decode path are wired in and covered
+  by tests; the CLI selects them according to `--device` (with `--cpu-fallback`
+  controlling the CPU fallback). NVML and power limits are absent.
 
 ## Building
 
@@ -105,6 +106,7 @@ src/codec/lz/      LZ match finder, parser, token streams
 src/codec/rans/    interleaved rANS entropy coder
 src/codec/dglz/    LZ + rANS assembly (DGLZ v1)
 src/codec/dglz2/   second-generation codec (DGLZ2, id 0x11)
+src/codec/media/   media wrapper codec (id 0x12)
 src/codec/stream/  streaming API and batch decoder (R6/R7)
 src/core/          archive pipeline (create/list/extract/test/inspect),
                    codec registry, policies, progress, cancellation, resources
@@ -113,7 +115,7 @@ src/cuda/          optional CUDA backend (rANS kernels, resources)
 tests/             unit, round-trip, CLI integration
 tests/fuzz/        decoder fuzz harnesses (DIGAMMA_BUILD_FUZZ)
 bench/             benchmark harness and corpora
-docs/              FORMAT, DGLZ, DGLZ2, RANS, LZ, CLI, ARCHITECTURE, EMBEDDING, DATA-TYPES, ADRs
+docs/              FORMAT, DGLZ, DGLZ2, MEDIA, RANS, LZ, CLI, ARCHITECTURE, EMBEDDING, DATA-TYPES, ADRs
 ```
 
 Every `src/*` subdirectory owns its `CMakeLists.txt` and declares its targets
@@ -125,6 +127,7 @@ needed), so layers can be developed in parallel.
 - [docs/FORMAT.md](docs/FORMAT.md) - `.v6` container specification
 - [docs/DGLZ.md](docs/DGLZ.md) - DGLZ block codec specification
 - [docs/DGLZ2.md](docs/DGLZ2.md) - DGLZ2 block codec specification
+- [docs/MEDIA.md](docs/MEDIA.md) - media wrapper codec specification (id `0x12`)
 - [docs/RANS.md](docs/RANS.md) - rANS entropy layer specification
 - [docs/LZ.md](docs/LZ.md) - LZ token layer specification
 - [docs/CLI.md](docs/CLI.md) - CLI grammar, options, exit codes, JSON documents

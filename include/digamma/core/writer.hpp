@@ -4,7 +4,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 
 #include "digamma/core/errors.hpp"
 #include "digamma/core/progress.hpp"
@@ -29,6 +32,13 @@ struct AddOptions {
     // [256 KiB, 256 MiB] (the .v6 default_block_size limits).
     std::uint32_t block_size = default_block_size;
     Compression compression = Compression::kAuto;
+    // Codec id for block payloads: 0x00 STORE, 0x10 DGLZ, 0x11 DGLZ2. Empty
+    // keeps the default (DGLZ v1). STORE never compresses, whatever the
+    // compression policy says; another id must be registered in this build
+    // with a compressor (create_archive rejects it with kUnsupportedEntry
+    // otherwise). The codec table of the TOC describes every codec actually
+    // used by a block.
+    std::optional<std::uint16_t> codec;
     // Reserved for future parallel packing. v1 packs single-threaded, but the
     // value must still be >= 1 (0 is rejected with kInvalidArgument).
     int threads = 1;
@@ -61,5 +71,17 @@ struct AddOptions {
 [[nodiscard]] Result<void> create_archive(const std::filesystem::path& archive,
                                          std::span<const std::filesystem::path> items,
                                          const AddOptions& options = {});
+
+// Resolves a codec name ("store", "dglz", "dglz2") to its numeric id. Returns
+// nullopt for a name this build does not know.
+[[nodiscard]] std::optional<std::uint16_t> codec_id_by_name(std::string_view name) noexcept;
+
+// Lists the codecs this build knows in registry order, e.g.
+// "store, dglz or dglz2" (for help and error messages).
+[[nodiscard]] std::string codec_name_list();
+
+// True when the writer can produce blocks with codec `id` in this build: the
+// codec is registered and either is STORE or has a compressor.
+[[nodiscard]] bool codec_available_for_writing(std::uint16_t id) noexcept;
 
 }  // namespace digamma::core

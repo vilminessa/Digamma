@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include "digamma/cuda/rans_lit_tables.hpp"
 #include "rans_internal.hpp"
 
 namespace digamma::cuda::detail {
@@ -26,7 +27,7 @@ constexpr int kMaxContexts = 8;                   // lit_ctx_bits <= 3
 constexpr std::uint32_t kNoErrorIndex = 0xFFFFFFFFu;
 
 template <int Threads>
-__global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
+__global__ __launch_bounds__(Threads, 2) void rans_decode_lit_kernel(
     const std::uint16_t* __restrict__ tables,
     std::uint8_t ctx_bits,
     std::uint8_t presence,
@@ -39,12 +40,15 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
     std::uint8_t* __restrict__ statuses) {
     const RansBlockDesc block = blocks[blockIdx.x];
 
-    // --- Compact model in shared memory: freq and prefix sums per context. -
-    // No packed 16 KiB LUT per context (8 contexts would not fit): the symbol
-    // of a slot is found by binary search over the prefix sums instead.
+    // --- Compact model in shared memory: freq, prefix sums and the coarse
+    // search table per context. No packed 16 KiB LUT per context (8 contexts
+    // would not fit): the symbol of a slot comes from one coarse lookup plus a
+    // short forward refine (1024 buckets measured faster than 256). The rows
+    // sum to 24 KiB per CTA, so two CTAs fit the 48 KiB carveout.
     const int context_count = 1 << ctx_bits;
-    __shared__ std::uint16_t shared_freq[kMaxContexts][256];
-    __shared__ std::uint16_t shared_cum[kMaxContexts][257];  // cum[256] = M
+    __shared__ std::uint16_t shared_freq[kMaxContexts][kLitSymbols];
+    __shared__ std::uint16_t shared_cum[kMaxContexts][kLitSymbols];
+    __shared__ std::uint16_t shared_coarse[kMaxContexts][kLitCoarseBuckets];
     for (int entry = threadIdx.x; entry < context_count * 256; entry += Threads) {
         const int context = entry >> 8;
         const int symbol = entry & 255;
@@ -59,12 +63,9 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
     __syncthreads();  // the prefix sums below read the frequencies of other threads
     if (threadIdx.x < static_cast<unsigned>(context_count)) {
         const int context = static_cast<int>(threadIdx.x);
-        std::uint32_t running = 0;
-        for (int symbol = 0; symbol < 256; ++symbol) {
-            shared_cum[context][symbol] = static_cast<std::uint16_t>(running);
-            running += shared_freq[context][symbol];
-        }
-        shared_cum[context][256] = static_cast<std::uint16_t>(running);
+        // The host validates that every table sums to M, so the total is not needed here.
+        static_cast<void>(lit_build_cum(shared_freq[context], shared_cum[context]));
+        lit_build_coarse(shared_cum[context], shared_coarse[context]);
     }
     __syncthreads();
 
@@ -118,7 +119,9 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
     // The round loop is warp-uniform (the frames of a warp may differ in size),
     // so every shuffle below runs with all threads.
     std::uint32_t warp_rounds =
-        active ? (raw_size + lanes - 1u) / lanes : 0u;
+        active ? static_cast<std::uint32_t>((static_cast<std::uint64_t>(raw_size) + lanes - 1u) /
+                                           lanes)
+               : 0u;
     for (std::uint32_t delta = 16; delta >= 1; delta >>= 1) {
         warp_rounds = max(warp_rounds, __shfl_xor_sync(0xffffffffu, warp_rounds, delta));
     }
@@ -128,9 +131,11 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
         for (std::uint32_t step = 0; step < lanes; ++step) {
             // The previous index of the chain belongs to lane step-1, or to the
             // last lane of the previous round for step 0 (the carry).
-            const std::uint32_t source = group_base + (step + lanes - 1u) % lanes;
+            const std::uint32_t source = group_base + (step == 0 ? lanes - 1u : step - 1u);
             const std::uint32_t previous = __shfl_sync(0xffffffffu, last, source);
-            const std::uint64_t index64 = static_cast<std::uint64_t>(round) * lanes + step;
+            // u64: round * lanes overflows u32 at the top of the raw size range.
+            const std::uint64_t index64 =
+                static_cast<std::uint64_t>(round) * lanes + step;
             if (!active || lane != step || index64 >= raw_size || error_index != kNoErrorIndex) {
                 continue;  // no shuffle inside this branch
             }
@@ -145,19 +150,10 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
 
             const std::uint32_t slot = x & kScaleMask;
             const std::uint16_t* cum = shared_cum[context];
-            // Smallest symbol with cum[s] <= slot < cum[s + 1]; zero-frequency
-            // symbols are skipped because their cum does not advance.
-            std::uint32_t low = 0;
-            std::uint32_t high = 256;
-            while (low < high) {
-                const std::uint32_t mid = (low + high) >> 1;
-                if (cum[mid + 1] > slot) {
-                    high = mid;
-                } else {
-                    low = mid + 1;
-                }
-            }
-            const std::uint32_t symbol = low;
+            // Smallest symbol with cum[s] <= slot < cum[s + 1] (the coarse
+            // table lands at or before it, zero-frequency symbols are skipped
+            // by the refine because their cum does not advance).
+            const std::uint32_t symbol = lit_symbol(shared_coarse[context], cum, slot);
             const std::uint32_t f = shared_freq[context][symbol];
             x = f * (x >> kScaleBits) + slot - cum[symbol];
             output[desc.out_offset + index] = static_cast<std::uint8_t>(symbol);
@@ -217,6 +213,11 @@ __global__ __launch_bounds__(Threads) void rans_decode_lit_kernel(
 
 template <int Threads>
 cudaError_t launch_decode_lit(const RansDecodeLitLaunchArgs& args) {
+    // Two CTAs of ~24 KiB shared need 48 KiB: asking for the maximum shared
+    // carveout keeps the driver from choosing a smaller split (best effort;
+    // __launch_bounds__ already asks for two blocks).
+    (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(rans_decode_lit_kernel<Threads>),
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     rans_decode_lit_kernel<Threads><<<args.block_count, Threads, 0, args.stream>>>(
         args.freq, args.ctx_bits, args.presence, args.lanes, args.blocks, args.frames,
         args.header_arena, args.payload_arena, args.output, args.statuses);

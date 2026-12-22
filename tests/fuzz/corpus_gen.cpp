@@ -404,34 +404,56 @@ void write_lz_header_seeds(const fs::path& root) {    using namespace digamma::c
     write_file(dir / "bad_reserved", bad_reserved);
 }
 
-// Concatenated payloads of one codec, plus a truncated and a retry-path copy.
+// Concatenated payloads of one codec, plus truncated, retry-path and
+// tight-limit copies. Layout of the harness input: u8 control, u32 limit word,
+// then the stream bytes (see fuzz_stream.cpp).
 void write_stream_seeds(const fs::path& root) {
     using namespace digamma::codec;
     const fs::path dir = root / "stream";
     const std::vector<std::byte> data = text_bytes(3000);
 
+    const auto seed = [](std::uint8_t control, std::span<const std::byte> payload,
+                         std::uint32_t limit_word = 0) {
+        std::vector<std::byte> out{static_cast<std::byte>(control)};
+        for (int index = 0; index < 4; ++index) {
+            out.push_back(static_cast<std::byte>((limit_word >> (8 * index)) & 0xFFu));
+        }
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+
     const dglz::Result v1 = dglz::compress(data);
     if (v1.ok()) {
-        std::vector<std::byte> two_blocks{std::byte{0x00}};  // v1, 1-byte chunks
-        two_blocks.insert(two_blocks.end(), v1.bytes.begin(), v1.bytes.end());
-        two_blocks.insert(two_blocks.end(), v1.bytes.begin(), v1.bytes.end());
-        write_file(dir / "v1_two_blocks", two_blocks);
-
-        std::vector<std::byte> retry{std::byte{0x08}};  // v1, short output buffer first
-        retry.insert(retry.end(), v1.bytes.begin(), v1.bytes.end());
-        write_file(dir / "v1_retry", retry);
-
-        std::vector<std::byte> truncated{std::byte{0x02}};  // v1, 17-byte chunks
-        truncated.insert(truncated.end(), v1.bytes.begin(), v1.bytes.end());
-        truncated.resize(truncated.size() - 7);
-        write_file(dir / "v1_truncated", truncated);
+        std::vector<std::byte> two = v1.bytes;
+        two.insert(two.end(), v1.bytes.begin(), v1.bytes.end());
+        write_file(dir / "v1_two_blocks", seed(0x00, two));        // chunk 1
+        write_file(dir / "v1_chunk3", seed(0x02, v1.bytes));       // chunk 3
+        write_file(dir / "v1_chunk17", seed(0x04, v1.bytes));      // chunk 17
+        write_file(dir / "v1_chunk4096", seed(0x06, v1.bytes));    // chunk 4096
+        write_file(dir / "v1_retry", seed(0x08, v1.bytes));        // short output buffer first
+        write_file(dir / "v1_tight_limits", seed(0x10, v1.bytes, 0x800));  // limits from the word
+        write_file(dir / "v1_compress", seed(0x40, text_bytes(512), 0x100));  // compress round trip
+        write_file(dir / "v1_truncated",
+                   seed(0x00, std::span<const std::byte>(v1.bytes).first(v1.bytes.size() - 7)));
     }
     const dglz2::Result v2 = dglz2::compress(data);
     if (v2.ok()) {
-        std::vector<std::byte> two_blocks{std::byte{0x01}};  // v2, 3-byte chunks
-        two_blocks.insert(two_blocks.end(), v2.bytes.begin(), v2.bytes.end());
-        two_blocks.insert(two_blocks.end(), v2.bytes.begin(), v2.bytes.end());
-        write_file(dir / "v2_two_blocks", two_blocks);
+        std::vector<std::byte> two = v2.bytes;
+        two.insert(two.end(), v2.bytes.begin(), v2.bytes.end());
+        write_file(dir / "v2_two_blocks", seed(0x01, two));       // chunk 1
+        write_file(dir / "v2_retry", seed(0x09, v2.bytes));       // short output buffer first
+        write_file(dir / "v2_truncated",
+                   seed(0x01, std::span<const std::byte>(v2.bytes).first(v2.bytes.size() - 5)));
+    }
+    // A declared STORE block.
+    write_file(dir / "store_block", seed(0x60, text_bytes(64)));
+    // A batch of three blocks (mode 4: the harness splits the payload).
+    if (v1.ok() && v2.ok()) {
+        std::vector<std::byte> batch = v1.bytes;
+        batch.insert(batch.end(), v2.bytes.begin(), v2.bytes.end());
+        const std::vector<std::byte> tail = text_bytes(64);
+        batch.insert(batch.end(), tail.begin(), tail.end());
+        write_file(dir / "batch_mixed", seed(0x80, batch));
     }
 }
 

@@ -1,4 +1,4 @@
-# MEDIA — медиа-wrapper кодек блоков .v6 (codec id `0x12`, версия payload 1)
+# MEDIA — медиа-wrapper кодек блоков (codec id `0x12`, версия payload 1; регистрация в контейнере `.v6` — отдельный PR)
 
 Нормативная спецификация медиа-wrapper'а: конверт payload'а, рецепты и их
 потоки. Реализация: `src/codec/media`; публичный API:
@@ -15,9 +15,9 @@
 | `0x12` | MEDIA | медиа-wrapper: версионированный self-describing конверт с per-entry рецептами |
 
 - `codec_id = 0x12` хранится в заголовке блока и в записи BLKX
-  (`docs/FORMAT.md` §7.1).
-- Запись в таблице кодеков TOC обязательна (`params_required = true`):
-  24-байтный параметр-блок (§3).
+  (`docs/FORMAT.md` §7.2).
+- Запись в таблице кодеков TOC обязательна после регистрации кодека в
+  контейнере (`params_required = true`): 24-байтный параметр-блок (§3).
 - Payload версионирован собственным полем `version` (§4): неизвестная версия
   отвергается как `kUnsupported`.
 - Рецепт 0 обязателен для каждого декодера. Другие рецепты декодер МОЖЕТ не
@@ -103,10 +103,13 @@ stream_count × {
 
 ### 5.2 STORE-fallback
 
-Энкодер ДОЛЖЕН выбрать stored-поток, когда DGLZ2-payload не меньше исходных
-данных записи, и когда внутренний кодек не может закодировать блок
-(`kUnsupported`). Декодер обязан принимать stored всегда: медиа-данные часто
-несжимаемы, и wrapper, который их раздувает, хуже STORE.
+При `store_fallback = true` (значение по умолчанию) энкодер ДОЛЖЕН выбрать
+stored-поток, когда DGLZ2-payload не меньше исходных данных записи; при
+`store_fallback = false` (замеры и тесты) он МОЖЕТ оставить DGLZ2-поток даже
+тогда, когда тот не меньше. Случай, когда внутренний кодек не может
+закодировать блок (`kUnsupported`), всегда даёт stored-поток: STORE может
+закодировать любой блок. Декодер обязан принимать stored всегда: медиа-данные
+часто несжимаемы, и wrapper, который их раздувает, хуже STORE.
 
 Пустой вход: единственная допустимая форма — stored-запись с
 `original_size = raw_size = comp_size = 0`. DGLZ2 пустой блок не кодирует
@@ -117,12 +120,13 @@ stream_count × {
 
 Декодер ДОЛЖЕН проверить:
 
-1. `expected_size <= max_block_size`, `max_block_size > 0`; параметры (§3)
-   валидны и `dist_mode = 0` — иначе `kInvalid`/`kUnsupported`.
+1. `expected_size <= max_block_size`, `max_block_size > 0`; версия параметров
+   (§3) известна — иначе `kUnsupported` (проверяется до остальной валидации);
+   затем параметры валидны и `dist_mode = 0` — иначе `kInvalid`/`kUnsupported`.
 2. `version == 1` — иначе `kUnsupported`; `flags == 0` — иначе `kUnsupported`.
 3. `entry_count` — канонический varint, `1 <= entry_count <= 1024`. ДО любой
-   аллокации `entry_count <= remaining_bytes / 5` (минимальный размер записи)
-   — иначе `kTruncated`.
+   аллокации `entry_count <= remaining_bytes / 5` (консервативная нижняя
+   оценка; минимальная запись рецепта 0 — 6 байт) — иначе `kTruncated`.
 4. Для каждой записи: `original_size <= max_block_size`; сумма
    `original_size` по записям `<= max_block_size`; `recipe_id` известен
    (0) — иначе `kUnsupported`; `stream_flags` не содержит зарезервированных
@@ -144,14 +148,21 @@ stream_count × {
     декодированный размер каждого не-stored потока равен его `raw_size`.
 
 Ни один размер из payload не используется для аллокации раньше, чем проверен
-против `max_block_size` и оставшейся длины payload.
+против `max_block_size` и оставшейся длины payload. Сумма `comp_size`
+складывается с проверкой переполнения `u64` (иначе крафтнутый размер обходил бы
+сверку), а перед нарезкой данных каждый `comp_size` дополнительно сверяется с
+остатком payload'а.
+
+Декодер резервирует `expected_size` байт до декодирования потоков:
+амплификация памяти ограничена `expected_size <= max_block_size` вызывающего
+слоя и не зависит от размера payload'а.
 
 ## 7. Статусы
 
 | статус         | причины |
 |----------------|---------|
 | `kOk`          | успех |
-| `kInvalid`     | non-canonical/переполненный varint; `entry_count` 0 или > 1024; `stream_count` вне 1..8 или ≠ 1 для рецепта 0; `original_size` выше лимита; `raw_size > original_size`; `raw_size = 0` при `comp_size != 0`; невалидные параметры |
+| `kInvalid`     | non-canonical/переполненный varint; `entry_count` 0 или > 1024; `stream_count` вне 1..8 или ≠ 1 для рецепта 0; `original_size` выше лимита; `raw_size > original_size`; нарушено `(raw_size == 0) == (comp_size == 0)`; невалидные параметры |
 | `kTruncated`   | payload кончился внутри поля, varint, таблицы записей или данных потока |
 | `kCorrupt`     | нарушенный инвариант: суммы `raw`/`comp`/`original_size`, лишние байты, stored-поток с `comp_size != raw_size`, размер выхода не совпал |
 | `kUnsupported` | неизвестная версия payload, бит `flags`, `recipe_id` или бит `stream_flags`; `dist_mode != 0`; неизвестная версия параметров DGLZ2 |
@@ -189,7 +200,7 @@ stream_count × {
 
 ## 10. Golden-векторы
 
-Stored-поток, вход `"hello"` (`68 65 6C 6C 6F`), 15 байт:
+Stored-поток, вход `"hello"` (`68 65 6C 6C 6F`), 14 байт:
 
 ```
 01 00 01 05 00 01 01 05 05 68 65 6C 6C 6F

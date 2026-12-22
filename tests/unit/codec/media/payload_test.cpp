@@ -9,6 +9,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -120,12 +122,12 @@ void append_varint(std::vector<std::byte>& out, std::uint64_t value) {
 }
 
 struct TestStream {
-    static constexpr std::uint64_t kAutoCompSize = static_cast<std::uint64_t>(-1);
     std::uint64_t raw_size = 0;
     std::vector<std::byte> bytes;
     // Overrides the encoded comp_size (default: bytes.size()); tests use it to
-    // break the comp/raw invariants without changing the actual bytes.
-    std::uint64_t comp_size = kAutoCompSize;
+    // break the comp/raw invariants without changing the actual bytes. An
+    // optional (not a sentinel) so 2^64 - 1 stays expressible.
+    std::optional<std::uint64_t> comp_size;
 };
 
 struct TestEntry {
@@ -135,7 +137,7 @@ struct TestEntry {
     std::vector<TestStream> streams;
 };
 
-// Hand-rolled envelope writer (docs/MEDIA.md В§4). It always writes the recipe 0
+// Hand-rolled envelope writer (docs/MEDIA.md §4). It always writes the recipe 0
 // header shape (one stream_flags byte); entries with another recipe are built
 // by patching the recipe byte afterwards.
 std::vector<std::byte> build_payload(std::span<const TestEntry> entries,
@@ -152,9 +154,7 @@ std::vector<std::byte> build_payload(std::span<const TestEntry> entries,
         out.push_back(static_cast<std::byte>(entry.streams.size()));
         for (const TestStream& stream : entry.streams) {
             append_varint(out, stream.raw_size);
-            append_varint(out, stream.comp_size == TestStream::kAutoCompSize
-                                   ? stream.bytes.size()
-                                   : stream.comp_size);
+            append_varint(out, stream.comp_size.value_or(stream.bytes.size()));
         }
     }
     for (const TestEntry& entry : entries) {
@@ -290,7 +290,7 @@ TEST(multi_entry_payload_decodes_in_order) {
 
 TEST(golden_stored_payload) {
     // "hello" is too small for DGLZ2 to shrink (its header alone is 16 bytes),
-    // so the encoder emits the STORE fallback. Bytes (docs/MEDIA.md В§10):
+    // so the encoder emits the STORE fallback. Bytes (docs/MEDIA.md §10):
     //   version 1 | flags 0 | entry_count 1 | original_size 5 | recipe 0 |
     //   stream_flags STREAM_STORED | stream_count 1 | raw 5 | comp 5 | "hello"
     const std::vector<std::byte> hello = bytes_from("hello");
@@ -374,6 +374,26 @@ TEST(truncation_of_every_prefix_fails) {
 
 TEST(empty_payload_is_truncated) {
     REQUIRE_EQ(decode_status({}, 1), Status::kTruncated);
+}
+
+TEST(corruption_of_every_byte_fails_cleanly) {
+    // One byte of a valid DGLZ2-stream payload is flipped at a time: every
+    // mutation must be rejected (never crash, never decode as kOk).
+    const std::vector<std::byte> data = text_bytes(4000);
+    const Result compressed = compress(data);
+    REQUIRE_EQ(compressed.status, Status::kOk);
+    for (std::size_t index = 0; index < compressed.bytes.size(); ++index) {
+        std::vector<std::byte> payload = compressed.bytes;
+        payload[index] = static_cast<std::byte>(
+            std::to_integer<std::uint8_t>(payload[index]) ^ 0x5Au);
+        const Result restored =
+            decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(Config{}),
+                       kTestMaxBlock);
+        if (restored.status == Status::kOk) {
+            std::printf("[ DBG ] byte %zu decoded as kOk\n", index);
+        }
+        REQUIRE(restored.status != Status::kOk);
+    }
 }
 
 TEST(corrupt_version_and_flags) {
@@ -470,17 +490,16 @@ TEST(corrupt_raw_sum_mismatch) {
     // raw_size is one more than original_size: the per-stream bound trips first.
     REQUIRE_EQ(decode_status(one_entry_payload(4, 0, 5, bytes_from("abcd")), 5), Status::kInvalid);
 
-    // Two streams that individually fit but sum above the entry size: built
-    // with a stream_count of two (the record layout allows any count; the
-    // recipe check rejects 2 later, so this uses a recipe-0 payload patched to
-    // stream_count 2 with two records).
+    // Two streams that individually fit but sum above the entry size: the
+    // record layout allows any count, but recipe 0 allows exactly one stream,
+    // so the count check rejects the entry before the raw sum is ever read.
+    // (The per-entry raw-sum check is unreachable for v1 payloads; it stays as
+    // a defensive check in parse_layout.)
     TestEntry entry;
     entry.original_size = 4;
     entry.streams.push_back({2, bytes_from("ab")});
     entry.streams.push_back({3, bytes_from("cde")});
     std::vector<std::byte> payload = build_payload(std::span<const TestEntry>(&entry, 1));
-    // Patch stream_count from 2? build_payload wrote 2 already; the recipe 0
-    // rule (exactly one stream) rejects it.
     REQUIRE_EQ(decode_status(payload, 4), Status::kInvalid);
 
     // Sum below original_size with a single stream: entry_raw != original.
@@ -501,6 +520,24 @@ TEST(corrupt_comp_sum_mismatch) {
     short_data.streams.push_back({4, bytes_from("abc"), 4});
     REQUIRE_EQ(decode_status(build_payload(std::span<const TestEntry>(&short_data, 1)), 4),
                Status::kTruncated);
+}
+
+TEST(corrupt_comp_sum_overflow) {
+    // Regression: comp1 = R + 1 (R = stream data bytes after the table) and
+    // comp2 = 2^64 - 1. The running sum wraps to exactly R, so the exact sum
+    // check passes and the first slice would run past the payload (OOB read).
+    // The overflow-checked add must report kTruncated instead.
+    TestEntry first;
+    first.original_size = 5;
+    first.stream_flags = kStreamStored;
+    first.streams.push_back({5, bytes_from("abcd"), 5});  // 4 data bytes, comp = R + 1
+    TestEntry second;
+    second.original_size = 1;
+    second.streams.push_back({1, {}, std::numeric_limits<std::uint64_t>::max()});
+    const std::vector<TestEntry> entries{first, second};
+
+    const std::vector<std::byte> payload = build_payload(entries);
+    REQUIRE_EQ(decode_status(payload, 6), Status::kTruncated);
 }
 
 TEST(corrupt_trailing_byte) {
@@ -573,7 +610,10 @@ TEST(limits_are_enforced_before_decoding) {
                              kTestMaxBlock, kTestMaxBlock),
                Status::kInvalid);
 
-    // Sum of entries above the block limit: each entry fits on its own.
+    // Sum of entries above the block limit: each entry fits on its own and
+    // expected_size (700) is within the limit, so only the per-entry sum check
+    // can reject it (expected_size = 1200 would be rejected by the earlier
+    // expected_size <= max_block_size test instead).
     constexpr std::uint32_t kSmallLimit = 1024;
     TestEntry first;
     first.original_size = 600;
@@ -581,7 +621,7 @@ TEST(limits_are_enforced_before_decoding) {
     first.streams.push_back({600, std::vector<std::byte>(600, std::byte{0x61})});
     const TestEntry second = first;
     const std::vector<TestEntry> entries{first, second};
-    REQUIRE_EQ(decode_status(build_payload(entries), 1200, kSmallLimit), Status::kInvalid);
+    REQUIRE_EQ(decode_status(build_payload(entries), 700, kSmallLimit), Status::kInvalid);
 
     // Compress rejects oversized input and an empty maximum.
     const std::vector<std::byte> oversized(kTestMaxBlock + 1, std::byte{0});
@@ -597,6 +637,12 @@ TEST(params_are_validated) {
     auto params = params_of(Config{});
     params.dglz2_params.lanes = 0;
     REQUIRE_EQ(decompress(payload, 4, params).status, Status::kInvalid);
+
+    // An unknown parameter version is a later format, not corruption: it is
+    // classified before valid().
+    params = params_of(Config{});
+    params.dglz2_params.version = 99;
+    REQUIRE_EQ(decompress(payload, 4, params).status, Status::kUnsupported);
 
     params = params_of(Config{});
     params.dglz2_params.dist_mode = 1;

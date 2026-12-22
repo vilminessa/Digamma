@@ -2,13 +2,16 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "digamma/codec/dglz/dglz.hpp"
 #include "digamma/codec/dglz/params.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
+#include "digamma/core/writer.hpp"
 #include "digamma/format/constants.hpp"
 #include "error_map.hpp"
 
@@ -90,20 +93,19 @@ Status dglz_compress(std::span<const std::byte> data, bool max_preset,
     return {};
 }
 
-Status dglz_encode_params(std::vector<std::byte>& out) {
-    // The writer compresses with the default Config apart from the `max`
-    // preset, which does not change the on-disk parameters. Deriving the table
-    // entry from params_of() keeps it in sync with the decoder instead of
-    // duplicating the defaults here.
-    return codec_status(
-        codec::dglz::encode_params(codec::dglz::params_of(codec::dglz::Config{}), out),
-        "DGLZ parameters");
+Status dglz_encode_params(bool max_preset, std::vector<std::byte>& out) {
+    // The writer compresses with this exact config (see dglz_compress), so the
+    // TOC codec table describes what the blocks were encoded with.
+    codec::dglz::Config config;
+    config.max = max_preset;
+    return codec_status(codec::dglz::encode_params(codec::dglz::params_of(config), out),
+                        "DGLZ parameters");
 }
 
 // --- DGLZ2 (0x11) ----------------------------------------------------------
 
 Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
-                        std::span<const std::byte> params, const CodecContext& /*context*/,
+                        std::span<const std::byte> params, const CodecContext& context,
                         std::vector<std::byte>& out) {
     if (params.empty()) {
         return codec_status(codec::Status::kInvalid, "DGLZ2 parameters are required");
@@ -113,11 +115,13 @@ Status dglz2_decompress(std::span<const std::byte> payload, std::uint32_t uncomp
     if (parsed_status != codec::Status::kOk) {
         return codec_status(parsed_status, "DGLZ2 parameters");
     }
-    codec::dglz2::Result result = codec::dglz2::decompress(payload, uncompressed_size, parsed);
-    if (!result.ok()) {
-        return codec_status(result.status, "DGLZ2 decompression");
+    out.resize(uncompressed_size);
+    const codec::Status status =
+        codec::dglz2::decompress_into(payload, out, parsed, codec::dglz2::kMaxBlockSize,
+                                     context.dglz2_backend);
+    if (status != codec::Status::kOk) {
+        return codec_status(status, "DGLZ2 decompression");
     }
-    out = std::move(result.bytes);
     return {};
 }
 
@@ -142,8 +146,12 @@ Status dglz2_compress(std::span<const std::byte> data, bool max_preset,
     return {};
 }
 
-Status dglz2_encode_params(std::vector<std::byte>& out) {
-    return codec_status(codec::dglz2::encode_params(codec::dglz2::CodecParams{}, out),
+Status dglz2_encode_params(bool max_preset, std::vector<std::byte>& out) {
+    // Derived from the encoder configuration through params_of(), the same
+    // mapping the decoder uses, instead of a hand-written parameter block.
+    codec::dglz2::Config config;
+    config.max = max_preset;
+    return codec_status(codec::dglz2::encode_params(codec::dglz2::params_of(config), out),
                         "DGLZ2 parameters");
 }
 
@@ -179,8 +187,13 @@ const CodecEntry* find_codec(std::uint16_t id) noexcept {
     return nullptr;
 }
 
-const CodecEntry* default_compression_codec() noexcept {
-    return find_codec(format::kCodecDglz);
+const CodecEntry* find_codec_by_name(std::string_view name) noexcept {
+    for (const CodecEntry& codec : kCodecs) {
+        if (name == codec.name) {
+            return &codec;
+        }
+    }
+    return nullptr;
 }
 
 Status validate_codec_table_entry(std::uint16_t codec_id, std::span<const std::byte> params) {
@@ -212,3 +225,35 @@ Status decompress_codec(std::uint16_t codec_id, std::span<const std::byte> paylo
 }
 
 }  // namespace digamma::core::detail
+
+namespace digamma::core {
+
+std::optional<std::uint16_t> codec_id_by_name(std::string_view name) noexcept {
+    const detail::CodecEntry* codec = detail::find_codec_by_name(name);
+    if (codec == nullptr) {
+        return std::nullopt;
+    }
+    return codec->id;
+}
+
+bool codec_available_for_writing(std::uint16_t id) noexcept {
+    const detail::CodecEntry* codec = detail::find_codec(id);
+    if (codec == nullptr) {
+        return false;
+    }
+    // STORE needs no compressor: the writer copies the payload as-is.
+    return id == format::kCodecStore || codec->compress != nullptr;
+}
+
+std::string codec_name_list() {
+    std::string list;
+    for (std::size_t index = 0; index < detail::kCodecs.size(); ++index) {
+        if (index != 0) {
+            list += index + 1 == detail::kCodecs.size() ? " or " : ", ";
+        }
+        list += detail::kCodecs[index].name;
+    }
+    return list;
+}
+
+}  // namespace digamma::core

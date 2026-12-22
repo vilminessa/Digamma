@@ -4,7 +4,7 @@
 // decompress (and, when it can, compress) is described by one CodecEntry, so
 // the archive reader and writer dispatch by id instead of naming codecs.
 //
-// Adding a codec (e.g. DGLZ2, id 0x11):
+// Adding a codec:
 //   1. implement the codec in src/codec (outside this module),
 //   2. add a DecompressFn / ValidateParamsFn / CompressFn / EncodeParamsFn
 //      adapter here (codec_registry.cpp),
@@ -15,12 +15,17 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "digamma/core/errors.hpp"
 
 namespace digamma::codec::dglz {
 class RansBackend;  // include/digamma/codec/dglz/backend.hpp
+}
+
+namespace digamma::codec::dglz2 {
+class BlockBackend;  // include/digamma/codec/dglz2/backend.hpp
 }
 
 namespace digamma::core::detail {
@@ -43,9 +48,12 @@ public:
 
 // Resource context handed to the codec adapters. `rans_backend` (not owned)
 // lets the DGLZ decoder offload the rANS entropy stage to an accelerator;
-// nullptr keeps the CPU path. The owner must outlive every decode call.
+// `dglz2_backend` does the same for the whole DGLZ2 block decode (entropy plus
+// LZ reconstruction). nullptr keeps the CPU path. The owner must outlive every
+// decode call.
 struct CodecContext {
     codec::dglz::RansBackend* rans_backend = nullptr;
+    codec::dglz2::BlockBackend* dglz2_backend = nullptr;
 };
 
 // Decompresses one payload into `out`. `params` is the codec table entry, or
@@ -62,10 +70,11 @@ using ValidateParamsFn = Status (*)(std::span<const std::byte> params);
 using CompressFn = Status (*)(std::span<const std::byte> data, bool max_preset,
                               std::vector<std::byte>& out);
 
-// Serialises the codec's default parameter block for the TOC codec table into
-// `out`. Uses the codec's noexcept encode overload, so an allocation failure is
-// reported as a Status (kOutOfMemory) instead of escaping as an exception.
-using EncodeParamsFn = Status (*)(std::vector<std::byte>& out);
+// Serialises the parameter block describing a block encoded with the given
+// preset into `out`. Uses the codec's noexcept encode overload, so an
+// allocation failure is reported as a Status (kOutOfMemory) instead of
+// escaping as an exception.
+using EncodeParamsFn = Status (*)(bool max_preset, std::vector<std::byte>& out);
 
 // One codec known to this build.
 struct CodecEntry {
@@ -83,8 +92,9 @@ struct CodecEntry {
 // nullptr for codec ids this build does not know.
 [[nodiscard]] const CodecEntry* find_codec(std::uint16_t id) noexcept;
 
-// The codec the Compression policy uses when writing blocks (DGLZ today).
-[[nodiscard]] const CodecEntry* default_compression_codec() noexcept;
+// nullptr for codec names this build does not know. Used by the CLI's
+// --codec option to map a name to an id.
+[[nodiscard]] const CodecEntry* find_codec_by_name(std::string_view name) noexcept;
 
 // Validates one codec table entry. Unknown codec ids are accepted (they are
 // only an error when the codec is actually used).

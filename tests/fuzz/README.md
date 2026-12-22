@@ -22,6 +22,7 @@
 | `lz_decode`       | `lz::decode_from_streams(streams, header)`                  | `uncompressed_size` ≤ 4 MiB                  |
 | `rans_frame`      | `rans::read_frame` + `rans::decode`                          | `max_output` = 16 MiB                       |
 | `uleb128`         | `util::decode_varint` и `lz::decode_uleb128`                 | размер входа                                |
+| `stream`          | `DecompressStream`/`CompressStream`/`BatchDecoder` (`push`, `push_block`, `next`, `finish`) | `max_block_size`/`max_block_payload` из limit word |
 | `lz_header`       | `lz::decode_header` (+ проверка round-trip)                  | размер входа                                |
 | `media_payload`   | `media::decompress(payload, expected_size, params)`          | `max_block_size` = 16 MiB                   |
 
@@ -49,6 +50,13 @@
   проверяется свойство: `encode_header` обязан вернуть те же 16 байт, а
   `num_segments()` согласоваться с полем в заголовке. Нарушение — `abort()`,
   то есть находка.
+- `stream`: `u8` управляющий байт, опциональный `u32` limit word (LE) и байты
+  потока. Биты управления: codec (DGLZ/DGLZ2), размер push-чанка (1/3/17/4096),
+  retry сначала в буфер на 1 байт меньше нужного, tight-лимиты из limit word,
+  режим (stream decode, compress round-trip, STORE через `push_block`,
+  батч из трёх блоков). Инварианты: нет крешей, лимиты ограничивают память,
+  успешно декодированный блок совпадает с блочным декодером на том же
+  префиксе, сжатый поток распаковывается обратно.
 - `media_payload`: первые 4 байта (LE) задают `expected_size`; значение
   маскируется в `[0, 16 MiB)`, чтобы почти любой вход доходил до разбора
   конверта, а не отбрасывался по размеру. Остальное — payload медиа-wrapper'а
@@ -110,7 +118,10 @@ build\agent-fuzz\bin\dgm_fuzz_corpus tests/fuzz/corpus
   случайных данных, плюс вход без дескриптора;
 - `uleb128`: канонические, максимальные и некорректные LEB128-последовательности;
 - `lz_header`: валидные заголовки (16-байтовые/64-кибибайтные сегменты, sparse
-  mask, пустой блок) и заведомо битые (версия, reserved).
+  mask, пустой блок) и заведомо битые (версия, reserved);
+- `stream`: много-блочные потоки v1/v2, retry с коротким выходом, усечённый
+  вход, STORE через `push_block`, батч из трёх блоков, tight limits и
+  compress round-trip.
 - `media_payload`: payload'ы медиа-wrapper'а (пустой вход, один байт, текст,
   случайные данные, паттерн, повторяющийся байт) с корректным префиксом
   размера и усечённые копии тех же payload'ов.

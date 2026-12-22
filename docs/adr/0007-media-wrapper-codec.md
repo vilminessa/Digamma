@@ -1,6 +1,7 @@
 # 0007 Media wrapper codec
 
-- Status: Proposed
+- Status: Accepted (the wrapper payload and recipe 0 are implemented in
+  `src/codec/media`; the container registration is a separate PR)
 - Date: 2026-12-22
 
 ## Context

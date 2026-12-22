@@ -68,10 +68,10 @@ inline Status io_status(const fs::IoStatus& status, std::string_view what = {}) 
     return Status(CoreError::kIoError, std::move(message));
 }
 
-// Maps a resource error onto the core error domain: invalid limits stay
-// invalid, unavailable/unsupported hardware becomes kUnsupportedEntry, and
-// exhausted memory or budget/device/permission failures map to the matching
-// core error.
+// Maps a resource error onto the core error domain: unavailable/unsupported
+// hardware or exhausted memory/budget/device failures become kInvalidArgument
+// (the request cannot be satisfied as asked), keeping the resource detail in
+// the message.
 inline Status resource_status(ResourceError error) {
     CoreError code = CoreError::kInvalidArgument;
     switch (error) {
@@ -82,7 +82,7 @@ inline Status resource_status(ResourceError error) {
             break;
         case ResourceError::kNotAvailable:
         case ResourceError::kUnsupported:
-            code = CoreError::kUnsupportedEntry;
+            code = CoreError::kInvalidArgument;
             break;
         case ResourceError::kOutOfMemory:
             code = CoreError::kOutOfMemory;

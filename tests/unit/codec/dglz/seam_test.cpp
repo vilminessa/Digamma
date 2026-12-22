@@ -79,6 +79,11 @@ TEST(seam_reconstruct_matches_decode_from_streams) {
     broken.streams.stream(StreamIndex::kLit).pop_back();
     std::vector<std::byte> ignored;
     REQUIRE_EQ(digamma::codec::dglz::reconstruct(broken, ignored), Status::kTruncated);
+
+    // The window limit is forwarded to the LZ stage, like decompress() does:
+    // one byte of history cannot satisfy the block's matches.
+    std::vector<std::byte> limited;
+    REQUIRE_EQ(digamma::codec::dglz::reconstruct(block, limited, 1), Status::kCorrupt);
 }
 
 TEST(seam_directory_matches_decoded_streams) {

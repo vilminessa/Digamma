@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -207,7 +208,8 @@ private:
 
 }  // namespace
 
-Result<void> extract_archive(const std::filesystem::path& archive_path, const ExtractOptions& options) {
+Result<void> extract_archive(const std::filesystem::path& archive_path, const ExtractOptions& options)
+try {
     // Resource limits for the whole operation; the rANS backend they resolve
     // to is handed to the codec registry for every block decode.
     const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
@@ -218,7 +220,9 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
     }
     const std::unique_ptr<codec::dglz::RansBackend> rans_backend =
         detail::make_rans_backend(resource_scope.value().snapshot());
-    const detail::CodecContext codec_context{rans_backend.get()};
+    const std::unique_ptr<codec::dglz2::BlockBackend> dglz2_backend =
+        detail::make_dglz2_backend(resource_scope.value().snapshot());
+    const detail::CodecContext codec_context{rans_backend.get(), dglz2_backend.get()};
 
     Result<OpenedArchive> opened = detail::open_archive(archive_path, codec_context);
     if (!opened.ok()) {
@@ -465,6 +469,7 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
     progress.final_event();
 
     const codec::dglz::RansBackendMetrics metrics = rans_backend->take_metrics();
+    const codec::dglz2::BlockMetrics block_metrics = dglz2_backend->take_metrics();
 
     if (!skipped.empty() || !unverified_blocks.empty()) {
         std::string message;
@@ -510,13 +515,23 @@ Result<void> extract_archive(const std::filesystem::path& archive_path, const Ex
                 message += ", " + std::to_string(metrics.accelerated_calls) + " accelerated call(s)";
             }
         }
+        if (block_metrics.accelerated_blocks > 0) {
+            if (!message.empty()) {
+                message += "; ";
+            }
+            message += "dglz2: " + std::to_string(block_metrics.accelerated_blocks) +
+                       " accelerated block(s)";
+        }
         return Result<void>(Status(CoreError::kOk, std::move(message)));
     }
     return {};
+} catch (const std::bad_alloc&) {
+    // The core API reports failures through Status, never exceptions.
+    return {CoreError::kOutOfMemory};
 }
 
 Result<TestReport> test_archive_report(const std::filesystem::path& archive_path,
-                                       const TestOptions& options) {
+                                       const TestOptions& options) try {
     const std::unique_ptr<ResourceBackend> resource_backend = make_resource_backend();
     const Result<ResourceScope, ResourceError> resource_scope =
         ResourceScope::begin(options.resources, *resource_backend);
@@ -525,7 +540,9 @@ Result<TestReport> test_archive_report(const std::filesystem::path& archive_path
     }
     const std::unique_ptr<codec::dglz::RansBackend> rans_backend =
         detail::make_rans_backend(resource_scope.value().snapshot());
-    const detail::CodecContext codec_context{rans_backend.get()};
+    const std::unique_ptr<codec::dglz2::BlockBackend> dglz2_backend =
+        detail::make_dglz2_backend(resource_scope.value().snapshot());
+    const detail::CodecContext codec_context{rans_backend.get(), dglz2_backend.get()};
 
     Result<OpenedArchive> opened = detail::open_archive(archive_path, codec_context);
     if (!opened.ok()) {
@@ -586,10 +603,17 @@ Result<TestReport> test_archive_report(const std::filesystem::path& archive_path
     report.rans_kernel_ns = metrics.kernel_ns;
     report.rans_d2h_ns = metrics.d2h_ns;
     report.rans_backend = rans_backend->name();
+    const codec::dglz2::BlockMetrics block_metrics = dglz2_backend->take_metrics();
+    report.dglz2_accelerated_blocks = block_metrics.accelerated_blocks;
+    report.dglz2_raw_bytes = block_metrics.raw_bytes;
+    report.dglz2_backend = dglz2_backend->name();
+    report.vram_budget_bytes = resource_scope.value().snapshot().pool_budget_bytes;
     return report;
+} catch (const std::bad_alloc&) {
+    return CoreError::kOutOfMemory;
 }
 
-Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) {
+Result<void> test_archive(const std::filesystem::path& archive_path, const TestOptions& options) try {
     const Result<TestReport> report = test_archive_report(archive_path, options);
     if (!report.ok()) {
         return report.status();
@@ -600,6 +624,8 @@ Result<void> test_archive(const std::filesystem::path& archive_path, const TestO
                                        " block(s) not verified (unsupported checksum algorithm)"));
     }
     return {};
+} catch (const std::bad_alloc&) {
+    return {CoreError::kOutOfMemory};
 }
 
 }  // namespace digamma::core

@@ -15,8 +15,6 @@ namespace {
 
 using namespace stream_test;
 
-constexpr std::uint8_t kCodecs[] = {kCodecDglz, kCodecDglz2};
-
 // Every emitted block decodes to exactly the matching input slice.
 void check_blocks(std::span<const std::byte> data, std::uint32_t block_size, std::uint8_t codec_id,
                   const std::vector<CollectedBlock>& blocks) {
@@ -44,10 +42,12 @@ Status feed(CompressStream& stream, std::span<const std::byte> data) {
             return status;
         }
         offset += consumed;
+        bool delivered = false;
         StreamBlock block;
         while (stream.next(block)) {
+            delivered = true;
         }
-        if (consumed == 0) {
+        if (consumed == 0 && !delivered) {
             return Status::kInvalid;  // would be an endless loop
         }
     }
@@ -269,10 +269,13 @@ TEST(compress_limits) {
         REQUIRE(compress_all(data, stream) == reference);
 
         StreamLimits wrong;
-        wrong.expected_total_out = reference.size() + 1;
-        CompressStream bad = make_compressor(kCodecDglz, 16, wrong);
-        REQUIRE_EQ(feed(bad, data), Status::kOk);
-        REQUIRE_EQ(bad.finish(), Status::kInvalid);
+        for (const std::uint64_t expected : {static_cast<std::uint64_t>(reference.size() - 1),
+                                            static_cast<std::uint64_t>(reference.size() + 1)}) {
+            wrong.expected_total_out = expected;
+            CompressStream bad = make_compressor(kCodecDglz, 16, wrong);
+            REQUIRE_EQ(feed(bad, data), Status::kOk);
+            REQUIRE_EQ(bad.finish(), Status::kInvalid);
+        }
     }
 }
 
@@ -346,6 +349,96 @@ TEST(compress_instances_are_independent) {
     CompressStream reference_b = make_compressor(kCodecDglz2, 48);
     REQUIRE(out_a == compress_all(left, reference_a));
     REQUIRE(out_b == compress_all(right, reference_b));
+}
+
+TEST(compress_move_assignment_and_pending_block) {
+    const std::vector<std::byte> data = text_bytes(200);
+    CompressStream source = make_compressor(kCodecDglz, 16);
+    std::size_t consumed = 0;
+    REQUIRE_EQ(source.push(data, consumed), Status::kOk);
+    REQUIRE_EQ(consumed, std::size_t{16});  // one block is pending
+
+    CompressStream target = make_compressor(kCodecDglz2, 32);
+    target = std::move(source);
+    REQUIRE_EQ(target.codec_id(), kCodecDglz);
+    REQUIRE_EQ(target.block_size(), std::uint32_t{16});
+
+    StreamBlock block;
+    REQUIRE(target.next(block));  // the pending block survived the move
+    REQUIRE_EQ(block.uncompressed_size, std::uint32_t{16});
+
+    // The moved-from stream was reset: no stale pending block, zero totals,
+    // and it is reusable.
+    REQUIRE(!source.next(block));
+    REQUIRE_EQ(source.total_in(), std::uint64_t{0});
+    REQUIRE_EQ(source.total_out(), std::uint64_t{0});
+    REQUIRE_EQ(source.status(), Status::kOk);
+    std::size_t more = 0;
+    REQUIRE_EQ(source.push(data, more), Status::kOk);
+    REQUIRE(source.next(block));
+}
+
+TEST(compress_limit_boundaries_are_inclusive) {
+    const std::vector<std::byte> data = text_bytes(37);
+    // max_total_in equal to the input size is allowed.
+    {
+        StreamLimits limits;
+        limits.max_total_in = data.size();
+        CompressStream stream = make_compressor(kCodecDglz2, 8, limits);
+        REQUIRE_EQ(feed(stream, data), Status::kOk);
+        REQUIRE_EQ(stream.finish(), Status::kOk);
+    }
+    // max_total_out / max_block_payload equal to the payload size are allowed.
+    std::size_t payload_size = 0;
+    {
+        CompressStream probe = make_compressor(kCodecDglz2, 8);
+        const std::vector<CollectedBlock> blocks = compress_blocks(text_bytes(8), probe);
+        REQUIRE_EQ(blocks.size(), std::size_t{1});
+        payload_size = blocks[0].payload.size();
+    }
+    for (const bool block_payload : {false, true}) {
+        StreamLimits limits;
+        if (block_payload) {
+            limits.max_block_payload = payload_size;
+        } else {
+            limits.max_total_out = payload_size;
+        }
+        CompressStream stream = make_compressor(kCodecDglz2, 8, limits);
+        std::size_t consumed = 0;
+        REQUIRE_EQ(stream.push(text_bytes(8), consumed), Status::kOk);
+        REQUIRE_EQ(consumed, std::size_t{8});
+        StreamBlock block;
+        REQUIRE(stream.next(block));
+    }
+}
+
+TEST(compress_accessors) {
+    CompressStream stream = make_compressor(kCodecDglz2, 64);
+    REQUIRE_EQ(stream.codec_id(), kCodecDglz2);
+    REQUIRE_EQ(stream.block_size(), std::uint32_t{64});
+    REQUIRE_EQ(stream.status(), Status::kOk);
+    REQUIRE_EQ(stream.total_in(), std::uint64_t{0});
+    REQUIRE_EQ(stream.total_out(), std::uint64_t{0});
+
+    const std::vector<std::byte> data = text_bytes(100);
+    std::size_t consumed = 0;
+    REQUIRE_EQ(stream.push(data, consumed), Status::kOk);
+    REQUIRE_EQ(stream.total_in(), static_cast<std::uint64_t>(consumed));
+    StreamBlock block;
+    REQUIRE(stream.next(block));
+    REQUIRE_EQ(stream.total_out(), static_cast<std::uint64_t>(block.payload.size()));
+    REQUIRE_EQ(stream.status(), Status::kOk);
+}
+
+TEST(compress_reports_consumed_on_failure) {
+    // The block was accepted, then encoding it failed: consumed still counts it.
+    StreamLimits limits;
+    limits.max_block_payload = 1;  // any real payload is larger
+    CompressStream stream = make_compressor(kCodecDglz, 4, limits);
+    std::size_t consumed = 0;
+    REQUIRE_EQ(stream.push(text_bytes(4), consumed), Status::kInvalid);
+    REQUIRE_EQ(consumed, std::size_t{4});
+    REQUIRE_EQ(stream.status(), Status::kInvalid);
 }
 
 TEST(compress_is_noexcept_and_move_only) {

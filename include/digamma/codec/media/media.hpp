@@ -12,8 +12,9 @@
 // stored (the STORE fallback). A decoder is not required to support any other
 // recipe.
 //
-// The normative payload layout is docs/MEDIA.md. The container registers 0x12
-// in the TOC codec table; this module only implements the payload.
+// The normative payload layout is docs/MEDIA.md. Container registration of
+// 0x12 (TOC codec table, registry, writer) follows in a separate PR; this
+// module only implements the payload.
 
 #include <cstddef>
 #include <cstdint>
@@ -48,12 +49,15 @@ using Result = codec::Result;
 struct Params {
     dglz2::CodecParams dglz2_params;
 };
+static_assert(sizeof(Params) == 24, "the TOC parameter block of 0x12 is 24 bytes");
 
 // Encoder settings.
 struct Config {
     // Settings of the inner DGLZ2 stream of recipe 0.
     dglz2::Config inner;
-    // Resource limit for one block (default: the container's 1 GiB).
+    // Resource limit for one block (default: the container's 1 GiB). It bounds
+    // the wrapper and is propagated (as min with the inner limit) to the
+    // inner DGLZ2 stream of recipe 0.
     std::uint32_t max_block_size = dglz2::kMaxBlockSize;
     // When a recipe stream is not smaller than the raw entry, store it instead
     // (recipe 0 STREAM_STORED). The decoder always accepts stored streams; the
@@ -83,14 +87,16 @@ struct Config {
 [[nodiscard]] Status decode_params(std::span<const std::byte> data, Params& out) noexcept;
 
 // Compresses one block. Deterministic for the same input and configuration.
-// Empty input is stored as an empty entry.
-[[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config = {});
+// Empty input is stored as an empty entry. No exception crosses the boundary:
+// allocation failures are reported as kOutOfMemory.
+[[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config = {}) noexcept;
 
 // Decodes a media payload that must expand to exactly expected_size bytes.
 // Every stream is consumed exactly: trailing bytes are kCorrupt. `params` is
-// the TOC codec table entry of id 0x12.
+// the TOC codec table entry of id 0x12. No exception crosses the boundary:
+// allocation failures are reported as kOutOfMemory.
 [[nodiscard]] Result decompress(std::span<const std::byte> payload, std::uint32_t expected_size,
                                 const Params& params,
-                                std::uint32_t max_block_size = dglz2::kMaxBlockSize);
+                                std::uint32_t max_block_size = dglz2::kMaxBlockSize) noexcept;
 
 }  // namespace digamma::codec::media

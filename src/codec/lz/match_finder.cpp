@@ -105,8 +105,8 @@ std::optional<Match> MatchFinder::find_best(uint32_t position) {
         if (length > best_length) {
             best_length = length;
             best_distance = distance;
-            if (length >= params_.nice_len) {
-                break;
+            if (length >= params_.nice_len || length >= max_length) {
+                break;  // cannot be improved
             }
         }
         candidate = prev_[candidate];
