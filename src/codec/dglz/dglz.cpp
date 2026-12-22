@@ -402,7 +402,9 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         }
     }
     if (!accelerated) {
-        const std::unique_ptr<RansBackend> cpu = make_cpu_rans_backend();
+        // One CPU backend per thread, reused across blocks: its LUTs and
+        // scratch buffers keep their capacity. It resets its per-call state.
+        static thread_local const std::unique_ptr<RansBackend> cpu = make_cpu_rans_backend();
         outcome = cpu->decode(job, token_span);
         if (outcome.error != RansBackendError::kOk) {
             return Status::kInvalid;
@@ -449,13 +451,13 @@ Result decompress_impl(std::span<const std::byte> payload, std::uint32_t expecte
     if (!ok(status)) {
         return {status, {}};
     }
-    try {
-        std::vector<std::byte> data =
-            lz::decode_from_streams(block.streams, block.header, lz::DecodeOptions{config.max_window});
-        return {Status::kOk, std::move(data)};
-    } catch (const LzException& error) {
-        return {from_lz_error(error.error()), {}};
+    // The same reconstruction (and window limit) as decompress_into().
+    std::vector<std::byte> data;
+    const Status reconstructed = reconstruct(block, data, config.max_window);
+    if (!ok(reconstructed)) {
+        return {reconstructed, {}};
     }
+    return {Status::kOk, std::move(data)};
 }
 
 }  // namespace
@@ -571,9 +573,9 @@ Status compress_into(std::span<const std::byte> data, std::span<std::byte> out, 
     }
 }
 
-Status reconstruct(const TokenBlock& block, std::vector<std::byte>& out) {
+Status reconstruct(const TokenBlock& block, std::vector<std::byte>& out, std::uint32_t max_window) {
     try {
-        out = lz::decode_from_streams(block.streams, block.header);
+        out = lz::decode_from_streams(block.streams, block.header, lz::DecodeOptions{max_window});
         return Status::kOk;
     } catch (const LzException& error) {
         return from_lz_error(error.error());

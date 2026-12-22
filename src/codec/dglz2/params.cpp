@@ -52,6 +52,11 @@ bool CodecParams::valid() const noexcept {
     if (lit_ctx_bits > kMaxLitCtxBits) {
         return false;
     }
+    if ((flags & kFlagLitCtx) == 0 && lit_ctx_bits != 0) {
+        // The encoder always sets the flag when it writes contexts (params_of),
+        // so this combination is not a valid parameter block.
+        return false;
+    }
     if ((flags & kFlagRep) != 0) {
         if (rep_count != kRepCount) {
             return false;

@@ -25,6 +25,23 @@
 namespace {
 constexpr std::size_t kNeverFail = static_cast<std::size_t>(-1);
 std::size_t g_fail_threshold = kNeverFail;
+
+// Fails every allocation of at least `threshold` bytes while it lives and
+// restores the previous threshold on destruction (also when a REQUIRE throws).
+class FailWindow {
+public:
+    explicit FailWindow(std::size_t threshold) noexcept : previous_(g_fail_threshold) {
+        g_fail_threshold = threshold;
+    }
+    ~FailWindow() {
+        g_fail_threshold = previous_;
+    }
+    FailWindow(const FailWindow&) = delete;
+    FailWindow& operator=(const FailWindow&) = delete;
+
+private:
+    std::size_t previous_;
+};
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -425,11 +442,14 @@ TEST(out_of_memory_is_reported) {
     const std::vector<std::byte> payload = sample_payload();
     const std::uint32_t size = static_cast<std::uint32_t>(data.size());
 
-    // 4 KiB: above the STL proxy/small-object blocks, below the codec buffers.
-    g_fail_threshold = 4096;
-    const Status compress_status = digamma::codec::dglz::compress(data, Config{}).status;
-    const Status decompress_status = decompress(payload, size, Config{}).status;
-    g_fail_threshold = kNeverFail;
+    Status compress_status = Status::kOk;
+    Status decompress_status = Status::kOk;
+    {
+        // 4 KiB: above the STL proxy/small-object blocks, below the codec buffers.
+        const FailWindow window(4096);
+        compress_status = digamma::codec::dglz::compress(data, Config{}).status;
+        decompress_status = decompress(payload, size, Config{}).status;
+    }
 
     REQUIRE_EQ(compress_status, Status::kOutOfMemory);
     REQUIRE_EQ(decompress_status, Status::kOutOfMemory);

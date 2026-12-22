@@ -129,6 +129,15 @@ TEST(rans_normalize_rejects_overflowing_product) {
     REQUIRE_EQ(normalize(histogram, sum(histogram), kScale, freq), Status::kInvalid);
 }
 
+TEST(rans_normalize_rejects_total_above_int64) {
+    // Remainders are int64 internally; a larger total would make the casts UB.
+    Histogram histogram{};
+    histogram[0] = (std::uint64_t{1} << 63) + 1;  // INT64_MAX + 2
+    histogram[1] = 1;
+    Frequencies freq{};
+    REQUIRE_EQ(normalize(histogram, sum(histogram), kScale, freq), Status::kInvalid);
+}
+
 TEST(rans_normalize_non_production_scale) {
     Histogram histogram{};
     histogram[0] = 5;

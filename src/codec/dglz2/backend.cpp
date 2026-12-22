@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <span>
 #include <vector>
 
@@ -47,6 +48,11 @@ constexpr std::size_t kStreamCount = 8;
 // and the decode LUTs). The caller keeps it for the whole call: every LIT frame
 // of one block shares the model.
 [[nodiscard]] bool expand_context(const ContextModel& model, LitModel& lit) {
+    if (model.ctx_bits > 3) {
+        // LitModel holds at most 2^3 contexts; the public seam could hand us
+        // more, so reject it before indexing (and before the shift below).
+        return false;
+    }
     lit = LitModel{};
     lit.ctx_bits = model.ctx_bits;
     lit.presence = model.presence;
@@ -157,6 +163,17 @@ public:
 
     [[nodiscard]] DecodeOutcome decode(const DecodeJob& job,
                                        std::span<std::byte> out) override {
+        try {
+            return decode_frames(job, out);
+        } catch (const std::bad_alloc&) {
+            // The seam reports failures as statuses, never as exceptions:
+            // read_frame and the LIT decoder allocate.
+            return {BackendError::kOk, Status::kOutOfMemory};
+        }
+    }
+
+    [[nodiscard]] DecodeOutcome decode_frames(const DecodeJob& job,
+                                              std::span<std::byte> out) {
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > rans::kMaxLanes || out.size() != job.total_raw) {
             return {BackendError::kOk, Status::kInvalid};
@@ -230,6 +247,17 @@ public:
 
     [[nodiscard]] EncodeOutcome encode(const EncodeJob& job,
                                        std::span<std::byte> payload_out) override {
+        try {
+            return encode_frames(job, payload_out);
+        } catch (const std::bad_alloc&) {
+            // The seam reports failures as statuses, never as exceptions:
+            // rans::encode and encode_lit allocate.
+            return {BackendError::kOk, Status::kOutOfMemory};
+        }
+    }
+
+    [[nodiscard]] EncodeOutcome encode_frames(const EncodeJob& job,
+                                              std::span<std::byte> payload_out) {
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > rans::kMaxLanes ||
             job.written.size() != job.frames.size()) {

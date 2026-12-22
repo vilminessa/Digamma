@@ -393,15 +393,15 @@ Status DecompressStream::push(std::span<const std::byte> data, std::size_t& cons
     if (status_ != Status::kOk) {
         return status_;
     }
-    if (codec_id_ == kStoreId) {
-        // STORE is not self-delimiting: its blocks go through push_block().
-        return Status::kUnsupported;
-    }
     if (finished_) {
         return Status::kInvalid;
     }
     if (have_pending_) {
         return Status::kOk;  // drain the block first
+    }
+    if (codec_id_ == kStoreId) {
+        // STORE is not self-delimiting: its blocks go through push_block().
+        return Status::kUnsupported;
     }
     std::size_t offset = 0;
     for (;;) {

@@ -100,8 +100,7 @@ inline constexpr std::size_t kRansTableBytes = 512;
 // `raw_symbol_bound` is the global raw-symbol budget of the block
 // (max_raw_symbols of the decoder), `frame_header` the fixed size of a rANS
 // frame header (4 + 8 * lanes) and `max_total_raw` the u32 offset limit of the
-// decode seam (DGLZ v1 checks it; the DGLZ2 decoder has no such check, so it
-// passes the u64 maximum).
+// decode seam, which both decoders enforce (DGLZ v1 and DGLZ2).
 [[nodiscard]] inline BlockPrefix scan_directory(std::span<const std::byte> data, std::size_t cursor,
                                                std::uint8_t stream_mask, std::size_t stream_count,
                                                std::uint32_t num_segments, std::uint32_t expected_size,
@@ -161,10 +160,10 @@ inline constexpr std::size_t kRansTableBytes = 512;
         }
     }
 
-    const std::uint64_t payload_size = static_cast<std::uint64_t>(cursor) + total_comp;
     if (total_comp > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(cursor)) {
         return failure(PrefixStatus::kInvalid);  // u64 overflow, unreachable in practice
     }
+    const std::uint64_t payload_size = static_cast<std::uint64_t>(cursor) + total_comp;
     if (data.size() < payload_size) {
         return need_more(payload_size);
     }
@@ -329,7 +328,7 @@ inline constexpr std::size_t kRansTableBytes = 512;
     return scan_directory(data, cursor, header.stream_mask, dglz2::kStreamCount, header.num_segments,
                           expected, kRawSymbolsPerByte * expected,
                           4 + 8 * static_cast<std::size_t>(params.lanes),
-                          std::numeric_limits<std::uint64_t>::max());
+                          std::numeric_limits<std::uint32_t>::max());
 }
 
 }  // namespace digamma::codec::detail::stream

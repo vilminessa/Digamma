@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "dglz2_test_support.hpp"
+#include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
 
@@ -20,6 +21,23 @@
 namespace {
 constexpr std::size_t kNeverFail = static_cast<std::size_t>(-1);
 std::size_t g_fail_threshold = kNeverFail;
+
+// Fails every allocation of at least `threshold` bytes while it lives and
+// restores the previous threshold on destruction (also when a REQUIRE throws).
+class FailWindow {
+public:
+    explicit FailWindow(std::size_t threshold) noexcept : previous_(g_fail_threshold) {
+        g_fail_threshold = threshold;
+    }
+    ~FailWindow() {
+        g_fail_threshold = previous_;
+    }
+    FailWindow(const FailWindow&) = delete;
+    FailWindow& operator=(const FailWindow&) = delete;
+
+private:
+    std::size_t previous_;
+};
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -58,6 +76,7 @@ namespace {
 using dglz2_test::compress_ok;
 using dglz2_test::Config;
 using dglz2_test::decompress;
+using dglz2_test::decompress_ok;
 using dglz2_test::layout_of;
 using dglz2_test::Layout;
 using dglz2_test::load_u16;
@@ -94,6 +113,26 @@ struct FrameSlot {
     std::size_t entry = 0;
     std::size_t offset = 0;
     std::uint32_t size = 0;
+};
+
+// A parse backend that returns a token sequence violating the block bounds:
+// accepting it would underflow the stream builder.
+class GarbageParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "garbage";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& /*job*/,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        tokens.push_back(digamma::codec::dglz2::Token::match(0, 0xFFFFFFFFu, 0, -1));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
 };
 
 FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
@@ -426,6 +465,18 @@ TEST(into_paths_are_direct_and_checked) {
     REQUIRE_EQ(decompress_into(payload, restored, params), Status::kTruncated);
 }
 
+TEST(error_parse_backend_tokens_are_validated) {
+    // A backend token sequence that is out of bounds is not trusted: the codec
+    // falls back to the CPU parser and the payload still round-trips.
+    const std::vector<std::byte> data = text_bytes(1000);
+    GarbageParseBackend backend;
+    const auto result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(result.status, Status::kOk);
+    const std::vector<std::byte> decoded =
+        decompress_ok(result.bytes, static_cast<std::uint32_t>(data.size()), params_of(Config{}));
+    REQUIRE(decoded == data);
+}
+
 TEST(out_of_memory_is_reported) {
     const std::vector<std::byte> data = sample();
     const std::vector<std::byte> payload = sample_payload();
@@ -436,13 +487,18 @@ TEST(out_of_memory_is_reported) {
     std::vector<std::byte> restored(size);
     std::size_t written = 0;
 
-    // 4 KiB: above the STL proxy/small-object blocks, below the codec buffers.
-    g_fail_threshold = 4096;
-    const Status compress_status = compress(data, Config{}).status;
-    const Status decompress_status = decompress(payload, size, params).status;
-    const Status compress_into_status = digamma::codec::dglz2::compress_into(data, compressed, written, Config{});
-    const Status decompress_into_status = digamma::codec::dglz2::decompress_into(payload, restored, params);
-    g_fail_threshold = kNeverFail;
+    Status compress_status = Status::kOk;
+    Status decompress_status = Status::kOk;
+    Status compress_into_status = Status::kOk;
+    Status decompress_into_status = Status::kOk;
+    {
+        // 4 KiB: above the STL proxy/small-object blocks, below the codec buffers.
+        const FailWindow window(4096);
+        compress_status = compress(data, Config{}).status;
+        decompress_status = decompress(payload, size, params).status;
+        compress_into_status = digamma::codec::dglz2::compress_into(data, compressed, written, Config{});
+        decompress_into_status = digamma::codec::dglz2::decompress_into(payload, restored, params);
+    }
 
     REQUIRE_EQ(compress_status, Status::kOutOfMemory);
     REQUIRE_EQ(decompress_status, Status::kOutOfMemory);

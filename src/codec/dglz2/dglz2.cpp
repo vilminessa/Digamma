@@ -85,6 +85,14 @@ struct SegmentEntry {
     }
 }
 
+// One CPU reference backend per thread, reused across blocks: its LUTs and
+// scratch buffers keep their capacity instead of being rebuilt for every
+// block. The backend resets its per-call state itself.
+[[nodiscard]] Backend& cpu_entropy_backend() {
+    static thread_local const std::unique_ptr<Backend> backend = make_cpu_entropy_backend();
+    return *backend;
+}
+
 // Runs the optional accelerated backend for one decode job; a backend that
 // declines or fails is replaced by the CPU reference, which is also the
 // default. Data errors are never retried on the CPU.
@@ -103,8 +111,7 @@ struct SegmentEntry {
             return outcome;
         }
     }
-    const std::unique_ptr<Backend> cpu = make_cpu_entropy_backend();
-    const DecodeOutcome outcome = cpu->decode(job, out);
+    const DecodeOutcome outcome = cpu_entropy_backend().decode(job, out);
     if (outcome.error != BackendError::kOk) {
         return DecodeOutcome{BackendError::kOk, Status::kInvalid};
     }
@@ -125,8 +132,7 @@ struct SegmentEntry {
             return outcome;
         }
     }
-    const std::unique_ptr<Backend> cpu = make_cpu_entropy_backend();
-    const EncodeOutcome outcome = cpu->encode(job, payload_out);
+    const EncodeOutcome outcome = cpu_entropy_backend().encode(job, payload_out);
     if (outcome.error != BackendError::kOk) {
         return EncodeOutcome{BackendError::kOk, Status::kInvalid};
     }
@@ -939,13 +945,48 @@ struct PackScratch {
     return Status::kOk;
 }
 
+// Cheap trust check of a backend-produced token sequence: positions are
+// monotone and gapless, the tokens cover the block exactly, every token stays
+// in bounds and every match is representable. The CPU parser guarantees all of
+// it; a backend is untrusted, and a garbage sequence would underflow stats_of
+// or index past the streams in build_streams.
+[[nodiscard]] bool tokens_are_consistent(const std::vector<Token>& tokens, std::uint32_t size,
+                                        std::uint8_t segment_shift) noexcept {
+    const std::uint32_t segments = num_segments(size, segment_shift);
+    std::uint64_t cursor = 0;
+    for (const Token& token : tokens) {
+        if (token.position != cursor) {
+            return false;  // monotone and gapless
+        }
+        const std::uint64_t end = static_cast<std::uint64_t>(token.position) + token.length;
+        if (end > size) {
+            return false;
+        }
+        if (token.length != 0 && segment_of(token.position, segment_shift) >= segments) {
+            return false;
+        }
+        if (token.kind == Token::Kind::kMatch) {
+            if (token.length < lz::kMinMatchEnc || token.distance == 0 ||
+                token.distance > token.position || token.rep_index < -1 ||
+                token.rep_index >= static_cast<std::int8_t>(kRepCount)) {
+                return false;
+            }
+        } else if (token.kind != Token::Kind::kLiteralRun) {
+            return false;
+        }
+        cursor = end;
+    }
+    return cursor == size;
+}
+
 // Runs the optional accelerated parse backend for one block; a backend that
-// declines or fails is replaced by the CPU parser, which is also the default.
-// The parse itself has no data errors on an already validated block, so any
-// non-ok outcome simply falls back.
+// declines, fails or returns an inconsistent token sequence is replaced by the
+// CPU parser, which is also the default. The parse itself has no data errors on
+// an already validated block, so any non-ok outcome simply falls back.
 [[nodiscard]] std::vector<Token> parse_with_backend(ParseBackend* parse_backend,
                                                     std::span<const std::byte> data,
-                                                    const ParseOptions& options) {
+                                                    const ParseOptions& options,
+                                                    std::uint8_t segment_shift) {
     if (parse_backend != nullptr) {
         ParseJob job;
         job.data = data;
@@ -960,8 +1001,9 @@ struct PackScratch {
             outcome = ParseOutcome{BackendError::kDeviceError, Status::kOk};
         }
         if (outcome.error == BackendError::kOk && ok(outcome.status) &&
-            (!tokens.empty() || data.empty())) {
-            // An empty sequence for non-empty data cannot be a real parse: a
+            (!tokens.empty() || data.empty()) &&
+            tokens_are_consistent(tokens, static_cast<std::uint32_t>(data.size()), segment_shift)) {
+            // An empty or inconsistent sequence cannot be a real parse: a
             // buggy backend falls back instead of producing a corrupt payload.
             return tokens;
         }
@@ -986,7 +1028,8 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
     }
 
     const ParseOptions parse_options = parse_options_for(config);
-    const std::vector<Token> tokens = parse_with_backend(parse_backend, data, parse_options);
+    const std::vector<Token> tokens =
+        parse_with_backend(parse_backend, data, parse_options, config.segment_shift);
     const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
 
     BlockHeader base;
@@ -1350,8 +1393,10 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             if (frame.raw_size != entry.raw_size) {
                 return Status::kCorrupt;
             }
-            if (total_raw > std::numeric_limits<std::uint32_t>::max()) {
-                return Status::kInvalid;  // the seam addresses the arena with u32
+            if (entry.raw_size > std::numeric_limits<std::uint32_t>::max() - total_raw) {
+                // The seam addresses the arena as out_offset + i with u32
+                // fields: the frame must fit before its offset is assigned.
+                return Status::kInvalid;
             }
 
             DecodeFrameJob job;

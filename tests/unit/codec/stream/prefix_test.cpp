@@ -267,6 +267,10 @@ TEST(prefix_never_reads_past_the_end) {
     // Arbitrary prefixes of an arbitrary byte soup: the scanner may reject
     // them, but it must never ask for less than it has already seen (which
     // would make a stream loop forever) and must stay inside the span.
+    //
+    // Note: in a normal build only the needed_total <= cut property is
+    // observable; the span bound itself is only enforced by an ASan build
+    // (which reports a real overread as a container overflow).
     const std::vector<std::byte> soup = random_bytes(300, 5);
     for (std::size_t cut = 0; cut <= soup.size(); ++cut) {
         const std::span<const std::byte> prefix(soup.data(), cut);

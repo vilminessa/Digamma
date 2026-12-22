@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/detail/dglz2/streams.hpp"
 #include "stream_test_support.hpp"
 
 namespace {
@@ -384,6 +385,39 @@ TEST(batch_store_edge_cases) {
         REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kOk);
         REQUIRE_EQ(run.results[0].written, std::size_t{0});
     }
+}
+
+TEST(batch_forced_rep_and_lit_ctx) {
+    // A block whose payload was produced with both optional features forced on
+    // (adaptive = false): the per-block params must describe it and the batch
+    // decoder must honour REP and LIT contexts.
+    const std::vector<std::byte> data = mixed_bytes(1000, 1000);
+    dglz2::Config config;
+    config.adaptive = false;
+    config.rep = true;
+    config.lit_ctx_bits = 3;
+    dglz2::Result compressed = dglz2::compress(data, config);
+    REQUIRE_EQ(compressed.status, Status::kOk);
+
+    BatchCase block;
+    block.codec_id = kCodecDglz2;
+    block.expected = data;
+    block.payload = std::move(compressed.bytes);
+    REQUIRE_EQ(dglz2::encode_params(dglz2::params_of(config), block.params), Status::kOk);
+
+    // The forced features really are in the payload header.
+    const auto header = dglz2::decode_block_header(block.payload);
+    REQUIRE(header.has_value());
+    REQUIRE((header->flags & dglz2::kHdrFlagRep) != 0);
+    REQUIRE((header->flags & dglz2::kHdrFlagLitCtx) != 0);
+
+    BatchRun run;
+    run.cases.push_back(std::move(block));
+    run.build();
+    BatchDecoder decoder;
+    REQUIRE_EQ(decoder.decode(run.blocks, run.outputs, run.results), Status::kOk);
+    REQUIRE_EQ(run.results[0].status, Status::kOk);
+    REQUIRE(run.buffers[0] == data);
 }
 
 TEST(batch_free_function) {

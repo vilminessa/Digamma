@@ -35,7 +35,10 @@ struct ContextModel {
 // One entropy-coded slice of one (stream, segment).
 struct DecodeFrameJob {
     std::uint32_t table_index = 0;          // plain streams: index into DecodeJob::tables
-    const ContextModel* context = nullptr;  // LIT with contexts: overrides table_index
+    // LIT with contexts: overrides table_index. Every LIT frame of one job
+    // must share the same ContextModel; the codec builds exactly one per block
+    // and a backend may expand it once and reuse it for the whole job.
+    const ContextModel* context = nullptr;
     std::uint32_t raw_size = 0;
     std::uint32_t out_offset = 0;           // first output byte inside the job buffer
     std::span<const std::byte> frame;       // serialised frame
@@ -53,6 +56,8 @@ struct DecodeJob {
 // | lane regions.
 struct EncodeFrameJob {
     std::uint32_t table_index = 0;
+    // LIT with contexts: as in DecodeFrameJob, every LIT frame of one job
+    // shares this ContextModel.
     const ContextModel* context = nullptr;
     std::span<const std::byte> symbols;
     std::uint32_t out_offset = 0;
