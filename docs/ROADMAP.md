@@ -33,8 +33,7 @@ Changes that improve the encoder without changing what a DGLZ2 decoder reads:
 - cost-aware / REP-aware parse: an estimated +1.5-3% on text;
 - parameter sweep for small blocks: `lanes = 4` (structural gain - frames are
   24.5%, lanes 14.5% and the directory 3.8% of the payload); `segment_shift = 0`
-  is already the default and the sweep confirms it is never worse;
-- sparse table serialisation (needs params v3, so it lands with track 2).
+  is already the default and the sweep confirms it is never worse.
 
 Gate: the MDE protocol below, per-corpus non-regression, and no more than 0.1%
 worse than DGLZ1 `max`.
@@ -42,13 +41,22 @@ worse than DGLZ1 `max`.
 ### 2. Params v3 under `0x11`
 
 A new parameter-block version keeps the codec id and the payload family but
-changes the models:
+changes the models. Params v3 is accepted (the same 24 bytes, a
+`SPARSE_TABLES` flag; v2 blocks stay readable):
 
-- order-1 literal contexts on `cum + coarse`;
+- sparse frequency tables: **implemented** - a 32-byte presence bitmap plus
+  2 bytes per present symbol, with one block-wide decision. Measured dense ->
+  sparse payload sizes on the ratio set: `text_256k` 3566 -> 758, `json_256k`
+  3740 -> 1050, `prose_256k` 6460 -> 4028, `prose_1m` 9785 -> 7067,
+  `mixed_200k` 103565 -> 101221, `rep_records` 4726 -> 1528, `random_64k`
+  66702 -> 66262, `text.txt` 4657 -> 2301 bytes; no corpus got worse. The
+  writer default is still dense (`Config::sparse_tables = false`) until the
+  gates approve the switch;
+- order-1 literal contexts on `cum + coarse`: **next step** - reserved in v3
+  (`lit_ctx_bits` 4..8, currently `kUnsupported`);
 - `lenState` distance models;
 - REP/new separation;
-- per-segment LIT;
-- entropy-coded tables (512 B -> about `2 * K`, `K` = symbols present).
+- per-segment LIT.
 
 ### 3. New entropy layer (`0x13`)
 
@@ -86,10 +94,11 @@ bitwise max mode under a separate id.
 0. Baseline first: the R11 benchmark on the Chorolith corpus (zstd-3 baseline,
    16 KiB-2 MiB blocks), registration of the media wrapper `0x12` in the
    container, and DGLZ2 as the write default once the gates pass.
-1. Ratio quick wins: the encoder-only items of track 1 plus sparse tables.
+1. Ratio quick wins: the encoder-only items of track 1 (sparse tables already
+   landed with params v3).
 2. Speed: the parallel block pipeline; then the GPU LIT, M4b and decision
    kernel work.
-3. Params v3 entropy models (track 2).
+3. Params v3 entropy models (track 2), starting with order-1 contexts.
 4. Decide on `0x13` by the measured gap to LZMA2.
 5. Filters and media recipes; HIP extension points last.
 

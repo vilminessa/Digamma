@@ -59,7 +59,7 @@ metadata needed to decode it. For every block keep:
 | --- | --- | --- |
 | codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` media wrapper (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`); `0x12` is not in the umbrella dispatcher or the `.v6` registry yet |
 | uncompressed size | `std::uint32_t` | required by the block entry points, `push_block` and the batch decoder (the streaming `push` takes it from the payload prefix) |
-| codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 v2 block), serialised with `encode_params` |
+| codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 parameter block), serialised with `encode_params` |
 
 The 24-byte parameter block is **not** inside the payload. It belongs in your
 container's codec table (in `.v6` that is the codec table inside the TOC chunk;
@@ -121,12 +121,18 @@ in-place reconstruction.
 
 `Config` holds the tuning knobs (`max` preset, `lanes`, `segment_shift`,
 `max_window`, `max_block_size`, and for DGLZ2 `rep`, `lit_ctx_bits`,
-`adaptive`). `validate()` checks them; the entry points return `kInvalid` for
-an invalid configuration.
+`adaptive`, `parse_mode`, `optimal_window`, `sparse_tables`). `validate()`
+checks them; the entry points return `kInvalid` for an invalid configuration.
 
 `dglz2::params_of(config)` produces the parameter block that describes how to
 decode blocks written with that configuration; `dglz::encode_params` /
 `decode_params` and the `dglz2` equivalents serialise and validate it.
+
+DGLZ2 parameter blocks exist in versions 2 and 3: both are 24 bytes and both
+decode, v3 adds the `SPARSE_TABLES` flag (and reserves wider `lit_ctx_bits`).
+The encoder writes version 3, but the sparse frequency-table layout is opt-in
+(`Config::sparse_tables`, off by default), so a default payload keeps dense
+tables.
 
 `digamma/version.hpp` is installed with the package and provides
 `DIGAMMA_VERSION_STRING`, `DIGAMMA_VERSION_MAJOR/MINOR/PATCH` and

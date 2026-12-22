@@ -29,7 +29,7 @@ defines the container and how codec payloads are framed.
 Terminology: **v1** in this document is revision 1 of the `.v6` container
 family (`format_version = 6`). It is independent of codec versions: DGLZ
 (`0x10`) is codec version 1 with parameter block version 1, DGLZ2 (`0x11`) is
-codec version 2 with parameter block version 2 (§11).
+codec version 2 with parameter block versions 2 and 3 (§11).
 
 ---
 
@@ -679,7 +679,7 @@ treat it as opaque text and must accept unknown values (for example a future
 | `0x00`       | `STORE` — payload as-is. For a block `compressed_size == uncompressed_size` and `BLKF_COMPRESSED = 0`; for a chunk `CHF_COMPRESSED = 0`. |
 | `0x01..0x0F` | reserved for CPU codecs |
 | `0x10`       | `DGLZ` — LZ + rANS v1, see `docs/DGLZ.md`; parameters come from the TOC codec table (§8.3) |
-| `0x11`       | `DGLZ2` — second-generation codec (REP distances, LIT contexts, adaptive feature selection), params v2, see `docs/DGLZ2.md`; the TOC codec table entry is mandatory |
+| `0x11`       | `DGLZ2` — second-generation codec (REP distances, LIT contexts, adaptive feature selection), params v2/v3 (the same 24-byte block), see `docs/DGLZ2.md`; the TOC codec table entry is mandatory |
 | `0x12..0x1F` | reserved for CPU codecs |
 | `0x20..0x2F` | GPU codecs |
 | `0x30..0x3F` | experimental |

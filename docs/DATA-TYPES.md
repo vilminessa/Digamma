@@ -84,8 +84,10 @@ ratio/speed report uses its own deterministic corpora (`prose_1m`, `prose_4m`,
 ### 3.1 Small blocks
 
 DGLZ framing is per block, not per file (from spec, DGLZ.md §11): a 16-byte
-header, one 512-byte frequency table per non-empty stream (in DGLZ2 also per LIT
-context), an 8-byte catalog entry per (stream, segment), and a frame header of
+header, one frequency table per non-empty stream (in DGLZ2 also per LIT
+context) - 512 bytes in dense form, or a 32-byte bitmap plus 2 bytes per
+present symbol in the sparse form of DGLZ2 params v3 - an 8-byte catalog entry
+per (stream, segment), and a frame header of
 `4 + 8 x lanes` bytes (68 with the default 8 lanes) per non-empty
 (stream, segment). Concretely: a 1-byte block produces a 1192-byte DGLZ payload
 (from spec; the `single_byte` test matches it), and a 4 MiB block with all six
@@ -103,7 +105,8 @@ encoded twice - once with all requested features, once without - and the
 strictly smaller payload wins (a tie prefers fewer features). Larger blocks do
 not guess: the encoder estimates the payload size of every allowed REP × LIT_CTX
 combination from the token histograms (Shannon entropy per stream, per context
-for LIT, plus the framing cost it always pays - 512 bytes per present table, an
+for LIT, plus the framing cost it always pays - the table cost (512 bytes dense,
+or a 32-byte bitmap plus 2 bytes per present symbol when sparse is allowed), an
 8-byte directory record for every (present stream, segment) pair (empty
 segments included), a `4 + 8·lanes` frame header only for a non-empty pair,
 and the LIT bitmap). The estimate replaces the heuristic
@@ -112,7 +115,8 @@ the heuristic decides: REP only when every match is a repeat, or when there are
 at least 256 repeat matches and they are at least half of all matches; LIT
 contexts only when `N >= 1 MiB`, there are at least 64 KiB of literals and the
 number of present contexts `C` is `2 <= C <= 6` (one context is equivalent to no
-contexts, and above six the 512-byte-per-context tables do not amortize). The
+contexts, and above six the per-context tables (512 B each in dense form) do
+not amortize). The
 chosen combination is packed exactly once
 (`src/codec/dglz2/dglz2.cpp`, `docs/DGLZ2.md` §10.1).
 
