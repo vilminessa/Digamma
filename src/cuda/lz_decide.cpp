@@ -57,18 +57,29 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
     }
 
     // Match finder stage: the chain match of every position does not depend on
-    // the parse decisions, so it is computed once per block up front.
+    // the parse decisions, so it is computed once per block up front. Cost-aware
+    // blocks keep the chains themselves (the priced kernel walks them) and skip
+    // the chain-match stage, which the priced pass rebuilds anyway.
     std::vector<std::vector<PositionMatch>> matches(block_count);
+    std::vector<MatchFinderTables> tables(block_count);
     for (std::size_t index = 0; index < block_count; ++index) {
         const ParseBlock& block = blocks[index];
+        const bool cost_aware = block.params.search_all_reps != 0;
         double chain_ms = 0.0;
         double find_ms = 0.0;
-        auto tables = build_match_finder(block.data, block.params.hash_bits, stream,
-                                         timing != nullptr ? &chain_ms : nullptr);
-        if (!tables) {
-            return tables.error();
+        auto built = build_match_finder(block.data, block.params.hash_bits, stream,
+                                        timing != nullptr ? &chain_ms : nullptr);
+        if (!built) {
+            return built.error();
         }
-        auto found = find_best_all(block.data, tables.value(), block.params.max_chain,
+        tables[index] = std::move(built).value();
+        if (timing != nullptr) {
+            timing->chains_ms += chain_ms;
+        }
+        if (cost_aware) {
+            continue;
+        }
+        auto found = find_best_all(block.data, tables[index], block.params.max_chain,
                                    block.params.nice_len, block.params.max_window,
                                    block.params.max_match, stream,
                                    timing != nullptr ? &find_ms : nullptr);
@@ -77,18 +88,20 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         }
         matches[index] = std::move(found).value();
         if (timing != nullptr) {
-            timing->chains_ms += chain_ms;
             timing->find_best_ms += find_ms;
         }
     }
 
-    // --- Staging layout: data | chains | tokens | counts | errors | blocks ---
+    // --- Staging layout: data | chains | prevs | tokens | counts | errors |
+    //     plain blocks | priced blocks ---
     std::vector<std::size_t> data_offsets(block_count);
     std::vector<std::size_t> chain_offsets(block_count);
+    std::vector<std::size_t> prev_offsets(block_count);
     std::vector<std::size_t> token_offsets(block_count);
     std::vector<std::uint32_t> token_capacities(block_count);
     std::size_t data_bytes = 0;
     std::size_t chain_bytes = 0;
+    std::size_t prev_bytes = 0;
     std::size_t token_bytes = 0;
     for (std::size_t index = 0; index < block_count; ++index) {
         const ParseBlock& block = blocks[index];
@@ -97,6 +110,10 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         data_bytes += align_up(size);
         chain_offsets[index] = chain_bytes;
         chain_bytes += align_up(size * sizeof(detail::LzChainMatch));
+        if (block.params.search_all_reps != 0) {
+            prev_offsets[index] = prev_bytes;
+            prev_bytes += align_up(size * sizeof(std::uint32_t));
+        }
         token_capacities[index] = static_cast<std::uint32_t>(size + 2);
         token_offsets[index] = token_bytes;
         token_bytes += align_up(static_cast<std::size_t>(token_capacities[index]) *
@@ -104,12 +121,17 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
     }
     const std::size_t data_region = 0;
     const std::size_t chain_region = data_region + align_up(data_bytes);
-    const std::size_t token_region = chain_region + align_up(chain_bytes);
+    const std::size_t prev_region = chain_region + align_up(chain_bytes);
+    const std::size_t token_region = prev_region + align_up(prev_bytes);
     const std::size_t counts_region = token_region + align_up(token_bytes);
     const std::size_t errors_region = counts_region + align_up(block_count * sizeof(std::uint32_t));
+    // One full array worth of room for each descriptor list (the split is only
+    // known after the upload loop).
     const std::size_t blocks_region = errors_region + align_up(block_count * sizeof(std::uint32_t));
-    const std::size_t total_bytes =
+    const std::size_t priced_blocks_region =
         blocks_region + align_up(block_count * sizeof(detail::LzDecideBlock));
+    const std::size_t total_bytes =
+        priced_blocks_region + align_up(block_count * sizeof(detail::LzDecideBlock));
 
     core::Result<DeviceBuffer, core::ResourceError> scratch = DeviceBuffer::allocate(total_bytes);
     if (!scratch) {
@@ -132,9 +154,12 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         return copied ? core::ResourceError::kOk : copied.error();
     };
 
-    std::vector<detail::LzDecideBlock> host_blocks(block_count);
+    std::vector<detail::LzDecideBlock> host_blocks;
+    std::vector<detail::LzDecideBlock> host_priced_blocks;
+    host_blocks.reserve(block_count);
     for (std::size_t index = 0; index < block_count; ++index) {
         const ParseBlock& block = blocks[index];
+        const bool cost_aware = block.params.search_all_reps != 0;
         if (const core::ResourceError error =
                 upload(base + data_region + data_offsets[index], block.data.data(),
                        block.data.size());
@@ -147,12 +172,23 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
             error != core::ResourceError::kOk) {
             return error;
         }
+        if (cost_aware) {
+            if (const core::ResourceError error =
+                    upload(base + prev_region + prev_offsets[index], tables[index].prev.data(),
+                           tables[index].prev.size() * sizeof(std::uint32_t));
+                error != core::ResourceError::kOk) {
+                return error;
+            }
+        }
 
-        detail::LzDecideBlock& descriptor = host_blocks[index];
+        detail::LzDecideBlock descriptor;
         descriptor.data = base + data_region + data_offsets[index];
         descriptor.size = static_cast<std::uint32_t>(block.data.size());
         descriptor.chain = reinterpret_cast<const detail::LzChainMatch*>(
             base + chain_region + chain_offsets[index]);
+        descriptor.prev = reinterpret_cast<const std::uint32_t*>(
+            base + prev_region + prev_offsets[index]);
+        descriptor.max_chain = block.params.max_chain;
         descriptor.nice_len = block.params.nice_len;
         descriptor.lazy = block.params.lazy;
         descriptor.max_window = block.params.max_window;
@@ -164,6 +200,11 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         descriptor.token_capacity = token_capacities[index];
         descriptor.token_count = counts + index;
         descriptor.error = errors + index;
+        if (cost_aware) {
+            host_priced_blocks.push_back(descriptor);
+        } else {
+            host_blocks.push_back(descriptor);
+        }
     }
     if (const cudaError_t status =
             cudaMemsetAsync(counts, 0, block_count * sizeof(std::uint32_t), stream.handle());
@@ -175,17 +216,31 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         status != cudaSuccess) {
         return detail::to_resource_error(status);
     }
-    if (const core::ResourceError error =
-            upload(descriptors, host_blocks.data(),
-                   host_blocks.size() * sizeof(detail::LzDecideBlock));
-        error != core::ResourceError::kOk) {
-        return error;
+    if (!host_blocks.empty()) {
+        if (const core::ResourceError error = upload(
+                descriptors, host_blocks.data(),
+                host_blocks.size() * sizeof(detail::LzDecideBlock));
+            error != core::ResourceError::kOk) {
+            return error;
+        }
+    }
+    auto* const priced_descriptors =
+        reinterpret_cast<detail::LzDecideBlock*>(base + priced_blocks_region);
+    if (!host_priced_blocks.empty()) {
+        if (const core::ResourceError error = upload(
+                priced_descriptors, host_priced_blocks.data(),
+                host_priced_blocks.size() * sizeof(detail::LzDecideBlock));
+            error != core::ResourceError::kOk) {
+            return error;
+        }
     }
 
     // --- Launch ------------------------------------------------------------
     detail::LzDecideLaunchArgs args;
-    args.blocks = descriptors;
-    args.block_count = static_cast<std::uint32_t>(block_count);
+    args.blocks = host_blocks.empty() ? nullptr : descriptors;
+    args.block_count = static_cast<std::uint32_t>(host_blocks.size());
+    args.priced_blocks = host_priced_blocks.empty() ? nullptr : priced_descriptors;
+    args.priced_block_count = static_cast<std::uint32_t>(host_priced_blocks.size());
     args.stream = stream.handle();
 
     cudaEvent_t start = nullptr;

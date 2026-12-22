@@ -57,17 +57,6 @@ std::vector<ParseOptions> option_matrix() {
     return out;
 }
 
-// CostMode::kAuto (the default) turns the priced second pass on together with
-// search_all_reps. The decision kernel only receives the single best chain
-// match per position, not the Pareto front the priced pass ranks, so those
-// cases are skipped here; unit.cuda.dglz2_parse (the oracle kernel) covers
-// them. They stay red in this kernel until the chain stage exposes the front.
-bool cost_aware(const ParseOptions& options) {
-    return options.cost_mode == digamma::codec::dglz2::CostMode::kOn ||
-           (options.cost_mode == digamma::codec::dglz2::CostMode::kAuto &&
-            options.search_all_reps);
-}
-
 // The oracle's sizes, capped at 64 KiB: the naive match comparisons of the
 // match finder make larger periodic corpora quadratic, the same reason the
 // find_best parity test uses this cap.
@@ -185,15 +174,10 @@ TEST(cuda_dglz2_decide_matches_cpu) {
     }
 
     std::uint64_t cases = 0;
-    std::uint64_t skipped = 0;
     for (const dglz2_test::Corpus& corpus : dglz2_test::corpora()) {
         for (const std::size_t size : sizes_for(corpus.data.size())) {
             const std::span<const std::byte> data(corpus.data.data(), size);
             for (const ParseOptions& options : option_matrix()) {
-                if (cost_aware(options)) {
-                    ++skipped;
-                    continue;  // no Pareto front in the decision kernel, see above
-                }
                 const std::vector<Token> expected = digamma::codec::dglz2::parse(data, options);
                 const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
                 auto actual = digamma::cuda::lz_decide_blocks(
@@ -210,9 +194,8 @@ TEST(cuda_dglz2_decide_matches_cpu) {
             }
         }
     }
-    std::printf("[ INFO ] DGLZ2 decision parity: %llu case(s), %llu skipped "
-                "(cost-aware: the kernel has no Pareto front)\n",
-                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(skipped));
+    std::printf("[ INFO ] DGLZ2 decision parity: %llu case(s)\n",
+                static_cast<unsigned long long>(cases));
 }
 
 TEST(cuda_dglz2_decide_adversarial) {
@@ -233,10 +216,7 @@ TEST(cuda_dglz2_decide_adversarial) {
         options_list.push_back(options);
         options.match_finder = kMaxParams;
         options.rep = true;
-        // search_all_reps stays false: with CostMode::kAuto it also turns the
-        // priced pass on, which the decision kernel cannot reproduce (no
-        // Pareto front); the oracle test covers cost-aware adversarial data.
-        options.search_all_reps = false;
+        options.search_all_reps = true;
         options_list.push_back(options);
     }
 
@@ -277,9 +257,7 @@ TEST(cuda_dglz2_decide_batches_blocks) {
         ParseOptions item;
         item.match_finder = index % 2 == 0 ? kFastParams : kMaxParams;
         item.rep = index % 3 != 0;
-        // No cost-aware blocks in a batch test: the priced pass needs the
-        // Pareto front, which the decision kernel does not receive.
-        item.search_all_reps = false;
+        item.search_all_reps = index % 2 == 1;
         item.max_window = index % 2 == 0 ? (64u << 10) : (1u << 24);
         options.push_back(item);
     }
@@ -333,20 +311,15 @@ TEST(cuda_dglz2_parse_backend_payloads_match_cpu) {
     }
 
     std::uint64_t cases = 0;
-    std::uint64_t skipped = 0;
     for (const dglz2_test::Corpus& corpus : dglz2_test::corpora()) {
         if (corpus.data.size() > (256u << 10)) {
             continue;  // the 4 MiB corpus is for throughput, not for every config
         }
         for (const Config& config : configs) {
-            if (config.max) {
-                // max sets search_all_reps, i.e. the cost-aware priced pass,
-                // which the decision kernel cannot reproduce without the
-                // Pareto front. The payload would differ from the CPU one, so
-                // the case is skipped instead of asserted.
-                ++skipped;
-                continue;
-            }
+            // The max configs are cost-aware: the CUDA parse backend declines
+            // them (see lz_decide.cu), so the codec parses on the CPU and the
+            // payload must still be the CPU one - that is exactly what this
+            // comparison proves, backend or no backend.
             const auto cpu = digamma::codec::dglz2::compress(corpus.data, config);
             REQUIRE_EQ(cpu.status, Status::kOk);
             const auto gpu = digamma::codec::dglz2::compress(corpus.data, config, nullptr,
@@ -361,9 +334,14 @@ TEST(cuda_dglz2_parse_backend_payloads_match_cpu) {
     const digamma::codec::dglz2::ParseMetrics metrics = parse_backend->take_metrics();
     REQUIRE(metrics.calls > 0);
     REQUIRE(metrics.accelerated_calls > 0);
-    std::printf("[ INFO ] DGLZ2 parse backend payload parity: %llu case(s), %llu skipped "
-                "(max: cost-aware)\n",
-                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(skipped));
+    // At least the cost-aware max jobs were declined and fell back to the CPU
+    // parser, so the backend cannot have accelerated every call.
+    REQUIRE(metrics.calls > metrics.accelerated_calls);
+    std::printf("[ INFO ] DGLZ2 parse backend payload parity: %llu case(s), %llu call(s), "
+                "%llu accelerated\n",
+                static_cast<unsigned long long>(cases),
+                static_cast<unsigned long long>(metrics.calls),
+                static_cast<unsigned long long>(metrics.accelerated_calls));
 }
 
 TEST(cuda_dglz2_parse_backend_zero_budget_falls_back) {

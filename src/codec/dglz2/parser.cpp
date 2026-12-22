@@ -2,10 +2,11 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+
+#include "digamma/codec/detail/dglz2/price_model.hpp"
 
 namespace digamma::codec::dglz2 {
 namespace {
@@ -36,261 +37,40 @@ private:
     std::array<std::uint32_t, 4> values_{1, 1, 1, 1};
 };
 
-struct Candidate {
-    std::uint32_t length = 0;
-    std::uint32_t distance = 0;
-    int rep_index = -1;
-    // Cost-aware fields, 1/16 bit units: the price of the match itself and
-    // the gain over coding the same span as literals.
-    std::uint32_t price = 0;
-    std::int64_t gain = 0;
-};
+// The price model (candidate ranking, price tables, token-stream loops) is
+// shared with the CUDA kernels:
+// include/digamma/codec/detail/dglz2/price_model.hpp.
+using Candidate = price::Candidate;
+using PriceModel = price::Model;
+using price::better_by_length;
+using price::better_by_price;
 
-// A repeated distance is cheaper than a new one: it spends one REP symbol
-// instead of three D bytes plus the REP code. So a rep match of equal length
-// beats a chain match, and rep0 - the cheapest code, with no move-to-front
-// shuffle - is worth one byte of length against a chain match. No price
-// table is involved, only these fixed orderings.
-bool better_by_length(const Candidate& candidate, const Candidate& current) {
-    if (candidate.length != current.length) {
-        if (candidate.rep_index == 0 && current.rep_index < 0 && candidate.length + 1 == current.length) {
-            return true;
-        }
-        return candidate.length > current.length;
-    }
-    return candidate.rep_index >= 0 && current.rep_index < 0;
-}
-
-// Deterministic price order: more gain first, then the longer match, then the
-// cheaper REP rank (rep0..rep3 before a new distance), then the smaller
-// distance.
-bool better_by_price(const Candidate& candidate, const Candidate& current) noexcept {
-    if (candidate.gain != current.gain) {
-        return candidate.gain > current.gain;
-    }
-    if (candidate.length != current.length) {
-        return candidate.length > current.length;
-    }
-    const auto rank = [](int rep_index) noexcept {
-        return rep_index >= 0 ? static_cast<std::uint32_t>(rep_index) : 4u;
-    };
-    if (rank(candidate.rep_index) != rank(current.rep_index)) {
-        return rank(candidate.rep_index) < rank(current.rep_index);
-    }
-    return candidate.distance < current.distance;
-}
+static_assert(price::kMinMatch == lz::kMinMatch, "the shared price model takes the LZ minimum");
 
 // --- price model ------------------------------------------------------------
 //
 // Prices are 16 * -log2(p) in 1/16 bit units, derived from the symbol
 // histograms of the first parse pass: exactly the histograms the codec's rANS
-// tables are normalised from (scale 4096 = 12 bits).
+// tables are normalised from (scale 4096 = 12 bits). The arithmetic is shared
+// with the CUDA kernels (price_model.hpp); only the token-vector wrappers stay
+// here.
 
-constexpr std::size_t kPriceContexts = 8;  // 2^3 LIT contexts
-constexpr std::uint32_t kPriceScaleBits = 12;
-constexpr std::uint32_t kPriceScale = 1u << kPriceScaleBits;
-
-// 16 * log2(1 + i/16) for i = 0..16, rounded and monotone.
-constexpr std::array<std::uint32_t, 17> kLog2Fraction{
-    0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 16};
-
-// 16 * log2(value), value >= 1, truncated to 1/16 bit: the integer part from
-// the bit width, the fraction from linear interpolation of kLog2Fraction.
-[[nodiscard]] constexpr std::uint32_t log2_fixed16(std::uint32_t value) noexcept {
-    const std::uint32_t msb = static_cast<std::uint32_t>(std::bit_width(value)) - 1;
-    std::uint32_t fraction = 0;
-    if (msb > 0) {
-        const std::uint32_t remainder = value - (1u << msb);
-        const std::uint32_t shifted = remainder << 4;
-        const std::uint32_t index = shifted >> msb;
-        const std::uint32_t rest = shifted & ((1u << msb) - 1);
-        fraction = kLog2Fraction[index];
-        fraction += ((kLog2Fraction[index + 1] - kLog2Fraction[index]) * rest) >> msb;
-    }
-    return (msb << 4) + fraction;
-}
-
-[[nodiscard]] constexpr std::uint32_t symbol_price(std::uint32_t frequency) noexcept {
-    return (kPriceScaleBits << 4) - log2_fixed16(frequency);
-}
-
-// Turns one histogram into a price per symbol. Absent symbols get the price of
-// frequency 1 (the most expensive real symbol): they may still appear in the
-// second pass, whose tables are rebuilt from its own tokens anyway.
-template <std::size_t N>
-void fill_prices(const std::array<std::uint64_t, N>& histogram,
-                 std::array<std::uint32_t, N>& prices) noexcept {
-    std::uint64_t total = 0;
-    for (const std::uint64_t count : histogram) {
-        total += count;
-    }
-    for (std::size_t symbol = 0; symbol < N; ++symbol) {
-        std::uint64_t frequency = 0;
-        if (histogram[symbol] != 0 && total != 0) {
-            frequency = histogram[symbol] * kPriceScale / total;
-            if (frequency == 0) {
-                frequency = 1;
-            }
-            if (frequency > kPriceScale) {
-                frequency = kPriceScale;
-            }
-        }
-        prices[symbol] = symbol_price(static_cast<std::uint32_t>(frequency == 0 ? 1 : frequency));
-    }
-}
-
-// Mirrors the LL/ML value coding: one byte below 255, else 0xFF plus the
-// canonical LEB128 of (value - 255).
-void append_value_histogram(std::array<std::uint64_t, 256>& histogram,
-                            std::uint32_t value) noexcept {
-    if (value < 255) {
-        ++histogram[value];
-        return;
-    }
-    ++histogram[255];
-    std::uint32_t rest = value - 255;
-    while (rest >= 0x80) {
-        ++histogram[(rest & 0x7Fu) | 0x80u];
-        rest >>= 7;
-    }
-    ++histogram[rest];
-}
-
-struct PriceModel {
-    std::array<std::array<std::uint32_t, 256>, kPriceContexts> lit{};
-    std::array<std::uint32_t, 256> ll{};
-    std::array<std::uint32_t, 256> ml{};
-    std::array<std::uint32_t, 5> rep{};
-    std::array<std::array<std::uint32_t, 256>, 3> distance{};
-    std::uint32_t literal_average = 1;
-};
-
-// Context of the literal at `position`: the high 3 bits of the previous
-// literal, like the LIT encoder with the default lit_ctx_bits. Segment
-// restarts are not modelled here (the parser does not know segment_shift);
-// they only slightly shift the average.
-[[nodiscard]] std::uint8_t literal_context(std::span<const std::byte> data,
-                                          std::uint32_t position) noexcept {
-    if (position == 0) {
-        return 0;
-    }
-    return static_cast<std::uint8_t>(std::to_integer<std::uint8_t>(data[position - 1]) >> 5);
+[[nodiscard]] const std::uint8_t* bytes_of(std::span<const std::byte> data) noexcept {
+    return reinterpret_cast<const std::uint8_t*>(data.data());
 }
 
 [[nodiscard]] PriceModel build_prices(const std::vector<Token>& tokens,
                                       std::span<const std::byte> data) {
-    std::array<std::array<std::uint64_t, 256>, kPriceContexts> lit{};
-    std::array<std::uint64_t, 256> ll{};
-    std::array<std::uint64_t, 256> ml{};
-    std::array<std::uint64_t, 5> rep{};
-    std::array<std::array<std::uint64_t, 256>, 3> distance{};
-
-    std::uint8_t previous = 0;
-    for (const Token& token : tokens) {
-        if (token.kind == Token::Kind::kLiteralRun) {
-            for (std::uint32_t offset = 0; offset < token.length; ++offset) {
-                const std::uint8_t value =
-                    std::to_integer<std::uint8_t>(data[token.position + offset]);
-                ++lit[static_cast<std::size_t>(previous >> 5)][value];
-                previous = value;
-            }
-            append_value_histogram(ll, token.length);
-        } else {
-            append_value_histogram(ml, token.length - lz::kMinMatch);
-            if (token.rep_index >= 0) {
-                ++rep[static_cast<std::size_t>(token.rep_index)];
-            } else {
-                ++rep[4];  // the REP stream writes 4 for a new distance
-                const std::uint32_t dcode = token.distance - 1;
-                ++distance[0][dcode & 0xFFu];
-                ++distance[1][(dcode >> 8) & 0xFFu];
-                ++distance[2][(dcode >> 16) & 0xFFu];
-            }
-        }
-    }
-
-    PriceModel prices;
-    std::uint64_t literals = 0;
-    for (std::size_t context = 0; context < kPriceContexts; ++context) {
-        fill_prices(lit[context], prices.lit[context]);
-        for (const std::uint64_t count : lit[context]) {
-            literals += count;
-        }
-    }
-    // Weighted average literal price over the actual occurrences.
-    std::uint64_t weighted = 0;
-    for (std::size_t context = 0; context < kPriceContexts; ++context) {
-        for (std::size_t symbol = 0; symbol < 256; ++symbol) {
-            weighted += lit[context][symbol] * prices.lit[context][symbol];
-        }
-    }
-    prices.literal_average =
-        literals == 0 ? 1 : static_cast<std::uint32_t>(std::max<std::uint64_t>(1, weighted / literals));
-    fill_prices(ll, prices.ll);
-    fill_prices(ml, prices.ml);
-    fill_prices(rep, prices.rep);
-    for (std::size_t index = 0; index < 3; ++index) {
-        fill_prices(distance[index], prices.distance[index]);
-    }
+    PriceModel prices{};
+    price::Histograms histograms{};
+    price::build_prices(tokens.data(), static_cast<std::uint32_t>(tokens.size()), bytes_of(data),
+                        prices, histograms);
     return prices;
 }
 
-// Price of a value written to the LL/ML stream.
-[[nodiscard]] std::uint32_t value_price(const std::array<std::uint32_t, 256>& prices,
-                                       std::uint32_t value) noexcept {
-    if (value < 255) {
-        return prices[value];
-    }
-    std::uint32_t price = prices[255];
-    std::uint32_t rest = value - 255;
-    while (rest >= 0x80) {
-        price += prices[(rest & 0x7Fu) | 0x80u];
-        rest >>= 7;
-    }
-    return price + prices[rest];
-}
-
-// Price of a match token: ML value plus the REP code or the three D bytes.
-[[nodiscard]] std::uint32_t match_price(const PriceModel& prices, std::uint32_t length,
-                                       std::uint32_t distance, int rep_index,
-                                       bool rep) noexcept {
-    std::uint32_t price = value_price(prices.ml, length - lz::kMinMatch);
-    if (rep_index >= 0) {
-        price += prices.rep[static_cast<std::size_t>(rep_index)];
-    } else {
-        if (rep) {
-            price += prices.rep[4];
-        }
-        const std::uint32_t dcode = distance - 1;
-        price += prices.distance[0][dcode & 0xFFu] + prices.distance[1][(dcode >> 8) & 0xFFu] +
-                 prices.distance[2][(dcode >> 16) & 0xFFu];
-    }
-    return price;
-}
-
-// Price of coding [position, position + length) as literals. The first byte
-// uses its real LIT context, the rest the block's average literal price.
-[[nodiscard]] std::uint32_t literal_price(const PriceModel& prices,
-                                         std::span<const std::byte> data, std::uint32_t position,
-                                         std::uint32_t length) noexcept {
-    if (length == 0) {
-        return 0;
-    }
-    const std::uint8_t context = literal_context(data, position);
-    const std::uint32_t first =
-        prices.lit[context][std::to_integer<std::uint8_t>(data[position])];
-    return first + (length - 1) * prices.literal_average;
-}
-
-void price_candidate(Candidate& candidate, const PriceModel& prices,
-                     std::span<const std::byte> data, std::uint32_t position,
-                     bool rep) noexcept {
-    candidate.price = match_price(prices, candidate.length, candidate.distance,
-                                  candidate.rep_index, rep);
-    candidate.gain =
-        static_cast<std::int64_t>(literal_price(prices, data, position, candidate.length)) -
-        static_cast<std::int64_t>(candidate.price);
-}
+using price::match_price;
+using price::price_candidate;
+using price::value_price;
 
 // Modelled payload size of a whole token sequence under `prices` (LL values,
 // LIT symbols with their context chain, ML/REP/D values). Table overhead is
@@ -298,22 +78,8 @@ void price_candidate(Candidate& candidate, const PriceModel& prices,
 [[nodiscard]] std::uint64_t token_price(const std::vector<Token>& tokens,
                                        std::span<const std::byte> data,
                                        const PriceModel& prices, bool rep) noexcept {
-    std::uint64_t price = 0;
-    std::uint8_t previous = 0;
-    for (const Token& token : tokens) {
-        if (token.kind == Token::Kind::kLiteralRun) {
-            price += value_price(prices.ll, token.length);
-            for (std::uint32_t offset = 0; offset < token.length; ++offset) {
-                const std::uint8_t value =
-                    std::to_integer<std::uint8_t>(data[token.position + offset]);
-                price += prices.lit[static_cast<std::size_t>(previous >> 5)][value];
-                previous = value;
-            }
-        } else {
-            price += match_price(prices, token.length, token.distance, token.rep_index, rep);
-        }
-    }
-    return price;
+    return price::token_price(tokens.data(), static_cast<std::uint32_t>(tokens.size()),
+                              bytes_of(data), prices, rep);
 }
 
 // Best match at `position`. With `prices` the candidates are ranked by gain
@@ -343,7 +109,7 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
                     continue;
                 }
                 Candidate candidate{chain.length, chain.distance, -1};
-                price_candidate(candidate, *prices, data, position, options.rep);
+                price_candidate(candidate, *prices, bytes_of(data), position, options.rep);
                 if (!best || better_by_price(candidate, *best)) {
                     best = candidate;
                 }
@@ -387,7 +153,7 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
         }
         Candidate candidate{length, distance, static_cast<int>(index)};
         if (prices != nullptr) {
-            price_candidate(candidate, *prices, data, position, options.rep);
+            price_candidate(candidate, *prices, bytes_of(data), position, options.rep);
             if (!best || better_by_price(candidate, *best)) {
                 best = candidate;
             }
@@ -482,8 +248,9 @@ struct DpNode {
 
 std::uint32_t literal_byte_price(const PriceModel& prices, std::span<const std::byte> data,
                                  std::uint32_t position) noexcept {
-    const std::uint8_t context = literal_context(data, position);
-    return prices.lit[context][std::to_integer<std::uint8_t>(data[position])];
+    const std::uint8_t* const bytes = bytes_of(data);
+    const std::uint8_t context = price::literal_context(bytes, position);
+    return prices.lit[context][bytes[position]];
 }
 
 // Price of the open literal run: one LL value when the run closes (at the next

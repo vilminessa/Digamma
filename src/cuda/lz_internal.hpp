@@ -107,12 +107,17 @@ struct LzChainMatch {
     std::uint32_t distance = 0;
 };
 
-// One block's decision pass: the sequential parse loop over the precomputed
-// chain matches, with the REP and lazy probes measured on the device.
+// One block's decision pass: the sequential parse loop over the chain
+// matches, with the REP and lazy probes measured on the device. Cost-aware
+// blocks (search_all_reps with CostMode::kAuto) additionally need the hash
+// chain itself: `prev` is the same link array find_best_all walks, so the
+// priced pass can rebuild the Pareto front exactly like the CPU.
 struct LzDecideBlock {
     const std::uint8_t* data = nullptr;
     std::uint32_t size = 0;
     const LzChainMatch* chain = nullptr;  // [size] find_best_all output
+    const std::uint32_t* prev = nullptr;  // [size] chain links, cost-aware path
+    std::uint32_t max_chain = 8;          // chain budget, cost-aware path
     std::uint32_t nice_len = 32;
     std::uint32_t lazy = 1;
     std::uint32_t max_window = 1u << 24;
@@ -126,8 +131,12 @@ struct LzDecideBlock {
 };
 
 struct LzDecideLaunchArgs {
-    const LzDecideBlock* blocks = nullptr;  // device array
+    const LzDecideBlock* blocks = nullptr;  // device array, plain path
     std::uint32_t block_count = 0;
+    // Cost-aware blocks: one thread per block with the price model in shared
+    // memory. Empty when no block needs it.
+    const LzDecideBlock* priced_blocks = nullptr;
+    std::uint32_t priced_block_count = 0;
     cudaStream_t stream = nullptr;
 };
 
