@@ -39,7 +39,8 @@ TEST(parse_options_follow_the_presets) {
     config.max = true;
     REQUIRE(parse_options_for(config).search_all_reps);
     config.max = false;
-    REQUIRE(!parse_options_for(config).search_all_reps);
+    // fast searches every REP too: only the chain/lazy parameters differ.
+    REQUIRE(parse_options_for(config).search_all_reps);
 }
 
 TEST(match_length_returns_exact_length) {

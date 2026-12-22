@@ -21,7 +21,9 @@ namespace digamma::codec::dglz2 {
     options.max_window = config.max_window;
     options.max_match = lz::kMaxMatchEnc;
     options.rep = config.rep;
-    options.search_all_reps = config.max;
+    // Both presets try every REP candidate: the cheap rep check pays off even
+    // on the short fast chain.
+    options.search_all_reps = true;
     return options;
 }
 
