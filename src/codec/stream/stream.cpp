@@ -284,7 +284,7 @@ DecompressStream::DecompressStream(const dglz::CodecParams& params, StreamLimits
 
 DecompressStream::DecompressStream(const dglz2::CodecParams& params, StreamLimits limits) noexcept
     : codec_id_(kDglz2Id), limits_(limits), v2_params_(params) {
-    if (params.version != dglz2::kCodecParamsVersion) {
+    if (!dglz2::is_supported_params_version(params.version)) {
         status_ = Status::kUnsupported;
     } else if (!params.valid()) {
         status_ = Status::kInvalid;

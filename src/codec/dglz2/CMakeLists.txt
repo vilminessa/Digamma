@@ -8,7 +8,8 @@ set(DIGAMMA_CODEC_DGLZ2_SOURCES
     params.cpp
     parser.cpp
     rans_ctx.cpp
-    streams.cpp)
+    streams.cpp
+    tables.cpp)
 
 add_library(digamma_codec_dglz2 OBJECT ${DIGAMMA_CODEC_DGLZ2_SOURCES})
 target_include_directories(digamma_codec_dglz2 PRIVATE

@@ -508,6 +508,29 @@ TEST(error_parse_backend_tokens_are_validated) {
     REQUIRE(decoded == data);
 }
 
+TEST(error_sparse_header_without_params) {
+    // The payload header may not enable sparse tables when the parameter
+    // block does not carry the permission.
+    const std::vector<std::byte> data = text_bytes(5000);
+    Config config;
+    config.sparse_tables = true;
+    config.adaptive = false;
+    config.rep = true;
+    config.lit_ctx_bits = 1;
+    const std::vector<std::byte> payload = compress_ok(data, config);
+    REQUIRE((std::to_integer<std::uint8_t>(payload[1]) &
+             digamma::codec::dglz2::kHdrFlagSparseTables) != 0);
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
+
+    digamma::codec::dglz2::CodecParams no_permission = params_of(config);
+    no_permission.flags = static_cast<std::uint8_t>(
+        no_permission.flags & ~digamma::codec::dglz2::kFlagSparseTables);
+    REQUIRE_EQ(decompress(payload, size, no_permission).status, Status::kInvalid);
+
+    // With the permission the same payload decodes.
+    REQUIRE(decompress_ok(payload, size, params_of(config)) == data);
+}
+
 TEST(error_parse_backend_rep_tokens_are_validated) {
     // In-bounds tokens whose REP code contradicts the MTF state are rejected
     // too: the payload must be the CPU one, not a stream that decodes to other

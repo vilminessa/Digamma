@@ -159,6 +159,14 @@ TEST(prefix_dglz2_matches_the_decoder) {
             config.lanes = variant.lanes;
             check_payload_v2(data, config);
         }
+        // Sparse frequency tables: the scanner parses them incrementally.
+        dglz2::Config sparse;
+        sparse.sparse_tables = true;
+        sparse.adaptive = false;
+        sparse.rep = true;
+        sparse.lit_ctx_bits = 1;
+        check_payload_v2(data, sparse);
+
         // Segment layouts and the max preset are encoded in the payload too.
         for (const std::uint8_t segment_shift : {std::uint8_t{0}, std::uint8_t{16}}) {
             dglz2::Config config;

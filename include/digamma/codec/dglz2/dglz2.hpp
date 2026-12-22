@@ -58,6 +58,11 @@ struct Config {
     // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
     ParseMode parse_mode = ParseMode::kAuto;
     std::uint32_t optimal_window = 4096;
+    // Allow the sparse frequency-table layout (params v3). The block decides
+    // by the canonical rule once its models are built, so the payload may stay
+    // dense; the parameter block always records the permission. Off by
+    // default: the v2 (dense) output is kept until the ratio gates approve.
+    bool sparse_tables = false;
 
     // Checks every field this version defines. compress(), decompress() and
     // params_of() reject an invalid configuration.

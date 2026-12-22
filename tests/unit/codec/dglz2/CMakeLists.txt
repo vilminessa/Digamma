@@ -11,6 +11,7 @@ add_executable(digamma_dglz2_test
     registry_test.cpp
     rep_test.cpp
     roundtrip_test.cpp
+    sparse_table_test.cpp
     sweep_test.cpp)
 # digamma_codec_dglz2 is linked explicitly: OBJECT libraries reached through the
 # digamma_codec INTERFACE are not folded into digamma_core.lib. src/core is on

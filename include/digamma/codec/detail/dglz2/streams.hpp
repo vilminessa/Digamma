@@ -7,7 +7,7 @@
 //
 //   u8  version = 2
 //   u8  flags      bit0 WINDOW_BLOCK, bit1 TABLE_PER_SEGMENT, bit2 LIT_CTX,
-//                  bit3 REP, others rejected
+//                  bit3 REP, bit4 SPARSE_TABLES, others rejected
 //   u16 reserved = 0
 //   u32 uncompressed_size
 //   u8  segment_shift  (16 => 64 KiB segments, 0 => a single segment)
@@ -34,7 +34,11 @@ inline constexpr std::uint8_t kHdrFlagWindowBlock = 1u << 0;
 inline constexpr std::uint8_t kHdrFlagTablePerSegment = 1u << 1;
 inline constexpr std::uint8_t kHdrFlagLitCtx = 1u << 2;
 inline constexpr std::uint8_t kHdrFlagRep = 1u << 3;
-inline constexpr std::uint8_t kHdrKnownFlags = kHdrFlagWindowBlock | kHdrFlagTablePerSegment | kHdrFlagLitCtx | kHdrFlagRep;
+// Every frequency table of the block uses the sparse layout (bitmap + present
+// frequencies). Requires the SPARSE_TABLES codec parameter.
+inline constexpr std::uint8_t kHdrFlagSparseTables = 1u << 4;
+inline constexpr std::uint8_t kHdrKnownFlags =
+    kHdrFlagWindowBlock | kHdrFlagTablePerSegment | kHdrFlagLitCtx | kHdrFlagRep | kHdrFlagSparseTables;
 
 struct BlockHeader {
     std::uint8_t version = kFormatVersion;

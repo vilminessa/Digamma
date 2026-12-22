@@ -51,7 +51,7 @@ Status decode_status(const std::vector<std::byte>& data) {
 TEST(params_defaults_match_the_codec_modules) {
     const CodecParams params;
     REQUIRE(params.valid());
-    REQUIRE_EQ(params.version, std::uint8_t{2});
+    REQUIRE_EQ(params.version, std::uint8_t{3});
     REQUIRE_EQ(params.lanes, digamma::codec::rans::kDefaultLanes);
     REQUIRE_EQ(params.rans_scale_bits, digamma::codec::rans::kScaleBits);
     REQUIRE_EQ(params.min_match, digamma::codec::lz::kMinMatch);
@@ -113,7 +113,7 @@ TEST(params_golden_non_default_fields) {
     params.parse_mode = 1;
     const std::vector<std::byte> encoded = encode_params(params);
     const std::vector<std::byte> expected{
-        std::byte{0x02}, std::byte{0x04}, std::byte{0x0C}, std::byte{0x01}, std::byte{0x00},
+        std::byte{0x03}, std::byte{0x04}, std::byte{0x0C}, std::byte{0x01}, std::byte{0x00},
         std::byte{0x03}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
         std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
         std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10}, std::byte{0x00},
@@ -134,17 +134,40 @@ TEST(params_of_maps_the_config) {
     Config tightened;
     tightened.max_window = 1u << 16;
     REQUIRE_EQ(params_of(tightened).window, std::uint32_t{1u << 16});
-    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{2});
+    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{3});
     REQUIRE_EQ(params_of(Config{}).parse_mode, std::uint8_t{0});
     Config strong;
     strong.max = true;
     REQUIRE_EQ(params_of(strong).parse_mode, std::uint8_t{1});
+    // The sparse permission is recorded in the parameter block; the per-block
+    // decision stays in the payload header.
+    Config sparse;
+    sparse.sparse_tables = true;
+    REQUIRE_EQ(params_of(sparse).flags & digamma::codec::dglz2::kFlagSparseTables,
+               digamma::codec::dglz2::kFlagSparseTables);
+    REQUIRE_EQ(params_of(Config{}).flags & digamma::codec::dglz2::kFlagSparseTables,
+               std::uint8_t{0});
 }
 
 TEST(params_unknown_version_is_checked_first) {
     std::vector<std::byte> encoded = encode_params(CodecParams{});
-    encoded[0] = std::byte{3};
+    encoded[0] = std::byte{4};
     encoded[22] = std::byte{0x55};  // reserved garbage that an unknown version may reuse
+    REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
+}
+
+TEST(params_v2_blocks_stay_readable) {
+    // Version 2 is the previous format: the new build must keep reading its
+    // own older archives (never compare against kCodecParamsVersion alone).
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[0] = std::byte{2};
+    CodecParams parsed;
+    REQUIRE_EQ(decode_params(encoded, parsed), Status::kOk);
+    REQUIRE_EQ(parsed.version, std::uint8_t{2});
+    REQUIRE_EQ(parsed.lit_ctx_bits, std::uint8_t{3});
+
+    // A version outside [2, 3] is a later format, not corruption.
+    encoded[0] = std::byte{1};
     REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
 }
 
@@ -160,7 +183,7 @@ TEST(params_flags) {
     REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
 
     encoded = encode_params(CodecParams{});
-    encoded[3] = std::byte{0x08};  // unknown bit 3: a later version, not corruption
+    encoded[3] = std::byte{0x10};  // unknown bit 4: a later version, not corruption
     REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
 }
 
@@ -181,11 +204,29 @@ TEST(params_lanes_scale_shift) {
 }
 
 TEST(params_lit_ctx_and_rep_fields) {
-    std::vector<std::byte> encoded = encode_params(CodecParams{});
-    encoded[6] = std::byte{4};  // lit_ctx_bits > 3
-    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+    // v3 reserves lit_ctx_bits 4..8 for order-1 contexts (not implemented yet),
+    // with and without the sparse-tables flag; 9 is out of range.
+    for (const std::uint8_t sparse : {std::uint8_t{0}, std::uint8_t{0x08}}) {
+        for (const std::uint8_t bits : {std::uint8_t{4}, std::uint8_t{8}}) {
+            std::vector<std::byte> encoded = encode_params(CodecParams{});
+            encoded[3] = static_cast<std::byte>(
+                std::to_integer<std::uint8_t>(encoded[3]) | sparse);
+            encoded[6] = std::byte{bits};
+            REQUIRE_EQ(decode_status(encoded), Status::kOk);
+        }
+        std::vector<std::byte> encoded = encode_params(CodecParams{});
+        encoded[3] = static_cast<std::byte>(
+            std::to_integer<std::uint8_t>(encoded[3]) | sparse);
+        encoded[6] = std::byte{9};
+        REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+    }
+    // The same field is still limited to 3 bits on a v2 block.
+    std::vector<std::byte> v2 = encode_params(CodecParams{});
+    v2[0] = std::byte{2};
+    v2[6] = std::byte{4};
+    REQUIRE_EQ(decode_status(v2), Status::kInvalid);
 
-    encoded = encode_params(CodecParams{});
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
     encoded[7] = std::byte{3};  // rep_count != 4 while REP is on
     REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
 

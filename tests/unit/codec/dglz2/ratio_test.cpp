@@ -167,7 +167,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     PackScratch pack_scratch;
     start = Clock::now();
     REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits, config.lanes,
-                          nullptr, pack_scratch, packed)));
+                          config.sparse_tables, nullptr, pack_scratch, packed)));
     phases.pack_ms = ms_since(start);
 
     start = Clock::now();
@@ -527,7 +527,7 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
             for (const bool lit_ctx : {false, true}) {
                 estimated[index] = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
                                                     config.lit_ctx_bits, config.lanes,
-                                                    base.num_segments);
+                                                    base.num_segments, config.sparse_tables);
                 const bool use_expanded = !rep && expansion_differs;
                 TokenStreams streams;
                 REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, corpus.data, config, rep,
@@ -536,7 +536,7 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
                 PackScratch scratch;
                 std::vector<std::byte> out;
                 REQUIRE(ok(pack_block(streams, base, lit_ctx, config.lit_ctx_bits, config.lanes,
-                                      nullptr, scratch, out)));
+                                      config.sparse_tables, nullptr, scratch, out)));
                 packed[index] = out.size();
                 ++index;
             }
@@ -600,12 +600,51 @@ TEST(cost_aware_parse_never_packs_larger) {
                 PackScratch scratch;
                 std::vector<std::byte> out;
                 REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits,
-                                      config.lanes, nullptr, scratch, out)));
+                                      config.lanes, config.sparse_tables, nullptr, scratch, out)));
                 best = std::min(best, out.size());
             }
             return best;
         };
         REQUIRE(packed_size(priced) <= packed_size(plain));
+    }
+}
+
+// Sparse frequency tables (params v3): the layout must never grow a payload
+// and must win at least 15% on the real text file (DIGAMMA_RATIO_CORPUS).
+TEST(sparse_tables_gate) {
+    const std::vector<Corpus> corpora{
+        {"text_256k", dglz2_test::text_bytes(256 * 1024)},
+        {"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)},
+        {"prose_256k", dglz2_test::prose_bytes(256 * 1024)},
+        {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
+        {"mixed_200k", dglz2_test::mixed_bytes()},
+        {"rep_records", dglz2_test::rep_bytes(64 * 1024)},
+        {"random_64k", dglz2_test::random_bytes(64 * 1024, 5)},
+    };
+    std::cout << "\n[sparse] corpus          dense   sparse     gain\n";
+    for (const Corpus& corpus : corpora) {
+        Config dense;
+        Config sparse = dense;
+        sparse.sparse_tables = true;
+        const std::size_t dense_size = compress_ok(corpus.data, dense).size();
+        const std::size_t sparse_size = compress_ok(corpus.data, sparse).size();
+        std::cout << "[sparse] " << std::left << std::setw(14) << corpus.name << std::right
+                  << std::setw(7) << dense_size << std::setw(9) << sparse_size << std::setw(8)
+                  << fixed(gain(dense_size, sparse_size), 1) << "%\n";
+        REQUIRE(sparse_size <= dense_size);
+    }
+
+    const std::string path = env_string("DIGAMMA_RATIO_CORPUS");
+    if (!path.empty()) {
+        const std::vector<std::byte> data = read_file(path);
+        Config dense;
+        Config sparse = dense;
+        sparse.sparse_tables = true;
+        const std::size_t dense_size = compress_ok(data, dense).size();
+        const std::size_t sparse_size = compress_ok(data, sparse).size();
+        std::cout << "\n[sparse] " << path << ": dense " << dense_size << " B, sparse "
+                  << sparse_size << " B, gain " << fixed(gain(dense_size, sparse_size), 1) << "%\n";
+        REQUIRE(sparse_size * 100 <= dense_size * 85);
     }
 }
 

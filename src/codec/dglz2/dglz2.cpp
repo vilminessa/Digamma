@@ -27,6 +27,7 @@
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "rans_ctx.hpp"
+#include "tables.hpp"
 #include "workspace.hpp"
 
 namespace digamma::codec::dglz2 {
@@ -227,34 +228,6 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
         rans::build_cum(out.tables[context].freq, out.tables[context].cum);
     }
     return Status::kOk;
-}
-
-[[nodiscard]] Status read_table(std::span<const std::byte> payload, std::size_t& cursor,
-                                FrequencyTable& table, DecodeTable& lut) {
-    if (payload.size() - cursor < kTableBytes) {
-        return Status::kTruncated;
-    }
-    for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
-        table.freq[symbol] = load_u16_le(payload.data() + cursor + 2 * symbol);
-    }
-    cursor += kTableBytes;
-    if (rans::total(table.freq) != rans::kScale) {
-        return Status::kInvalid;
-    }
-    rans::build_cum(table.freq, table.cum);
-    if (rans::build_lut(table, rans::kScale, lut) != rans::Status::kOk) {
-        return Status::kInvalid;
-    }
-    return Status::kOk;
-}
-
-void append_table(const FrequencyTable& table, std::vector<std::byte>& out) {
-    for (const std::uint16_t frequency : table.freq) {
-        std::byte encoded[2];
-        store_u16_le(encoded, frequency);
-        out.push_back(encoded[0]);
-        out.push_back(encoded[1]);
-    }
 }
 
 // Feature combination actually used for one packed block.
@@ -611,10 +584,27 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
     return std::all_of(histogram.begin(), histogram.end(), [](std::uint64_t count) { return count == 0; });
 }
 
+// Estimated serialised size of one table: the sparse form wins when the
+// bitmap plus the present frequencies is smaller than the dense 512 bytes.
+[[nodiscard]] double table_estimate(const std::array<std::uint64_t, rans::kSymbols>& histogram) {
+    std::size_t present = 0;
+    for (const std::uint64_t count : histogram) {
+        if (count != 0) {
+            ++present;
+        }
+    }
+    return static_cast<double>(std::min(kDenseTableBytes, kSymbolBitmapBytes + 2 * present));
+}
+
 // Estimated payload of one variant, in bytes.
 [[nodiscard]] double estimate_payload(const StreamEstimate& estimate, bool lit_ctx,
                                       std::uint8_t ctx_bits, std::uint32_t lanes,
-                                      std::uint32_t segments) {
+                                      std::uint32_t segments, bool sparse_tables) {
+    // The table estimate of one histogram: sparse only when the block may use it.
+    const auto table_cost = [sparse_tables](const std::array<std::uint64_t, rans::kSymbols>& histogram) {
+        return sparse_tables ? table_estimate(histogram) : static_cast<double>(kDenseTableBytes);
+    };
+
     const double frame = 4.0 + 8.0 * static_cast<double>(lanes);
     std::size_t present_streams = 0;
     double bytes = static_cast<double>(kHeaderSize);
@@ -628,7 +618,7 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                     continue;
                 }
                 bytes += entropy_bytes(estimate.lit[context], estimate.lit_totals[context]) +
-                         static_cast<double>(kTableBytes);
+                         table_cost(estimate.lit[context]);
             }
         } else {
             std::array<std::uint64_t, rans::kSymbols> pooled{};
@@ -637,7 +627,7 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                     pooled[symbol] += estimate.lit[context][symbol];
                 }
             }
-            bytes += entropy_bytes(pooled, estimate.lit_total) + static_cast<double>(kTableBytes);
+            bytes += entropy_bytes(pooled, estimate.lit_total) + table_cost(pooled);
         }
         bytes += static_cast<double>(estimate.lit_non_empty_segments) * frame;
     }
@@ -652,7 +642,7 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
         for (const std::uint64_t count : histogram) {
             total += count;
         }
-        bytes += entropy_bytes(histogram, total) + static_cast<double>(kTableBytes) +
+        bytes += entropy_bytes(histogram, total) + table_cost(histogram) +
                  static_cast<double>(estimate.non_empty_segments[stream]) * frame;
     }
     // Directory: one 8-byte record per (present stream, segment).
@@ -689,7 +679,8 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                 continue;
             }
             const double cost = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
-                                                 config.lit_ctx_bits, config.lanes, segments);
+                                                 config.lit_ctx_bits, config.lanes, segments,
+                                                 config.sparse_tables);
             if (cost < best_cost) {
                 second_cost = best_cost;
                 best_cost = cost;
@@ -717,8 +708,9 @@ struct PackScratch {
 // frames. The feature choice only affects this stage; the token streams come
 // from the LZ parse.
 [[nodiscard]] Status pack_block(const TokenStreams& streams, const BlockHeader& base, bool lit_ctx,
-                                std::uint8_t ctx_bits, std::uint32_t lanes, Backend* entropy_backend,
-                                PackScratch& scratch, std::vector<std::byte>& out) {
+                                std::uint8_t ctx_bits, std::uint32_t lanes, bool allow_sparse,
+                                Backend* entropy_backend, PackScratch& scratch,
+                                std::vector<std::byte>& out) {
     BlockHeader header = base;
     header.stream_mask = stream_mask_of(streams);
     header.flags = base.flags;
@@ -737,6 +729,40 @@ struct PackScratch {
         entropy_backend, streams, ctx_bits, lit_ctx, header.stream_mask, tables, lit_model);
     if (!ok(model_outcome.status)) {
         return model_outcome.status;
+    }
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+
+    // One sparse/dense decision for the whole block (the flag is block-wide):
+    // the sparse layout wins when the bitmaps plus the present frequencies of
+    // every table are smaller than 512 bytes per table. Only a configuration
+    // that allows it may produce the flag, so the parameter block always
+    // carries it.
+    bool sparse = false;
+    if (allow_sparse) {
+        std::size_t sparse_total = 0;
+        std::size_t table_total = 0;
+        const auto add_table = [&sparse_total, &table_total](const rans::FrequencyTable& table) {
+            sparse_total += table_size(table, true);
+            ++table_total;
+        };
+        for (std::size_t index = 0; index < kStreamCount; ++index) {
+            if ((header.stream_mask & stream_bit(index)) == 0) {
+                continue;
+            }
+            if (index == 0 && lit_ctx) {
+                for (std::size_t context = 0; context < context_count; ++context) {
+                    if ((lit_model.presence & (1u << context)) != 0) {
+                        add_table(lit_model.tables[context]);
+                    }
+                }
+            } else {
+                add_table(tables[index]);
+            }
+        }
+        sparse = table_total != 0 && sparse_total < kDenseTableBytes * table_total;
+        if (sparse) {
+            header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagSparseTables);
+        }
     }
 
     // A backend encodes from the seam's models, so the CPU encoder models are
@@ -784,7 +810,6 @@ struct PackScratch {
     out.reserve(header_bytes.size() + stream_count * kTableBytes + entry_count * 8);
     out.insert(out.end(), header_bytes.begin(), header_bytes.end());
 
-    const std::size_t context_count = std::size_t{1} << ctx_bits;
     if (lit_ctx) {
         const std::size_t bitmap_bytes = (context_count + 7) / 8;
         std::vector<std::byte> bitmap(bitmap_bytes, std::byte{0});
@@ -803,11 +828,11 @@ struct PackScratch {
         if (index == 0 && lit_ctx) {
             for (std::size_t context = 0; context < context_count; ++context) {
                 if ((lit_model.presence & (1u << context)) != 0) {
-                    append_table(lit_model.tables[context], out);
+                    append_table(lit_model.tables[context], sparse, out);
                 }
             }
         } else {
-            append_table(tables[index], out);
+            append_table(tables[index], sparse, out);
         }
     }
     const std::size_t directory_offset = out.size();
@@ -1122,8 +1147,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         if (!ok(stream_status)) {
             return {stream_status, {}};
         }
-        const Status pack_status = pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits,
-                                              config.lanes, entropy_backend, pack_scratch, packed);
+        const Status pack_status =
+            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes,
+                       config.sparse_tables, entropy_backend, pack_scratch, packed);
         if (!ok(pack_status)) {
             return {pack_status, {}};
         }
@@ -1212,13 +1238,17 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     DecodeWorkspace local;
     DecodeWorkspace& ws = workspace != nullptr ? *workspace : local;
 
-    if (params.version != kCodecParamsVersion) {
+    if (!is_supported_params_version(params.version)) {
         // Unknown version: a feature of a later format, not corruption (the
         // same domain as decode_params() and the DGLZ v1 decoder).
         return Status::kUnsupported;
     }
     if (!params.valid()) {
         return Status::kInvalid;
+    }
+    if (params.lit_ctx_bits > kMaxLitCtxBits) {
+        // v3 reserves 4..8 for order-1 contexts: not implemented in this build.
+        return Status::kUnsupported;
     }
     if (params.dist_mode != 0) {
         return Status::kUnsupported;
@@ -1241,6 +1271,11 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
     const bool rep = (header.flags & kHdrFlagRep) != 0;
     const bool lit_ctx = (header.flags & kHdrFlagLitCtx) != 0;
+    const bool sparse_tables = (header.flags & kHdrFlagSparseTables) != 0;
+    if (sparse_tables && (params.flags & kFlagSparseTables) == 0) {
+        // The header may not enable what the parameter block forbids.
+        return Status::kInvalid;
+    }
     if (rep && (params.flags & kFlagRep) == 0) {
         return Status::kInvalid;
     }
@@ -1292,6 +1327,20 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         lit_model.presence = presence;
     }
 
+    // Reads one frequency table (dense or sparse, by the block flag) and
+    // derives its prefix sums and decode LUT.
+    const auto read_codec_table = [&](FrequencyTable& table, DecodeTable& lut) -> Status {
+        const Status status = read_table(payload, cursor, sparse_tables, table);
+        if (!ok(status)) {
+            return status;
+        }
+        rans::build_cum(table.freq, table.cum);
+        if (rans::build_lut(table, rans::kScale, lut) != rans::Status::kOk) {
+            return Status::kInvalid;
+        }
+        return Status::kOk;
+    };
+
     std::array<FrequencyTable, kStreamCount> tables{};
     std::array<DecodeTable, kStreamCount>& luts = ws.luts;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
@@ -1303,14 +1352,13 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
                 if ((lit_model.presence & (1u << context)) == 0) {
                     continue;
                 }
-                const Status status =
-                    read_table(payload, cursor, lit_model.tables[context], lit_model.luts[context]);
+                const Status status = read_codec_table(lit_model.tables[context], lit_model.luts[context]);
                 if (!ok(status)) {
                     return status;
                 }
             }
         } else {
-            const Status status = read_table(payload, cursor, tables[index], luts[index]);
+            const Status status = read_codec_table(tables[index], luts[index]);
             if (!ok(status)) {
                 return status;
             }
@@ -1667,6 +1715,10 @@ CodecParams params_of(const Config& config) noexcept {
     }
     if (config.lit_ctx_bits > 0) {
         params.flags = static_cast<std::uint8_t>(params.flags | kFlagLitCtx);
+    }
+    if (config.sparse_tables) {
+        // The permission, not the per-block decision: a block may still be dense.
+        params.flags = static_cast<std::uint8_t>(params.flags | kFlagSparseTables);
     }
     params.segment_shift = config.segment_shift;
     params.lit_ctx_bits = config.lit_ctx_bits;
