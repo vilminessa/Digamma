@@ -188,6 +188,7 @@ core::Result<std::vector<PositionMatch>, core::ResourceError> find_best_all(
     std::uint32_t nice_len, std::uint32_t max_window, std::uint32_t max_match, Stream& stream,
     double* kernel_ms) {
     if (data.size() > std::numeric_limits<std::uint32_t>::max() ||
+        tables.hash_bits == 0 || tables.hash_bits > 31 ||
         tables.prev.size() != data.size() ||
         tables.head.size() != (std::size_t{1} << tables.hash_bits)) {
         return core::ResourceError::kInvalidArgument;

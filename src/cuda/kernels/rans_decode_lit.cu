@@ -213,11 +213,11 @@ __global__ __launch_bounds__(Threads, 2) void rans_decode_lit_kernel(
 
 template <int Threads>
 cudaError_t launch_decode_lit(const RansDecodeLitLaunchArgs& args) {
-    // Two CTAs of ~24 KiB shared must fit the 48 KiB carveout: the hint keeps
-    // the driver from picking a smaller split (best effort, the occupancy hint
-    // of __launch_bounds__ already asks for two blocks).
+    // Two CTAs of ~24 KiB shared need 48 KiB: asking for the maximum shared
+    // carveout keeps the driver from choosing a smaller split (best effort;
+    // __launch_bounds__ already asks for two blocks).
     (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(rans_decode_lit_kernel<Threads>),
-                               cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     rans_decode_lit_kernel<Threads><<<args.block_count, Threads, 0, args.stream>>>(
         args.freq, args.ctx_bits, args.presence, args.lanes, args.blocks, args.frames,
         args.header_arena, args.payload_arena, args.output, args.statuses);

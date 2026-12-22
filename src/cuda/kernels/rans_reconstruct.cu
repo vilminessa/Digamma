@@ -101,14 +101,12 @@ __global__ __launch_bounds__(Threads) void rans_reconstruct_kernel(
     __shared__ std::uint32_t s_literal_cursor;
     __shared__ std::uint32_t s_match_length;
     __shared__ std::uint32_t s_match_distance;
-    __shared__ std::uint32_t s_error_position;
     __shared__ std::uint32_t s_failed;
     __shared__ std::uint32_t s_done;
     __shared__ std::uint32_t s_has_match;
 
     if (threadIdx.x == 0) {
         s_failed = 0;
-        s_error_position = 0;
     }
     __syncthreads();
 
@@ -148,7 +146,9 @@ __global__ __launch_bounds__(Threads) void rans_reconstruct_kernel(
                     std::uint32_t matchlen_code = 0;
                     if (!read_value(streams[kMlStream], matchlen_code)) {
                         ok = false;
-                    } else if (matchlen_code + kMinMatch > raw_size - position) {
+                    } else if (static_cast<std::uint64_t>(matchlen_code) + kMinMatch >
+                               static_cast<std::uint64_t>(raw_size) - position) {
+                        // u64: a 5-byte LEB128 matchlen_code overflows u32.
                         ok = false;
                     } else {
                         std::uint32_t distance = 0;
@@ -218,7 +218,6 @@ __global__ __launch_bounds__(Threads) void rans_reconstruct_kernel(
             }
             if (!ok) {
                 s_failed = 1;
-                s_error_position = position;  // first failure of the sequential chain
             }
         }
         __syncthreads();

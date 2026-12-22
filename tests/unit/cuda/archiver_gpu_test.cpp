@@ -131,7 +131,8 @@ TEST(cuda_archiver_rejects_missing_device) {
     options.resources.device = 1000;  // does not exist
     const auto report = digamma::core::test_archive_report(archive.path, options);
     REQUIRE(!report.ok());
-    REQUIRE_EQ(report.error(), CoreError::kUnsupportedEntry);
+    // The resource layer maps an unavailable device to kInvalidArgument.
+    REQUIRE_EQ(report.error(), CoreError::kInvalidArgument);
 }
 
 TEST(cuda_archiver_small_vram_budget_stays_correct) {

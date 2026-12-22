@@ -160,8 +160,11 @@ __global__ void model_normalize_kernel(const RansModelLaunchArgs args) {
         if (args.stream_sizes[index] == 0) {
             return;
         }
-        normalize_table(&args.stream_histogram[index * kSymbols], args.stream_sizes[index],
-                        &args.stream_freq[index * kSymbols]);
+        if (!normalize_table(&args.stream_histogram[index * kSymbols], args.stream_sizes[index],
+                             &args.stream_freq[index * kSymbols]) &&
+            args.error != nullptr) {
+            atomicOr(args.error, 1u);
+        }
         return;
     }
     const int context = index - kStreamCount;
@@ -175,8 +178,11 @@ __global__ void model_normalize_kernel(const RansModelLaunchArgs args) {
     if (total == 0) {
         return;  // empty context: no table, the bit stays clear
     }
-    normalize_table(&args.context_histogram[context * kSymbols], total,
-                    &args.context_freq[context * kSymbols]);
+    if (!normalize_table(&args.context_histogram[context * kSymbols], total,
+                         &args.context_freq[context * kSymbols]) &&
+        args.error != nullptr) {
+        atomicOr(args.error, 1u);
+    }
 }
 
 }  // namespace

@@ -188,6 +188,10 @@ struct RansWorkspace::Impl {
 struct RansWorkspaceAccess {
     static void* device(RansWorkspace& workspace, DeviceSlot slot, std::size_t bytes,
                         core::ResourceError& error) {
+        if (workspace.impl_ == nullptr) {
+            error = core::ResourceError::kInvalidArgument;  // moved-from workspace
+            return nullptr;
+        }
         auto& entry = workspace.impl_->device[static_cast<std::size_t>(slot)];
         if (entry.capacity < bytes) {
             core::Result<DeviceBuffer, core::ResourceError> buffer = DeviceBuffer::allocate(bytes);
@@ -204,6 +208,10 @@ struct RansWorkspaceAccess {
 
     static void* host(RansWorkspace& workspace, HostSlot slot, std::size_t bytes,
                       core::ResourceError& error) {
+        if (workspace.impl_ == nullptr) {
+            error = core::ResourceError::kInvalidArgument;  // moved-from workspace
+            return nullptr;
+        }
         auto& entry = workspace.impl_->host[static_cast<std::size_t>(slot)];
         if (entry.capacity < bytes) {
             core::Result<PinnedBuffer, core::ResourceError> buffer = PinnedBuffer::allocate(bytes);

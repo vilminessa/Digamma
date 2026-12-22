@@ -57,7 +57,10 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
         const ParseBlock& block = blocks[index];
         // CPU parity needs the hash size the CPU match finder derives from the
         // block size (ParseParams::hash_bits).
-        if (block.data.size() > std::numeric_limits<std::uint32_t>::max() ||
+        // size + 2 must stay a u32 (the token arena capacity below), so the
+        // limit is checked before the addition can wrap.
+        if (block.data.size() >
+                std::numeric_limits<std::uint32_t>::max() - std::uint32_t{2} ||
             block.params.hash_bits !=
                 codec::dglz2::hash_bits_for_size(block.data.size())) {
             return core::ResourceError::kInvalidArgument;

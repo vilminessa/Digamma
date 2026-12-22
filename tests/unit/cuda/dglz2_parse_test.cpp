@@ -77,6 +77,22 @@ std::vector<std::size_t> sizes_for(std::size_t corpus_size) {
 
 }  // namespace
 
+TEST(cuda_dglz2_parse_rejects_oversized_block) {
+    // The token arena is size + 2 tokens: a block size near UINT32_MAX is
+    // rejected during validation, before any allocation, and the bogus data
+    // pointer is never dereferenced.
+    auto stream = digamma::cuda::Stream::create();
+    REQUIRE(stream.ok());
+    const auto fake = reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000});
+    const std::span<const std::byte> data(fake, 0xFFFFFFFE);
+    digamma::cuda::ParseParams params;
+    const digamma::cuda::ParseBlock block{data, params};
+    auto result = digamma::cuda::lz_parse_blocks(
+        std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
+    REQUIRE(!result.ok());
+    REQUIRE_EQ(result.error(), digamma::core::ResourceError::kInvalidArgument);
+}
+
 TEST(cuda_dglz2_parse_matches_cpu) {
     if (!require_gpu(__func__)) {
         return;

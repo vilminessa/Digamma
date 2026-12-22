@@ -120,8 +120,10 @@ public:
         std::size_t total_bytes = 0;
         if (detail::query_device_memory(snapshot.device.index, free_bytes, total_bytes) ==
             cudaSuccess) {
-            const std::uint64_t used = static_cast<std::uint64_t>(total_bytes) -
-                                       static_cast<std::uint64_t>(free_bytes);
+            const std::uint64_t total = static_cast<std::uint64_t>(total_bytes);
+            const std::uint64_t free_now = static_cast<std::uint64_t>(free_bytes);
+            // free can exceed total in a racy multi-process query: clamp.
+            const std::uint64_t used = total > free_now ? total - free_now : 0;
             peak_used_bytes_ = std::max(peak_used_bytes_, used);
         }
         return core::ResourceError::kOk;
@@ -170,6 +172,11 @@ core::ResourceError resolve_resources(const core::ResourceLimits& limits,
                                       core::ResourceSnapshot& out) {
     out = core::ResourceSnapshot{};
     out.requested = limits;
+    if (limits.vram_bytes && *limits.vram_bytes == 0) {
+        // An explicit zero budget can never be applied (apply() rejects it):
+        // agree here instead of returning a snapshot that fails later.
+        return core::ResourceError::kOutOfMemory;
+    }
     if (device_index < 0) {
         fill_cpu_snapshot(limits, out);
         return core::ResourceError::kOk;

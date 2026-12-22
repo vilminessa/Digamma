@@ -57,9 +57,23 @@ using detail::DeviceGuard;
     return codec::dglz2::Status::kCorrupt;
 }
 
-[[nodiscard]] BackendError to_backend_error(core::ResourceError error) noexcept {
-    return error == core::ResourceError::kOutOfMemory ? BackendError::kOutOfMemory
-                                                      : BackendError::kDeviceError;
+// kInvalidArgument is a data error: the CPU path reports kInvalid, so it must
+// not look like a device failure (that would trigger a pointless CPU retry).
+[[nodiscard]] codec::dglz2::DecodeOutcome to_decode_failure(
+    core::ResourceError error) noexcept {
+    if (error == core::ResourceError::kOutOfMemory) {
+        return {BackendError::kOutOfMemory, codec::dglz2::Status::kOk};
+    }
+    if (error == core::ResourceError::kInvalidArgument) {
+        return {BackendError::kOk, codec::dglz2::Status::kInvalid};
+    }
+    return {BackendError::kDeviceError, codec::dglz2::Status::kOk};
+}
+
+[[nodiscard]] codec::dglz2::EncodeOutcome to_encode_failure(
+    core::ResourceError error) noexcept {
+    const codec::dglz2::DecodeOutcome mapped = to_decode_failure(error);
+    return {mapped.error, mapped.status};
 }
 
 class CudaEntropyBackend final : public codec::dglz2::Backend {
@@ -141,7 +155,7 @@ public:
                                             static_cast<std::uint32_t>(job.tables.size()),
                                             job.lanes, plain_views, group, stream_, workspace_);
             if (!stats) {
-                return {to_backend_error(stats.error()), codec::dglz2::Status::kOk};
+                return to_decode_failure(stats.error());
             }
             if (stats.value().status != RansStatus::kOk) {
                 return {BackendError::kOk, to_codec_status(stats.value().status)};
@@ -160,7 +174,7 @@ public:
             auto stats =
                 rans_decode_lit_frames(packed.model, job.lanes, lit_inputs, group, stream_);
             if (!stats) {
-                return {to_backend_error(stats.error()), codec::dglz2::Status::kOk};
+                return to_decode_failure(stats.error());
             }
             if (stats.value().status != RansStatus::kOk) {
                 return {BackendError::kOk, to_codec_status(stats.value().status)};
@@ -236,7 +250,7 @@ public:
                                             job.lanes, plain_inputs, payload_out, stream_,
                                             workspace_);
             if (!stats) {
-                return {to_backend_error(stats.error()), codec::dglz2::Status::kOk};
+                return to_encode_failure(stats.error());
             }
             for (std::size_t index = 0; index < plain_inputs.size(); ++index) {
                 std::uint32_t size = 0;
@@ -252,7 +266,7 @@ public:
             auto stats =
                 rans_encode_lit_frames(packed.model, job.lanes, lit_inputs, payload_out, stream_);
             if (!stats) {
-                return {to_backend_error(stats.error()), codec::dglz2::Status::kOk};
+                return to_encode_failure(stats.error());
             }
             for (std::size_t index = 0; index < lit_inputs.size(); ++index) {
                 std::uint32_t size = 0;
@@ -301,7 +315,8 @@ public:
         const std::size_t segment_offset = align_up(stream_offset + stream_bytes);
         const std::size_t histogram_offset = align_up(segment_offset + segment_bytes);
         const std::size_t frequency_offset = align_up(histogram_offset + kHistogramBytes);
-        const std::size_t total_bytes = frequency_offset + kFrequencyBytes;
+        const std::size_t error_offset = align_up(frequency_offset + kFrequencyBytes);
+        const std::size_t total_bytes = error_offset + align_up(sizeof(std::uint32_t));
         core::Result<DeviceBuffer, core::ResourceError> scratch =
             DeviceBuffer::allocate(total_bytes);
         if (!scratch) {
@@ -315,6 +330,7 @@ public:
         auto* const context_histogram = stream_histogram + kStreamCount * 256;
         auto* const stream_freq = reinterpret_cast<std::uint16_t*>(base + frequency_offset);
         auto* const context_freq = stream_freq + kStreamCount * 256;
+        auto* const error = reinterpret_cast<std::uint32_t*>(base + error_offset);
 
         std::uint64_t offset = 0;
         for (const std::vector<std::byte>& stream : job.streams) {
@@ -338,9 +354,9 @@ public:
         // Zero both the histograms and the frequency tables: an empty context
         // keeps a zero table (its presence bit must stay clear), and the
         // normalize kernel only writes contexts with samples.
-        if (const cudaError_t status = cudaMemsetAsync(base + histogram_offset, 0,
-                                                      kHistogramBytes + kFrequencyBytes,
-                                                      stream_.handle());
+        if (const cudaError_t status = cudaMemsetAsync(
+                base + histogram_offset, 0,
+                kHistogramBytes + kFrequencyBytes + sizeof(std::uint32_t), stream_.handle());
             status != cudaSuccess) {
             return {BackendError::kDeviceError, Status::kOk};
         }
@@ -359,6 +375,7 @@ public:
         args.context_histogram = context_histogram;
         args.stream_freq = stream_freq;
         args.context_freq = context_freq;
+        args.error = error;
         args.stream = stream_.handle();
         if (const cudaError_t status = detail::rans_model_histogram_launch(args);
             status != cudaSuccess) {
@@ -371,6 +388,16 @@ public:
         if (const core::Result<void, core::ResourceError> synchronized = stream_.synchronize();
             !synchronized) {
             return {BackendError::kDeviceError, Status::kOk};
+        }
+
+        std::uint32_t normalize_error = 0;
+        if (const core::Result<void, core::ResourceError> copied =
+                copy_d2h(error, &normalize_error, sizeof(normalize_error));
+            !copied) {
+            return {BackendError::kDeviceError, Status::kOk};
+        }
+        if (normalize_error != 0) {
+            return {BackendError::kOk, Status::kInvalid};  // a table could not be normalized
         }
 
         std::vector<std::uint16_t> frequencies(2 * kStreamCount * 256);

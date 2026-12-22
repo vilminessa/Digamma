@@ -71,6 +71,26 @@ void store_u32_le(std::byte* out, std::uint32_t value) noexcept {
     return true;
 }
 
+// Drains the stream on an early return so the DeviceBuffers of the caller can
+// be destroyed (freed) only after the queued copies/kernels stopped using
+// them. The successful path dismisses it after its own synchronize.
+class StreamDrain {
+public:
+    explicit StreamDrain(cudaStream_t stream) : stream_(stream) {}
+    ~StreamDrain() {
+        if (!dismissed_) {
+            cudaStreamSynchronize(stream_);  // best effort: the error is returned by the caller
+        }
+    }
+    StreamDrain(const StreamDrain&) = delete;
+    StreamDrain& operator=(const StreamDrain&) = delete;
+    void dismiss() noexcept { dismissed_ = true; }
+
+private:
+    cudaStream_t stream_ = nullptr;
+    bool dismissed_ = false;
+};
+
 // One device scratch buffer carved into aligned regions.
 class Scratch {
 public:
@@ -166,6 +186,9 @@ core::Result<RansEncodeLitStats, core::ResourceError> rans_encode_lit_frames(
         }
         slots.emplace_back(start, end);
         total_symbols += frame.symbols.size();
+        if (total_symbols > std::numeric_limits<std::uint32_t>::max()) {
+            return core::ResourceError::kInvalidArgument;  // u32 symbol offsets in staging
+        }
     }
     std::sort(slots.begin(), slots.end());
     for (std::size_t index = 1; index < slots.size(); ++index) {
@@ -225,6 +248,7 @@ core::Result<RansEncodeLitStats, core::ResourceError> rans_encode_lit_frames(
     DeviceBuffer payload = std::move(payload_buffer).value();
 
     // --- Upload ------------------------------------------------------------
+    StreamDrain drain(stream.handle());
     const auto upload = [&stream](void* destination, const void* source,
                                   std::size_t bytes) -> core::ResourceError {
         if (bytes == 0) {
@@ -286,6 +310,7 @@ core::Result<RansEncodeLitStats, core::ResourceError> rans_encode_lit_frames(
         !synchronized) {
         return synchronized.error();
     }
+    drain.dismiss();
 
     // --- Read back and assemble the frames ---------------------------------
     std::vector<std::uint32_t> states(frames.size() * lanes);
@@ -354,10 +379,17 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
     const std::uint32_t header_stride = 4u + 8u * lanes;
     std::uint64_t header_bytes = 0;
     std::uint64_t payload_bytes = 0;
+    std::uint64_t total_raw = 0;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> slots;
+    slots.reserve(frames.size());
     for (const RansDecodeLitInput& frame : frames) {
         if (frame.raw_size == 0 || frame.frame.size() < header_stride ||
             load_u32_le(frame.frame.data()) != frame.raw_size) {
             return core::ResourceError::kInvalidArgument;
+        }
+        const std::size_t payload_size = frame.frame.size() - header_stride;
+        if (payload_size > std::numeric_limits<std::uint32_t>::max()) {
+            return core::ResourceError::kInvalidArgument;  // u32 staging offsets below
         }
         std::uint64_t lane_total = 0;
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
@@ -367,14 +399,28 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
                 return core::ResourceError::kInvalidArgument;
             }
         }
-        if (lane_total != frame.frame.size() - header_stride) {
+        if (lane_total != payload_size) {
             return core::ResourceError::kInvalidArgument;
         }
         if (static_cast<std::uint64_t>(frame.out_offset) + frame.raw_size > output.size()) {
             return core::ResourceError::kInvalidArgument;
         }
+        slots.emplace_back(frame.out_offset,
+                           static_cast<std::uint64_t>(frame.out_offset) + frame.raw_size);
         header_bytes += header_stride;
         payload_bytes += lane_total;
+        total_raw += frame.raw_size;
+    }
+    // Same contract as the generic decode: the frames cover the output
+    // exactly and do not overlap.
+    if (total_raw != output.size()) {
+        return core::ResourceError::kInvalidArgument;
+    }
+    std::sort(slots.begin(), slots.end());
+    for (std::size_t index = 1; index < slots.size(); ++index) {
+        if (slots[index].first < slots[index - 1].second) {
+            return core::ResourceError::kInvalidArgument;
+        }
     }
     RansDecodeLitStats stats;
     stats.frames = frames.size();
@@ -462,6 +508,7 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
     }
 
     // --- Upload ------------------------------------------------------------
+    StreamDrain drain(stream.handle());
     const auto upload = [&stream](void* destination, const void* source,
                                   std::size_t bytes) -> core::ResourceError {
         if (bytes == 0) {
@@ -520,6 +567,7 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
         !synchronized) {
         return synchronized.error();
     }
+    drain.dismiss();
 
     // --- Read back ---------------------------------------------------------
     std::vector<std::uint8_t> statuses(frames.size());

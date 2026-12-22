@@ -8,12 +8,18 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "cuda_test_util.hpp"
 #include "dglz2_test_support.hpp"
+#include "digamma/codec/detail/dglz2/streams.hpp"
+#include "digamma/codec/detail/lz/varint.hpp"
+#include "digamma/codec/detail/rans/model.hpp"
+#include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
+#include "digamma/codec/rans/codec.hpp"
 #include "digamma/cuda/dglz2_block_backend.hpp"
 #include "test.hpp"
 
@@ -67,7 +73,101 @@ std::vector<std::byte> cpu_decode(std::span<const std::byte> payload, std::uint3
     return out;
 }
 
+// A DGLZ2 payload whose ML value is 0xFF + the canonical LEB128 of
+// (0xFFFFFFFD - 255): matchlen_code = 0xFFFFFFFD, so matchlen_code + 3 wraps
+// to 0 in u32. The CPU reference checks the sum in u64 and returns kCorrupt.
+std::vector<std::byte> crafted_matchlen_overflow_payload() {
+    using namespace digamma::codec;
+    constexpr std::uint32_t lanes = 8;
+    rans::FrequencyTable uniform{};
+    uniform.freq.fill(16);
+    rans::build_cum(uniform.freq, uniform.cum);
+    const rans::CoderParams coder;
+
+    const auto encode_frame = [&](std::span<const std::byte> symbols) {
+        rans::EncoderOutput encoded;
+        REQUIRE_EQ(rans::encode(symbols, uniform, coder, lanes, encoded), rans::Status::kOk);
+        std::vector<std::byte> frame;
+        REQUIRE_EQ(rans::write_frame(encoded, static_cast<std::uint32_t>(symbols.size()), frame),
+                   rans::Status::kOk);
+        return frame;
+    };
+
+    const std::array<std::byte, 4> literals{std::byte{'a'}, std::byte{'a'}, std::byte{'a'},
+                                           std::byte{'a'}};
+    const std::array<std::byte, 1> ll{std::byte{4}};
+    const std::array<std::byte, 1> zero{std::byte{0}};
+    std::vector<std::byte> ml{std::byte{0xFF}};
+    {
+        std::array<std::byte, 8> bytes{};
+        const std::size_t written = lz::encode_uleb128(0xFFFFFFFDu - 255, bytes);
+        REQUIRE(written > 0);
+        ml.insert(ml.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(written));
+    }
+
+    const std::vector<std::byte> lit_frame = encode_frame(literals);
+    const std::vector<std::byte> ll_frame = encode_frame(ll);
+    const std::vector<std::byte> ml_frame = encode_frame(ml);
+    const std::vector<std::byte> d_frame = encode_frame(zero);
+
+    dglz2::BlockHeader header;
+    header.flags = dglz2::kHdrFlagWindowBlock;
+    header.uncompressed_size = 10;
+    header.segment_shift = 16;
+    header.stream_mask = 0x3F;  // LIT, LL, ML, D0, D1, D2
+    header.num_segments = 1;
+    std::vector<std::byte> payload = dglz2::encode_block_header(header);
+    for (int stream = 0; stream < 6; ++stream) {
+        for (const std::uint16_t frequency : uniform.freq) {
+            payload.push_back(static_cast<std::byte>(frequency & 0xFFu));
+            payload.push_back(static_cast<std::byte>((frequency >> 8) & 0xFFu));
+        }
+    }
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 6> entries{
+        std::pair{4u, static_cast<std::uint32_t>(lit_frame.size())},
+        std::pair{1u, static_cast<std::uint32_t>(ll_frame.size())},
+        std::pair{static_cast<std::uint32_t>(ml.size()),
+                  static_cast<std::uint32_t>(ml_frame.size())},
+        std::pair{1u, static_cast<std::uint32_t>(d_frame.size())},
+        std::pair{1u, static_cast<std::uint32_t>(d_frame.size())},
+        std::pair{1u, static_cast<std::uint32_t>(d_frame.size())}};
+    for (const auto& [raw, comp] : entries) {
+        for (const std::uint32_t value : {raw, comp}) {
+            for (int index = 0; index < 4; ++index) {
+                payload.push_back(static_cast<std::byte>((value >> (8 * index)) & 0xFFu));
+            }
+        }
+    }
+    for (const std::vector<std::byte>* frame :
+         {&lit_frame, &ll_frame, &ml_frame, &d_frame, &d_frame, &d_frame}) {
+        payload.insert(payload.end(), frame->begin(), frame->end());
+    }
+    return payload;
+}
+
 }  // namespace
+
+TEST(cuda_dglz2_block_backend_matchlen_overflow) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    const std::vector<std::byte> payload = crafted_matchlen_overflow_payload();
+    constexpr std::uint32_t size = 10;
+    const digamma::codec::dglz2::CodecParams params;
+
+    std::vector<std::byte> cpu_out(size);
+    REQUIRE_EQ(digamma::codec::dglz2::decompress_into(payload, cpu_out, params, kMaxBlockSize),
+               Status::kCorrupt);
+
+    const std::unique_ptr<digamma::codec::dglz2::BlockBackend> backend =
+        digamma::cuda::make_cuda_block_backend();
+    std::vector<std::byte> gpu_out(size);
+    std::array<Status, 1> statuses{Status::kOk};
+    const BlockDecodeJob job{payload, size, kMaxBlockSize, params, 0};
+    REQUIRE_EQ(backend->decode(std::span<const BlockDecodeJob>(&job, 1), gpu_out, statuses),
+               BackendError::kOk);
+    REQUIRE_EQ(statuses[0], Status::kCorrupt);
+}
 
 TEST(cuda_dglz2_block_backend_decodes_cpu_payloads) {
     if (!require_gpu(__func__)) {

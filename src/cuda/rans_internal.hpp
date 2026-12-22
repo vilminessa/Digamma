@@ -114,6 +114,7 @@ struct RansModelLaunchArgs {
     std::uint64_t* context_histogram = nullptr;   // device [8][256]
     std::uint16_t* stream_freq = nullptr;         // device [8][256]
     std::uint16_t* context_freq = nullptr;        // device [8][256]
+    std::uint32_t* error = nullptr;               // device, 1 = normalize failed
     cudaStream_t stream = nullptr;
 };
 
