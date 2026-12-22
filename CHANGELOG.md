@@ -101,12 +101,24 @@ of the first unreleased version.
 - **ByteSource**: one random-access source shared by the format and core
   readers. Canonical LEB128 moved into the codec layer, so `Digamma::codec`
   no longer depends on `util`.
+- **tests**: a `DIGAMMA_SWEEP=1`-gated DGLZ2 parameter sweep report
+  (`tests/unit/codec/dglz2/sweep_test.cpp`) over segment shift, lanes,
+  adaptive and preset on six corpora; it prints `[sweep]` payload-size and
+  decode-time lines and is skipped in a normal ctest run.
 
 ### Changed
 
 - DGLZ2: the `fast` preset now searches all repeat-distance candidates
   (`rep0..rep3`) like `max`; the REP search width is a parser option instead
   of a preset difference (`docs/DGLZ2.md`).
+- DGLZ2 parser: a chain match whose distance is already in the REP state is
+  emitted as a REP code with the canonical (earliest) slot and updates the MTF
+  state exactly like the decoder, so D0/D1/D2 are not written for it.
+- DGLZ2 parser: candidates are ranked by estimated bit benefit
+  (`8·length − price`) instead of length alone, while the lazy step stays
+  length-based (only a longer match at the next position defers). The JSON
+  corpora shrink by 2–4 bytes in both the `max` and `auto` configurations
+  (`docs/DGLZ2.md` §8).
 - The CLI now reports and acts on the real feature set of `a/x/e/l/t/i`
   instead of the stub behaviour (see `docs/CLI.md`).
 - Codec parameters are taken from the TOC codec table, not duplicated in the
@@ -151,6 +163,7 @@ of the first unreleased version.
   available instead of failing on driverless CI runners.
 - STORE-path copies use `memmove` semantics, so overlapping input and output
   spans are safe.
+- `bench/perf_gate.py aa` no longer fails when `--json` is omitted.
 
 ### Security
 
