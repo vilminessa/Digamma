@@ -38,7 +38,12 @@ MatchFinder::MatchFinder(std::span<const std::byte> data, MatchFinderParams para
     // The head table scales with the block: 16 bits for tiny blocks up to
     // 22 bits (16 MiB of head entries) for blocks of 8 MiB and more.
     hash_bits_ = hash_bits_for_size(data_.size());
+    // The chainless 4-byte head is a quarter of the 5-byte one: it holds a
+    // single position per bucket, so a smaller table keeps it cache-resident
+    // while the 5-byte chain carries the deep search.
+    hash4_bits_ = hash_bits_ - 2;
     head_.assign(std::size_t{1} << hash_bits_, lz::kNil);
+    head4_.assign(std::size_t{1} << hash4_bits_, lz::kNil);
     prev_.assign(data_.size(), lz::kNil);
 }
 
@@ -49,6 +54,12 @@ std::uint32_t MatchFinder::hash5(std::uint32_t position) const noexcept {
     return mixed >> (32 - hash_bits_);
 }
 
+std::uint32_t MatchFinder::hash4(std::uint32_t position) const noexcept {
+    // Same multiplicative hash as the v1 match finder.
+    const std::uint32_t low = lz::load_u32_le(data_.data() + position);
+    return (low * lz::kHashMul) >> (32 - hash4_bits_);
+}
+
 std::optional<std::uint32_t> MatchFinder::insert_upto_and_hash(std::uint32_t position) {
     const std::uint32_t n = static_cast<std::uint32_t>(data_.size());
     if (position > n) {
@@ -56,10 +67,22 @@ std::optional<std::uint32_t> MatchFinder::insert_upto_and_hash(std::uint32_t pos
     }
     while (inserted_ < position) {
         const std::uint32_t current = inserted_++;
+        if (static_cast<std::size_t>(current) + 4 > data_.size()) {
+            continue;  // no full 4-byte hash near the end of the input
+        }
+        // Both tables are filled from one 32-bit load: the 4-byte head keeps
+        // the newest position per bucket (no chain), the 5-byte chain adds the
+        // 5th byte and links through prev_. Every position of the 5-byte chain
+        // is also in the 4-byte head, so the h4 head is never older than an h5
+        // candidate for the same match.
+        const std::uint32_t low = lz::load_u32_le(data_.data() + current);
+        head4_[(low * lz::kHashMul) >> (32 - hash4_bits_)] = current;
         if (static_cast<std::size_t>(current) + 5 > data_.size()) {
             continue;  // no full 5-byte hash near the end of the input
         }
-        const std::uint32_t hash = hash5(current);
+        const std::uint32_t high = std::to_integer<std::uint32_t>(data_[current + 4]);
+        const std::uint32_t mixed = (low * 0x9E3779B1u) ^ (high * 0x85EBCA77u);
+        const std::uint32_t hash = mixed >> (32 - hash_bits_);
         prev_[current] = head_[hash];
         head_[hash] = current;
     }
@@ -125,6 +148,31 @@ std::optional<Match> MatchFinder::find_best(std::uint32_t position, std::uint32_
         static_cast<std::uint32_t>(std::min<std::size_t>(data_.size() - position, max_len));
     std::uint32_t best_length = lz::kMinMatchEnc - 1;
     std::uint32_t best_distance = 0;
+
+    // Probe the chainless 4-byte head first: it holds the newest position of
+    // the 4-byte bucket, so a 4-byte match at a new distance (whose 5th byte
+    // differs, invisible to the 5-byte chain) is found here. Seeding
+    // best_length with its length is safe: every position of the 5-byte chain
+    // shares the 4-byte prefix and is no newer than the h4 head, so an equal
+    // length from the chain cannot have a shorter distance.
+    const std::uint32_t h4_candidate = head4_[hash4(position)];
+    if (h4_candidate != lz::kNil && h4_candidate < position &&
+        position - h4_candidate <= max_window_) {
+        const std::uint32_t length =
+            match_length(h4_candidate, position, max_length, best_length);
+        if (length > best_length) {
+            best_length = length;
+            best_distance = position - h4_candidate;
+        }
+    }
+    // Same early-out as the chain loop: a h4 match that already reaches
+    // nice_len or the length cap is kept instead of letting a longer, farther
+    // chain match override it.
+    if (best_distance != 0 &&
+        (best_length >= params_.nice_len || best_length >= max_length)) {
+        return Match{best_length, best_distance};
+    }
+
     std::uint32_t depth = 0;
     std::uint32_t candidate = head_[hash];
     while (candidate != lz::kNil && depth < params_.max_chain) {

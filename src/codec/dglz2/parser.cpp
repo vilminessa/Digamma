@@ -170,7 +170,18 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
             // D0/D1/D2 bytes and keeps the move-to-front update in sync with
             // what the decoder will do.
             const int rep_index = options.rep ? reps.find(chain->distance) : -1;
-            best = Candidate{chain->length, chain->distance, rep_index};
+            // A chain match of exactly kMinMatchEnc bytes at a NEW distance
+            // does not pay for its token: ML + the REP "new" code (or no REP
+            // stream) + D0/D1/D2 + the LL run split. Measured with the 4-byte
+            // head probe on the ratio report: accepting it grows random_4m
+            // from 4200013 B to 4230496 B (max, +30483 B) and from 4196504 B
+            // to 4222258 B (auto, +25754 B); with the guard random_4m stays at
+            // the baseline sizes while json/json_256k/json_1m still shrink.
+            // A REP match (rep_index >= 0) costs about one bit, and a match
+            // longer than kMinMatchEnc carries enough gain, so both stay.
+            if (chain->length > lz::kMinMatchEnc || rep_index >= 0) {
+                best = Candidate{chain->length, chain->distance, rep_index};
+            }
         }
     }
     if (!options.rep) {

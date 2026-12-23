@@ -11,6 +11,14 @@
 //
 // A 5-byte hash keeps chains shorter than v1's 4-byte hash on the same table
 // size, so the same chain budget explores better candidates.
+//
+// A second, chainless head4[1 << (hash_bits - 2)] holds the newest position
+// with a given 4-byte hash. It is probed once before the chain walk: a 4-byte
+// match at a new distance never appears in the 5-byte chain (its 5th byte
+// differs), and every position of the h5 chain also shares the 4-byte prefix,
+// so the h4 head is never older than the h5 head for a true match. A quarter
+// of the size of head keeps the extra memory at 2^(bits-2) entries instead of
+// doubling the head table.
 
 #include <algorithm>
 #include <bit>
@@ -86,12 +94,15 @@ public:
 
 private:
     [[nodiscard]] std::uint32_t hash5(std::uint32_t position) const noexcept;
+    [[nodiscard]] std::uint32_t hash4(std::uint32_t position) const noexcept;
 
     std::span<const std::byte> data_;
     MatchFinderParams params_;
     std::uint32_t max_window_;
     std::uint32_t hash_bits_ = 16;
+    std::uint32_t hash4_bits_ = 14;
     std::vector<std::uint32_t> head_;
+    std::vector<std::uint32_t> head4_;
     std::vector<std::uint32_t> prev_;
     std::uint32_t inserted_ = 0;
 };

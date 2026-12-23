@@ -299,27 +299,27 @@ TEST(compress_is_deterministic_with_rep) {
 }
 
 TEST(cost_aware_rep_beats_a_longer_chain_match) {
-    // A 4-byte REP0 match against a 5-byte chain match at distance 70000. One
-    // REP symbol costs ~1 bit, a new distance spends its REP code plus
-    // D0/D1/D2 (~21 bits), so the shorter REP match saves 12 bits more; a pure
-    // length ordering keeps the chain match, and a one-byte search floor never
-    // even measures the 4-byte REP.
+    // A 4-byte REP0 match against a 5-byte chain match at a longer distance.
+    // One REP symbol costs ~1 bit, a new distance spends its REP code plus
+    // D0/D1/D2 (~20 bits), so the shorter REP match saves more bits than the
+    // chain match's extra byte is worth; a pure length ordering keeps the
+    // chain match.
     //
-    // Layout on filler that never contains 'A' (every byte >= 0x80):
-    //   1000:  "AAAAX"   <- the chain target
-    //   71000: "AAAAX"   <- and data[70999] = 'A': the run is 70999..71003,
-    //                       so the chain match is 5 bytes at distance 70000
-    //                       and the REP0 match is 4 bytes.
-    std::vector<std::byte> data = dglz2_test::random_bytes(72000, 1);
-    for (std::byte& value : data) {
-        value = static_cast<std::byte>(std::to_integer<std::uint8_t>(value) | 0x80u);
-    }
-    constexpr std::uint32_t kFar = 1000;
-    constexpr std::uint32_t kPosition = kFar + 70000;
-    const std::vector<std::byte> pattern = dglz2_test::bytes_from("AAAAX");
-    std::copy(pattern.begin(), pattern.end(), data.begin() + static_cast<std::ptrdiff_t>(kFar));
-    std::copy(pattern.begin(), pattern.end(), data.begin() + static_cast<std::ptrdiff_t>(kPosition));
-    data[kPosition - 1] = std::byte{'A'};
+    // Layout on unique filler (byte i at position i, so no unplanted 4-gram
+    // repeats inside the buffer):
+    //   40, 90:  "pqrst"   <- the 5-byte match at distance 50 puts 50 at REP0
+    //   100:     "uvwxz"
+    //   150:     "uvwx"    <- newest "uvwx": a 4-byte REP0 match
+    //   200:     "uvwxz"   <- chain: 5 bytes at distance 100;
+    //                          REP0:  4 bytes at distance 50
+    // The planted byte values only occur in the filler after position 240, so
+    // they cannot disturb the parse before 200.
+    std::vector<std::byte> data = increasing_filler(250);
+    plant(data, 40, {0xF1, 0xF2, 0xF3, 0xF4, 0xF5});
+    plant(data, 90, {0xF1, 0xF2, 0xF3, 0xF4, 0xF5});
+    plant(data, 100, {0xF6, 0xF7, 0xF8, 0xF9, 0xFB});
+    plant(data, 150, {0xF6, 0xF7, 0xF8, 0xF9});
+    plant(data, 200, {0xF6, 0xF7, 0xF8, 0xF9, 0xFB});
 
     for (const bool use_max : {false, true}) {
         Config config;
@@ -327,11 +327,28 @@ TEST(cost_aware_rep_beats_a_longer_chain_match) {
         const ParseOptions options = parse_options_for(config);
         const std::vector<Token> tokens = parse(data, options);
         check_mtf_invariant(data, tokens, options);
-        const Token* match = match_at(tokens, kPosition);
-        REQUIRE(match != nullptr);
-        REQUIRE_EQ(match->length, 4u);
-        REQUIRE_EQ(match->distance, 1u);
-        REQUIRE_EQ(match->rep_index, std::int8_t{0});
+        expect_match(tokens, 90, 5, 50, -1);  // REP0 becomes 50
+        expect_match(tokens, 200, 4, 50, 0);  // the shorter REP wins on price
+    }
+}
+
+TEST(chain_match_rejects_a_four_byte_new_distance) {
+    // With the 4-byte head probe a 4-byte chain match at a new distance is
+    // found, but it does not pay for its token (ML + new REP + D0/D1/D2):
+    // the parser must reject it. A 5-byte match at the same distance stays.
+    std::vector<std::byte> data = increasing_filler(100);
+    plant(data, 0, {0xF1, 0xF2, 0xF3, 0xF4});
+    plant(data, 20, {0xF1, 0xF2, 0xF3, 0xF4});
+    plant(data, 40, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+    plant(data, 60, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+
+    for (const bool rep : {false, true}) {
+        ParseOptions options = parse_options_for(Config{});
+        options.rep = rep;
+        const std::vector<Token> tokens = parse(data, options);
+        check_mtf_invariant(data, tokens, options);
+        REQUIRE(match_at(tokens, 20) == nullptr);
+        expect_match(tokens, 60, 5, 20, -1);
     }
 }
 
@@ -372,7 +389,12 @@ TEST(price_floor_tracks_the_price_discount) {
         for (const bool use_max : {false, true}) {
             Config config;
             config.max = use_max;
-            const ParseOptions options = parse_options_for(config);
+            ParseOptions options = parse_options_for(config);
+            // Greedy: the 4-byte head also finds a new 4-byte match one byte
+            // later (data[1101..1104] repeats data[101..104]), and the lazy
+            // step would defer the token under test to it. This test pins the
+            // candidate choice at kPosition, not the lazy rule.
+            options.match_finder.lazy = 0;
             const std::vector<Token> tokens = parse(buffer, options);
             check_mtf_invariant(buffer, tokens, options);
             expect_match(tokens, kPosition, scenario.expected_length,

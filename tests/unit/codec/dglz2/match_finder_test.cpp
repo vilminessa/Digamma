@@ -108,3 +108,55 @@ TEST(find_best_needs_a_full_five_byte_hash) {
     finder.insert_upto(4);
     REQUIRE(!finder.find_best(0).has_value());
 }
+
+TEST(find_best_probes_the_four_byte_head) {
+    // "abcd" repeats with a different 5th byte: the 5-byte chain cannot see
+    // the second occurrence, the chainless 4-byte head can.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("abcdQ----abcdR");
+    MatchFinder finder(data, MatchFinderParams{});
+    finder.insert_upto(9);
+    const std::optional<Match> match = finder.find_best(9);
+    REQUIRE(match.has_value());
+    REQUIRE_EQ(match->length, 4u);
+    REQUIRE_EQ(match->distance, 9u);
+}
+
+TEST(find_best_probes_the_four_byte_head_at_odd_positions) {
+    // The earlier "abcd" sits at position 1 (odd): the 4-byte head must be
+    // filled for every position, not only for even ones.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("XabcdQ---XabcdR");
+    MatchFinder finder(data, MatchFinderParams{});
+    finder.insert_upto(10);
+    const std::optional<Match> match = finder.find_best(10);
+    REQUIRE(match.has_value());
+    REQUIRE_EQ(match->length, 4u);
+    REQUIRE_EQ(match->distance, 9u);
+}
+
+TEST(find_best_keeps_a_five_byte_match_behind_the_four_byte_head) {
+    // The newest 4-byte occurrence only matches four bytes ("abcdX"), an older
+    // one matches all five ("abcde"): the 5-byte chain must still win.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("abcde---abcdX---abcde");
+    MatchFinder finder(data, MatchFinderParams{});
+    finder.insert_upto(16);
+    const std::optional<Match> match = finder.find_best(16);
+    REQUIRE(match.has_value());
+    REQUIRE_EQ(match->length, 5u);
+    REQUIRE_EQ(match->distance, 16u);
+}
+
+TEST(find_best_four_byte_probe_respects_the_window) {
+    // Same input as above: the 4-byte match is at distance 9. A window of 9
+    // includes it, a window of 8 excludes it.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("abcdQ----abcdR");
+    MatchFinder in_window(data, MatchFinderParams{}, 9);
+    in_window.insert_upto(9);
+    const std::optional<Match> match = in_window.find_best(9);
+    REQUIRE(match.has_value());
+    REQUIRE_EQ(match->length, 4u);
+    REQUIRE_EQ(match->distance, 9u);
+
+    MatchFinder out_of_window(data, MatchFinderParams{}, 8);
+    out_of_window.insert_upto(9);
+    REQUIRE(!out_of_window.find_best(9).has_value());
+}
