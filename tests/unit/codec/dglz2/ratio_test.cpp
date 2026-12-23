@@ -4,6 +4,8 @@
 // probe reproduces compress() byte for byte.
 //
 // Timing runs are configurable through DIGAMMA_TIMING_RUNS (default 5).
+// DIGAMMA_ORDER1_GATE=1 enables the strict MDE gate (see order1_ratio_report).
+// DIGAMMA_ORDER1_JSON=<path> writes the order-1 gain/MDE summary as JSON.
 
 #include <algorithm>
 #include <array>
@@ -85,6 +87,7 @@ namespace digamma::codec::dglz2 {
 #define decode_token_streams dglz2_probe_decode_token_streams
 #define decompress dglz2_probe_decompress
 #define decompress_into dglz2_probe_decompress_into
+#define decompress_into_limited dglz2_probe_decompress_into_limited
 #define params_of dglz2_probe_params_of
 #define reconstruct dglz2_probe_reconstruct
 #include "dglz2.cpp"
@@ -93,6 +96,7 @@ namespace digamma::codec::dglz2 {
 #undef decode_token_streams
 #undef decompress
 #undef decompress_into
+#undef decompress_into_limited
 #undef params_of
 #undef reconstruct
 
@@ -676,8 +680,40 @@ TEST(order1_ratio_report) {
     const auto [micro8, mde8] = summarize(gains8);
     std::cout << "[order1] micro gain k=4: " << fixed(micro4, 2) << "% (MDE " << fixed(mde4, 2)
               << "%), k=8: " << fixed(micro8, 2) << "% (MDE " << fixed(mde8, 2) << "%)\n";
-    // The gate: at least 3% micro gain for the recommended order-1 width.
+    // Machine-readable summary for bench/perf_gate.py (MICRO profile:
+    // min_gain 0.03, max_mde 0.015). Gains are fractions, not percents.
+    const std::string order1_json = env_string("DIGAMMA_ORDER1_JSON");
+    if (!order1_json.empty()) {
+        std::ofstream file(order1_json, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            std::cout << "[order1] cannot write " << order1_json << "\n";
+        } else {
+            file << std::fixed << std::setprecision(4);
+            file << "{\n  \"schema\": 1,\n  \"order1\": {\n";
+            file << "    \"k\": " << static_cast<int>(digamma::codec::dglz2::kOrder1LitCtxBits) << ",\n";
+            file << "    \"micro_gain\": " << micro8 / 100.0 << ",\n";
+            file << "    \"mde\": " << mde8 / 100.0 << ",\n";
+            file << "    \"micro_gain_k4\": " << micro4 / 100.0 << ",\n";
+            file << "    \"mde_k4\": " << mde4 / 100.0 << ",\n";
+            file << "    \"corpora\": [";
+            for (std::size_t index = 0; index < corpora.size(); ++index) {
+                file << (index == 0 ? "\n" : ",\n");
+                file << "      {\"name\": \"" << corpora[index].name
+                     << "\", \"gain\": " << gains8[index] / 100.0 << "}";
+            }
+            file << "\n    ]\n  }\n}\n";
+        }
+    }
+    // The gate: at least 3% micro gain for the recommended order-1 width, and
+    // the gain must clear its own noise floor (a regression hidden under the
+    // MDE still fails).
     REQUIRE(micro8 >= 3.0);
+    REQUIRE(micro8 - mde8 > 0.0);
+    // The 1.5% MDE budget is the decision gate, not a unit-test gate while the
+    // clean measurement is above it: enable it explicitly (DIGAMMA_ORDER1_GATE=1).
+    if (env_flag("DIGAMMA_ORDER1_GATE")) {
+        REQUIRE(mde8 <= 1.5);
+    }
 
     // Speed on 256 KiB of prose: compress + decompress, best of 3.
     std::cout << "[order1] speed prose_256k (compress+decompress, best of 3)\n";
