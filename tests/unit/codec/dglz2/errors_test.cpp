@@ -14,6 +14,7 @@
 #include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
+#include "workspace.hpp"  // src/codec/dglz2/workspace.hpp (internal)
 
 // --- failing allocator -------------------------------------------------------
 // Same approach as the DGLZ errors test: replace the global allocation
@@ -429,6 +430,69 @@ TEST(error_global_raw_budget) {
     }
     REQUIRE(streams >= 5);
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_decode_memory_limit_before_allocation) {
+    // A tiny payload that declares a 16 MiB block and a 16 MiB stream: the
+    // decoder must refuse it from the directory alone, before reserving the
+    // stream buffers.
+    const std::vector<std::byte> data = sample();
+    const std::uint32_t declared = 16u << 20;
+    std::vector<std::byte> payload = sample_payload();
+    const Layout layout = layout_of(payload);
+    const std::size_t entry = first_frame_entry(payload, layout);
+    REQUIRE(entry < layout.entry_count);
+    store_u32(payload, 4, declared);                                    // header size
+    store_u32(payload, layout.directory_offset + entry * 8, declared);  // raw_size
+
+    const auto params = params_of(Config{});
+    std::vector<std::byte> out(declared);
+    using digamma::codec::dglz2::decompress_into_limited;
+    using digamma::codec::dglz2::kMaxBlockSize;
+
+    // Below the declared peak, even a failing allocator never sees the
+    // reserve: the answer is the limit status, not out-of-memory.
+    {
+        const FailWindow window(1u << 20);
+        REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 4u << 20),
+                   Status::kInvalid);
+    }
+    // Without the cap the same payload does reserve (and runs out of memory
+    // here) ...
+    {
+        const FailWindow window(1u << 20);
+        REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 0),
+                   Status::kOutOfMemory);
+    }
+    // ... and with real memory it reaches the frame/directory disagreement:
+    // the cap only ever cuts a decode short, it never changes a result.
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 0), Status::kCorrupt);
+}
+
+TEST(decode_memory_limit_boundary) {
+    // The estimate is exact for the three big buffers (streams + arena +
+    // output), so the peak itself passes and one byte less does not.
+    const std::vector<std::byte> data = sample();
+    const std::vector<std::byte> payload = sample_payload();
+    const Layout layout = layout_of(payload);
+    const auto totals = dglz2_test::stream_raw_totals(payload, layout);
+    std::uint64_t raw = 0;
+    for (const std::uint64_t total : totals) {
+        raw += total;
+    }
+    const std::uint64_t peak = 2 * raw + data.size();
+    const auto params = params_of(Config{});
+    std::vector<std::byte> out(data.size());
+    using digamma::codec::dglz2::decompress_into_limited;
+    using digamma::codec::dglz2::kMaxBlockSize;
+
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, peak), Status::kOk);
+    REQUIRE(out == data);
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, peak - 1),
+               Status::kInvalid);
+    // A generous limit decodes the same block.
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 1u << 30), Status::kOk);
+    REQUIRE(out == data);
 }
 
 TEST(error_flagged_stream_without_symbols) {

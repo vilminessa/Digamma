@@ -1,5 +1,7 @@
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -105,6 +107,37 @@ TEST(codec_option_requires_a_name) {
     const ParseResult missing = parse_args({"dgm", "a", "--codec", "archive.v6", "file.txt"});
     REQUIRE(!missing.ok());
     REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(max_decode_memory_option) {
+    const ParseResult plain = parse_args({"dgm", "x", "--max-decode-memory=64", "archive.v6"});
+    REQUIRE(plain.ok());
+    REQUIRE(plain.args.options.max_decode_memory.has_value());
+    REQUIRE_EQ(*plain.args.options.max_decode_memory, std::uint64_t{64} << 20);
+
+    const ParseResult suffixed = parse_args({"dgm", "t", "--max-decode-memory=1G", "archive.v6"});
+    REQUIRE(suffixed.ok());
+    REQUIRE_EQ(*suffixed.args.options.max_decode_memory, std::uint64_t{1} << 30);
+}
+
+TEST(max_decode_memory_option_rejects_bad_values) {
+    for (const char* value : {"", "0", "abc", "12X"}) {
+        const std::vector<std::string> argv = {"dgm", "x",
+                                              std::string("--max-decode-memory=") + value,
+                                              "archive.v6"};
+        const ParseResult result = digamma::cli::parse(argv);
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+    const ParseResult missing = parse_args({"dgm", "x", "--max-decode-memory", "archive.v6"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(help_lists_max_decode_memory) {
+    std::ostringstream out;
+    digamma::cli::print_help(out);
+    REQUIRE(out.str().find("--max-decode-memory") != std::string::npos);
 }
 
 TEST(operands_after_command) {

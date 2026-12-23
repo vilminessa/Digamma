@@ -48,6 +48,7 @@ inline constexpr std::uint32_t kDefaultStreamBlockSize = 4u << 20;  // 4 MiB
 //   max_total_in      total bytes accepted by push()/push_block()
 //   max_total_out     total bytes produced (decoded or compressed)
 //   max_block_payload largest encoded payload of one block
+//   max_decode_memory peak memory of decoding one block (see below)
 //   expected_total_out if set, finish() requires exactly this many output bytes
 struct StreamLimits {
     // u32 like the block header's size field: kNoLimit does not fit here, use
@@ -56,8 +57,25 @@ struct StreamLimits {
     std::uint64_t max_total_in = kNoLimit;
     std::uint64_t max_total_out = kNoLimit;
     std::uint64_t max_block_payload = kNoLimit;
+    // Estimated peak heap of decoding one block: token streams + entropy
+    // arena + output block. Checked before those buffers are allocated, so a
+    // tiny payload that declares huge streams is refused up front. kNoLimit
+    // (default) applies the process-wide default of set_decode_memory_limit()
+    // - 0 unless the `dgm` CLI was given --max-decode-memory; 0 disables the
+    // check; any other value is the cap in bytes. Only the DGLZ2 decoder can
+    // estimate its peak; the other codecs ignore this field.
+    std::uint64_t max_decode_memory = kNoLimit;
     std::uint64_t expected_total_out = kNoLimit;
 };
+
+// Process-wide decode memory cap in bytes, applied when a StreamLimits
+// leaves max_decode_memory at kNoLimit. It exists so the `dgm` CLI can apply
+// --max-decode-memory to the archive decoder without threading the option
+// through every layer; 0 (the default) means no cap. Thread-safe: decode
+// workers read it once per block. Embedders should set
+// StreamLimits::max_decode_memory instead.
+void set_decode_memory_limit(std::uint64_t bytes) noexcept;
+[[nodiscard]] std::uint64_t decode_memory_limit() noexcept;
 
 // One encoded block produced by CompressStream. `payload` points into the
 // stream's internal buffer and stays valid until the next call that produces a
@@ -278,8 +296,10 @@ struct BatchItemResult {
 // `results` is filled, the returned status is the first non-kOk one).
 //
 // Limits: only the per-block limits of StreamLimits are applied -
-// max_block_size (expected size) and max_block_payload (compressed payload of
-// one block, for STORE the payload itself). max_total_in, max_total_out and
+// max_block_size (expected size), max_block_payload (compressed payload of
+// one block, for STORE the payload itself) and max_decode_memory (estimated
+// decode peak, DGLZ2 only, same semantics as in DecompressStream).
+// max_total_in, max_total_out and
 // expected_total_out describe one byte stream and are ignored here: a batch
 // has no stream order or byte accounting to hang them on, so callers that need
 // aggregate limits check the payload/expected sizes themselves.

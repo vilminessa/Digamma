@@ -14,6 +14,7 @@
 // (source-local) because its members are codec internals.
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -65,5 +66,33 @@ struct DecodeWorkspace {
 [[nodiscard]] Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
                                      const CodecParams& params, std::uint32_t max_block_size,
                                      DecodeWorkspace& workspace) noexcept;
+
+// Same, with an explicit peak-memory cap for one block: before the token
+// streams and the entropy arena are allocated, the decoder checks
+// 2 * (sum of the directory raw sizes) + expected size against
+// `max_memory_bytes` and fails with kInvalid when it does not fit. 0 disables
+// the check. `workspace` may be null (a local workspace is used).
+[[nodiscard]] Status decompress_into_limited(std::span<const std::byte> payload,
+                                             std::span<std::byte> out, const CodecParams& params,
+                                             std::uint32_t max_block_size,
+                                             std::uint64_t max_memory_bytes,
+                                             DecodeWorkspace* workspace = nullptr) noexcept;
+
+// Process-wide default decode memory cap (0 = none) used when a decode call
+// carries no explicit cap. Set through the public set_decode_memory_limit()
+// of digamma/codec/stream.hpp. Inline so the probe TU of ratio_test.cpp, which
+// includes dglz2.cpp a second time, does not duplicate the symbol.
+inline std::atomic<std::uint64_t>& process_decode_memory_limit_storage() noexcept {
+    static std::atomic<std::uint64_t> limit{0};
+    return limit;
+}
+
+inline void set_process_decode_memory_limit(std::uint64_t bytes) noexcept {
+    process_decode_memory_limit_storage().store(bytes, std::memory_order_relaxed);
+}
+
+inline std::uint64_t process_decode_memory_limit() noexcept {
+    return process_decode_memory_limit_storage().load(std::memory_order_relaxed);
+}
 
 }  // namespace digamma::codec::dglz2

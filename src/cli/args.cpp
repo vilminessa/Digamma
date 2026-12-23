@@ -239,6 +239,7 @@ enum class OptionId {
     kOutputDir,
     kLevel,
     kStrictChecksums,
+    kMaxDecodeMemory,
     kDevice,
     kNoCpuFallback,
     kCpuFallback,
@@ -282,6 +283,7 @@ constexpr OptionSpec kOptions[] = {
     {"--dry-run", OptionId::kDryRun, ValueKind::kNone, 0},
     {"--no-auto-ext", OptionId::kNoAutoExt, ValueKind::kNone, 0},
     {"--strict-checksums", OptionId::kStrictChecksums, ValueKind::kNone, 0},
+    {"--max-decode-memory", OptionId::kMaxDecodeMemory, ValueKind::kRequired, kStyleEquals},
     {"--device", OptionId::kDevice, ValueKind::kRequired, kStyleEquals},
     {"--no-cpu-fallback", OptionId::kNoCpuFallback, ValueKind::kNone, 0},
     {"--cpu-fallback", OptionId::kCpuFallback, ValueKind::kNone, 0},
@@ -435,6 +437,17 @@ ParseResult parse(std::span<const std::string> argv) {
                 case OptionId::kStrictChecksums:
                     options.strict_checksums = true;
                     break;
+                case OptionId::kMaxDecodeMemory: {
+                    std::uint64_t bytes = 0;
+                    if (!parse_size(value, bytes) || bytes == 0) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid memory limit '" + std::string(value) +
+                                "' (expected SIZE with an optional K/M/G suffix; "
+                                "no suffix means MiB)");
+                    }
+                    options.max_decode_memory = bytes;
+                    break;
+                }
                 case OptionId::kDevice: {
                     core::ResourceLimits& resources = options.resources;
                     options.resources_requested = true;
@@ -685,6 +698,7 @@ void print_help(std::ostream& out) {
     out << "  --password[=PASS] set a password (not supported yet)\n";
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";
     out << "  --strict-checksums  fail on checksums this build cannot verify (x, e, t)\n";
+    out << "  --max-decode-memory=SIZE  cap the peak memory of decoding a block (K/M/G, no suffix = MiB)\n";
     out << "  --device=SPEC     auto, cpu, gpu, gpu:N or N\n";
     out << "  --cpu-fallback    allow falling back to the CPU (default)\n";
     out << "  --no-cpu-fallback forbid the CPU fallback\n";

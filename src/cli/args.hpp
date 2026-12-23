@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <iosfwd>
 #include <optional>
 #include <span>
@@ -75,6 +76,9 @@ struct Options {
     bool dry_run = false;                         // --dry-run
     std::optional<std::string> codec;              // --codec=NAME
     bool strict_checksums = false;                 // --strict-checksums
+    // --max-decode-memory=SIZE: cap on the estimated peak memory of decoding
+    // one block (DGLZ2); applied process-wide while the command runs.
+    std::optional<std::uint64_t> max_decode_memory;
 
     // An empty string means "ask for the password later".
     std::optional<std::string> password;  // -p[PASS], --password[=PASS]

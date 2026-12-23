@@ -1323,6 +1323,7 @@ private:
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                                  const CodecParams& params, std::uint32_t max_block_size,
                                  Backend* entropy_backend, TokenBlock& out,
+                                 std::uint64_t max_memory_bytes = 0,
                                  DecodeWorkspace* workspace = nullptr) {
     // Every scratch buffer of the block lives in the workspace: an external
     // one (batch decode) keeps its allocations across blocks, a local one
@@ -1553,6 +1554,19 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
     if (frame_cursor != payload.size()) {
         return Status::kCorrupt;  // bytes after the last frame
+    }
+    if (max_memory_bytes != 0) {
+        // Estimated peak of this block before anything large is allocated:
+        // the token streams (one byte per raw symbol), the entropy arena (the
+        // same symbols decoded once) and the output block. raw_budget already
+        // passed the 4N bound above, so 2 * raw_budget + expected_size cannot
+        // overflow.
+        const std::uint64_t peak = 2 * raw_budget + expected_size;
+        if (peak > max_memory_bytes) {
+            // Same status as every other StreamLimits violation: there is no
+            // separate "limit exceeded" status in the codec domain.
+            return Status::kInvalid;
+        }
     }
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) != 0) {
@@ -1805,10 +1819,11 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
 Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                    const CodecParams& params, std::uint32_t max_block_size,
-                   Backend* entropy_backend, std::vector<std::byte>& out) {
+                   Backend* entropy_backend, std::uint64_t max_memory_bytes,
+                   std::vector<std::byte>& out) {
     TokenBlock block;
     const Status status = decode_token_streams_impl(payload, expected_size, params, max_block_size,
-                                                    entropy_backend, block);
+                                                    entropy_backend, block, max_memory_bytes);
     if (!ok(status)) {
         return status;
     }
@@ -1880,8 +1895,8 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
                   Backend* entropy_backend) {
     try {
         std::vector<std::byte> out;
-        const Status status =
-            decode_impl(payload, expected_size, params, max_block_size, entropy_backend, out);
+        const Status status = decode_impl(payload, expected_size, params, max_block_size,
+                                          entropy_backend, process_decode_memory_limit(), out);
         if (!ok(status)) {
             return {status, {}};
         }
@@ -1901,7 +1916,7 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
                             std::uint32_t max_block_size, Backend* entropy_backend) {
     try {
         return decode_token_streams_impl(payload, expected_size, params, max_block_size,
-                                         entropy_backend, out);
+                                         entropy_backend, out, process_decode_memory_limit());
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }
@@ -1976,7 +1991,8 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
         TokenBlock block;
         const Status status =
             decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
-                                      max_block_size, nullptr, block);
+                                      max_block_size, nullptr, block,
+                                      process_decode_memory_limit());
         if (!ok(status)) {
             return status;
         }
@@ -1998,11 +2014,37 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
         // into the next call.
         const Status status =
             decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
-                                      max_block_size, nullptr, workspace.block, &workspace);
+                                      max_block_size, nullptr, workspace.block,
+                                      process_decode_memory_limit(), &workspace);
         if (!ok(status)) {
             return status;
         }
         return reconstruct_into_impl(workspace.block, params, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status decompress_into_limited(std::span<const std::byte> payload, std::span<std::byte> out,
+                               const CodecParams& params, std::uint32_t max_block_size,
+                               std::uint64_t max_memory_bytes,
+                               DecodeWorkspace* workspace) noexcept {
+    if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;
+    }
+    try {
+        // max_memory_bytes is passed as given: 0 disables the check, the
+        // caller (the stream layer) has already resolved StreamLimits and the
+        // process-wide default.
+        DecodeWorkspace local;
+        DecodeWorkspace& ws = workspace != nullptr ? *workspace : local;
+        const Status status = decode_token_streams_impl(
+            payload, static_cast<std::uint32_t>(out.size()), params, max_block_size, nullptr,
+            ws.block, max_memory_bytes, &ws);
+        if (!ok(status)) {
+            return status;
+        }
+        return reconstruct_into_impl(ws.block, params, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }

@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/stream.hpp"
 #include "digamma/core/archive.hpp"
 #include "digamma/fs/path.hpp"
 #include "digamma/fs/walk.hpp"
@@ -594,6 +595,27 @@ std::vector<std::string> table_row(const core::EntryInfo& entry) {
 }
 
 // --- session ----------------------------------------------------------------
+
+// Applies --max-decode-memory to the process-wide codec default for the
+// duration of one run_cli call (the tests call run_cli repeatedly in one
+// process, so the previous value is restored).
+class DecodeMemoryGuard {
+public:
+    explicit DecodeMemoryGuard(std::optional<std::uint64_t> limit)
+        : previous_(codec::decode_memory_limit()) {
+        if (limit.has_value()) {
+            codec::set_decode_memory_limit(*limit);
+        }
+    }
+    ~DecodeMemoryGuard() {
+        codec::set_decode_memory_limit(previous_);
+    }
+    DecodeMemoryGuard(const DecodeMemoryGuard&) = delete;
+    DecodeMemoryGuard& operator=(const DecodeMemoryGuard&) = delete;
+
+private:
+    std::uint64_t previous_;
+};
 
 struct Session {
     std::ostream& out;
@@ -1252,6 +1274,11 @@ ExitCode run_cli(std::span<const std::string> argv, std::istream& in, std::ostre
         const ProgressMode progress =
             resolve_progress_mode(parsed.args.options.progress, is_tty(2));
         progress_json = progress == ProgressMode::kJson;
+
+        // --max-decode-memory applies to every DGLZ2 decode of this process
+        // until the command returns (the core layer has no per-operation
+        // option for it yet).
+        const DecodeMemoryGuard decode_memory(parsed.args.options.max_decode_memory);
 
         Session session{out, err, in, json, parsed.args.options.quiet > parsed.args.options.verbose,
                         progress, nullptr};

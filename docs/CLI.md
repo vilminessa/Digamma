@@ -94,6 +94,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `-bd` | `-bd` | same as `--progress=none` |
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
+| `--max-decode-memory=SIZE` | `--max-decode-memory=SIZE`, `-max-decode-memory=SIZE` | cap the estimated peak memory of decoding a block; K/M/G binary suffix, no suffix = MiB (§4.5) |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
 | `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
@@ -104,7 +105,8 @@ separators listed below. Long names may be written with **one or two dashes**
 Repetition rules:
 
 * Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
-  `--device`, `--gpu-max-memory`, `--codec`, `-p`) keep the **last** value.
+  `--device`, `--gpu-max-memory`, `--max-decode-memory`, `--codec`, `-p`) keep
+  the **last** value.
 * `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
   including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
@@ -207,6 +209,27 @@ The compression level wins over the codec: with `-mx=0` (or `--codec=store`)
 blocks are stored uncompressed whatever codec was named, and no warning is
 emitted. `--codec=dglz2 -mx=0` therefore writes a STORE archive with no DGLZ2
 blocks and no codec table entry.
+
+### 4.5 Decode memory limit
+
+`--max-decode-memory=SIZE` caps the **estimated peak memory of decoding one
+block**: the token streams, the entropy arena and the output block together.
+
+It exists for **untrusted archives**. The DGLZ2 decoder's documented budget is
+up to 4N raw symbols for an N-byte block plus the N-byte output (§12 of
+[DGLZ2.md](DGLZ2.md)), so a payload of a few kilobytes with one-symbol tables
+can make the decoder allocate roughly 9N bytes before it notices that the
+payload is bogus. With the option set, that estimate is checked against the
+directory *before* the buffers are allocated and the block fails with a codec
+error (exit 2) instead.
+
+`SIZE` uses the same binary suffixes as `--gpu-max-memory`: `K` = KiB,
+`M` = MiB, `G` = GiB (case-insensitive), no suffix means MiB. Zero, an empty
+value or trailing garbage is a usage error (exit 3). The option is accepted
+anywhere and affects every command that decodes (`x`, `e`, `t`); the cap
+applies to DGLZ2 blocks (the only codec that can estimate its peak). Without
+the option, or with a value above the estimate, decoding is unchanged: every
+archive that decoded before still decodes.
 
 ---
 

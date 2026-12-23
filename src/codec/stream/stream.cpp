@@ -36,7 +36,23 @@ inline constexpr std::uint8_t kDglz2Id = dglz2::kCodecDglz2;
     return Status::kInvalid;
 }
 
+// Peak-memory cap of one decoded block, resolved from the stream limits: an
+// explicit field value wins, kNoLimit falls back to the process-wide default
+// and 0 disables the check.
+[[nodiscard]] std::uint64_t decode_memory_cap(const StreamLimits& limits) noexcept {
+    return limits.max_decode_memory == kNoLimit ? decode_memory_limit()
+                                                : limits.max_decode_memory;
+}
+
 }  // namespace
+
+void set_decode_memory_limit(std::uint64_t bytes) noexcept {
+    dglz2::set_process_decode_memory_limit(bytes);
+}
+
+std::uint64_t decode_memory_limit() noexcept {
+    return dglz2::process_decode_memory_limit();
+}
 
 // --- CompressStream ---------------------------------------------------------
 
@@ -519,8 +535,9 @@ Status DecompressStream::next(std::span<std::byte> out, std::size_t& written) no
             result = dglz::decompress_into(in_, out.first(pending_size_), v1_config());
             break;
         case kDglz2Id:
-            result = dglz2::decompress_into(in_, out.first(pending_size_), v2_params_,
-                                            limits_.max_block_size);
+            result = dglz2::decompress_into_limited(in_, out.first(pending_size_), v2_params_,
+                                                   limits_.max_block_size,
+                                                   decode_memory_cap(limits_));
             break;
         default:
             result = Status::kUnsupported;
@@ -610,12 +627,9 @@ BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std:
                     return {parsed, 0};
                 }
             }
-            const Status decoded =
-                workspace != nullptr
-                    ? dglz2::decompress_into(block.payload, out.first(expected), params,
-                                             limits_.max_block_size, *workspace)
-                    : dglz2::decompress_into(block.payload, out.first(expected), params,
-                                             limits_.max_block_size);
+            const Status decoded = dglz2::decompress_into_limited(
+                block.payload, out.first(expected), params, limits_.max_block_size,
+                decode_memory_cap(limits_), workspace);
             return {decoded, ok(decoded) ? std::size_t{expected} : std::size_t{0}};
         }
         default:
