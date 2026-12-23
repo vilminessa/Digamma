@@ -94,9 +94,16 @@ per (stream, segment), and a frame header of
 streams busy in every 64 KiB segment spends 32,272 bytes, about 0.77%, on
 framing (from spec, DGLZ.md §11).
 
-Below a few MiB the fixed cost and the shorter match history eat the gain. The
-measured point: on 256 KiB of text DGLZ2 gave no gain over v1 `max` (measured in
-internal runs, not reproduced in-tree).
+Sparse tables are the DGLZ2 default since params v3
+(`Config::sparse_tables = true`): on `text.txt` (345 KiB) the archive dropped
+from 10768 to 6656 B (-38.2%) and the payload from 6381 to 2266 B (-64.5%); the
+sparse gate asserts that no corpus gets worse.
+
+Below a few MiB the fixed cost and the shorter match history eat the gain.
+Before sparse tables, on 256 KiB of text DGLZ2 gave no gain over v1 `max`
+(measured in internal runs, not reproduced in-tree); sparse tables cut the
+table cost a lot (`text_256k` payload 3566 -> 758 B), so that 256 KiB point
+needs re-measuring against v1 `max`.
 The 16 KiB - 2 MiB range is largely unmeasured; treat the matrix as the shape,
 not the number.
 
@@ -301,7 +308,9 @@ with no bearing on how well a given byte stream compresses.
 `tests/unit/codec/dglz2/ratio_test.cpp` prints a v1/v2 table and decode timings;
 its hard assertions are on compressed sizes (a 2% non-regression bound and a
 >=5% win on `prose_1m`), plus the requirement that every payload compresses
-successfully - it does not compare decoded bytes with the input. Across the
+successfully - it does not compare decoded bytes with the input. It also prints
+the sparse/dense gate (sparse must never be larger) and the order-1 report for
+`k = 3/4/8`. Across the
 measured set, adaptive DGLZ2 was never worse than v1 `max` by more than 0.1%
 (measured in internal runs, not reproduced in-tree). The real harness is
 [bench/](../bench) (`run_bench.py`), which gates every trial on compress ->

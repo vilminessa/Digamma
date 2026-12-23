@@ -123,16 +123,18 @@ in-place reconstruction.
 `max_window`, `max_block_size`, and for DGLZ2 `rep`, `lit_ctx_bits`,
 `adaptive`, `parse_mode`, `optimal_window`, `sparse_tables`). `validate()`
 checks them; the entry points return `kInvalid` for an invalid configuration.
+The DGLZ2 defaults are `sparse_tables = true` (params v3, sparse tables allowed)
+and `lit_ctx_bits = 3` (order-1 contexts 4..8 are opt-in).
 
 `dglz2::params_of(config)` produces the parameter block that describes how to
 decode blocks written with that configuration; `dglz::encode_params` /
 `decode_params` and the `dglz2` equivalents serialise and validate it.
 
 DGLZ2 parameter blocks exist in versions 2 and 3: both are 24 bytes and both
-decode, v3 adds the `SPARSE_TABLES` flag (and reserves wider `lit_ctx_bits`).
-The encoder writes version 3, but the sparse frequency-table layout is opt-in
-(`Config::sparse_tables`, off by default), so a default payload keeps dense
-tables.
+decode, v3 adds the `SPARSE_TABLES` flag and the order-1 context range. The
+encoder writes version 3 by default; version 2 is written only when no v3
+feature is requested (`sparse_tables = false` with `lit_ctx_bits <= 3`), and
+then the tables are dense.
 
 `digamma/version.hpp` is installed with the package and provides
 `DIGAMMA_VERSION_STRING`, `DIGAMMA_VERSION_MAJOR/MINOR/PATCH` and

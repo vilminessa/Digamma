@@ -95,5 +95,7 @@ normative bitstream is `docs/DGLZ2.md`.
 - 2026-12-23: Parameter block version 3 is accepted (the same 24 bytes): it
   adds the `SPARSE_TABLES` flag and the sparse frequency-table form (a 32-byte
   presence bitmap plus 2 bytes per present symbol) and widens `lit_ctx_bits` to
-  0..8. Order-1 literal contexts (4..8) are reserved but not implemented - the
-  codec returns `kUnsupported` - and version 2 blocks stay readable.
+  0..8. Sparse tables are now the encoder default (`Config::sparse_tables =
+  true`; `false` keeps the v2 dense layout), order-1 contexts (4..8) are
+  implemented as an opt-in (`Config::lit_ctx_bits`, compact cum+coarse model,
+  escape to context 0), and version 2 blocks stay readable.

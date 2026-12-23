@@ -13,10 +13,12 @@ only records the conclusions and the gates.
 
 ## Where the ratio goes (measured)
 
-- **text.txt (345 KiB).** The DGLZ2 payload is 6 381 B: frequency tables 48%,
-  frame headers 31%, the segment directory 4.5%, and only 1 033 B of actual
-  rANS data - already below the whole LZMA stream (1 196 B). The `.v6`
-  container adds 4 387 B on top.
+- **text.txt (345 KiB).** The DGLZ2 payload was 6 381 B before sparse tables:
+  frequency tables 48%, frame headers 31%, the segment directory 4.5%, and
+  only 1 033 B of actual rANS data - already below the whole LZMA stream
+  (1 196 B). The `.v6` container added 4 387 B on top. Sparse tables cut the
+  payload to 2 266 B (the archive from 10 768 to 6 656 B); the remaining
+  overhead is the next target.
 - **PNG.** The 25.6% gap against LZMA2 is a modelling gap, not a framing one:
   distances make up 55-72% of the rANS data, lengths 10-23%, literals 1-15%.
 
@@ -42,18 +44,17 @@ worse than DGLZ1 `max`.
 
 A new parameter-block version keeps the codec id and the payload family but
 changes the models. Params v3 is accepted (the same 24 bytes, a
-`SPARSE_TABLES` flag; v2 blocks stay readable):
+`SPARSE_TABLES` flag; v2 blocks stay readable) and is what the writer emits by
+default:
 
-- sparse frequency tables: **implemented** - a 32-byte presence bitmap plus
-  2 bytes per present symbol, with one block-wide decision. Measured dense ->
-  sparse payload sizes on the ratio set: `text_256k` 3566 -> 758, `json_256k`
-  3740 -> 1050, `prose_256k` 6460 -> 4028, `prose_1m` 9785 -> 7067,
-  `mixed_200k` 103565 -> 101221, `rep_records` 4726 -> 1528, `random_64k`
-  66702 -> 66262, `text.txt` 4657 -> 2301 bytes; no corpus got worse. The
-  writer default is still dense (`Config::sparse_tables = false`) until the
-  gates approve the switch;
-- order-1 literal contexts on `cum + coarse`: **next step** - reserved in v3
-  (`lit_ctx_bits` 4..8, currently `kUnsupported`);
+- sparse frequency tables: **implemented and on by default**
+  (`Config::sparse_tables = true`) - a 32-byte presence bitmap plus 2 bytes per
+  present symbol, with one block-wide decision; `sparse_tables = false` writes
+  the dense v2 layout. Measured: `text.txt` archive 10768 -> 6656 B (-38.2%),
+  payload 6381 -> 2266 B (-64.5%), and the ratio gate found no corpus worse;
+- order-1 literal contexts on `cum + coarse`: **implemented, opt-in** -
+  `lit_ctx_bits` 4..8 (up to 256 contexts, compact cum+coarse model, escape to
+  context 0); the default stays 3;
 - `lenState` distance models;
 - REP/new separation;
 - per-segment LIT.
@@ -94,11 +95,12 @@ bitwise max mode under a separate id.
 0. Baseline first: the R11 benchmark on the Chorolith corpus (zstd-3 baseline,
    16 KiB-2 MiB blocks), registration of the media wrapper `0x12` in the
    container, and DGLZ2 as the write default once the gates pass.
-1. Ratio quick wins: the encoder-only items of track 1 (sparse tables already
-   landed with params v3).
+1. Ratio quick wins: the encoder-only items of track 1 (sparse tables
+   landed with params v3 and are on by default).
 2. Speed: the parallel block pipeline; then the GPU LIT, M4b and decision
    kernel work.
-3. Params v3 entropy models (track 2), starting with order-1 contexts.
+3. Params v3 entropy models (track 2): order-1 contexts are in, opt-in; next
+   are `lenState` distances, REP/new separation and per-segment LIT.
 4. Decide on `0x13` by the measured gap to LZMA2.
 5. Filters and media recipes; HIP extension points last.
 
