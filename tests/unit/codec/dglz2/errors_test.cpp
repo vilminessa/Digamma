@@ -1,10 +1,13 @@
 // DGLZ2 negative tests: every malformed payload must produce a status, never a
 // crash, an unbounded allocation or a partially decoded block.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <new>
+#include <span>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -180,6 +183,99 @@ public:
     [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
         return {};
     }
+};
+
+// A parse backend that returns two literal runs in a row: the sequence covers
+// the block and stays in bounds, but the decoder reads LL, ML, LL and would
+// produce other bytes (or fail), so it is not a parse of the input.
+class DoubleLiteralParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "double-literal";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, 5));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(5, 5));
+        tokens.push_back(digamma::codec::dglz2::Token::match(10, 4, 1, -1));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(14, size - 14));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
+// A parse backend whose tokens spell the §5 grammar and pass every state
+// check, but whose match does not reproduce the input bytes: the decoder would
+// write the source region instead of the parsed one.
+class LyingMatchParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "lying-match";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, 10));
+        // distance 10 from position 10 is in bounds, but data[10..14) is not
+        // data[0..4).
+        tokens.push_back(digamma::codec::dglz2::Token::match(10, 4, 10, -1));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(14, size - 14));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
+// An entropy backend that delegates the model stage to the CPU reference but
+// lies about the size of the encoded frames: zero or larger than the slot the
+// codec reserved for them.
+class LyingFrameSizeBackend final : public digamma::codec::dglz2::Backend {
+public:
+    explicit LyingFrameSizeBackend(std::uint32_t written)
+        : written_(written), cpu_(digamma::codec::dglz2::make_cpu_entropy_backend()) {}
+
+    [[nodiscard]] const char* name() const noexcept override {
+        return "lying-frame-size";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ModelOutcome build_models(
+        const digamma::codec::dglz2::ModelJob& job,
+        std::span<digamma::codec::rans::FrequencyTable> tables,
+        digamma::codec::dglz2::LitTables& lit) override {
+        return cpu_->build_models(job, tables, lit);
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::DecodeOutcome decode(
+        const digamma::codec::dglz2::DecodeJob& job, std::span<std::byte> out) override {
+        return cpu_->decode(job, out);
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::EncodeOutcome encode(
+        const digamma::codec::dglz2::EncodeJob& job, std::span<std::byte> payload_out) override {
+        (void)payload_out;
+        for (std::uint32_t& value : job.written) {
+            value = written_;
+        }
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::Metrics take_metrics() noexcept override {
+        return cpu_->take_metrics();
+    }
+
+private:
+    std::uint32_t written_;
+    std::unique_ptr<digamma::codec::dglz2::Backend> cpu_;
 };
 
 FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
@@ -628,6 +724,65 @@ TEST(error_parse_backend_rep_tokens_are_validated) {
     const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
     REQUIRE_EQ(without_backend.status, Status::kOk);
     REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_parse_backend_grammar_is_validated) {
+    // Two literal runs in a row cover the block and stay in bounds, but the
+    // decoder reads LL, ML, LL: such a sequence decodes to different bytes.
+    // It must fall back to the CPU parse.
+    const std::vector<std::byte> data = text_bytes(1000);
+    DoubleLiteralParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_parse_backend_match_content_is_validated) {
+    // A grammar-valid sequence whose match does not reproduce the input is
+    // rejected as well: the decoder would write the source bytes.
+    const std::vector<std::byte> data = text_bytes(1000);
+    LyingMatchParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_entropy_backend_frame_sizes_are_validated) {
+    // A backend is untrusted: a frame size of zero or beyond the reserved slot
+    // is rejected instead of spliced into the payload.
+    const std::vector<std::byte> data = text_bytes(2000);
+    for (const std::uint32_t written : {0u, 0xFFFFFFFFu}) {
+        LyingFrameSizeBackend backend(written);
+        const auto result = digamma::codec::dglz2::compress(data, Config{}, &backend);
+        REQUIRE_EQ(result.status, Status::kInvalid);
+    }
+}
+
+TEST(error_cpu_backend_rejects_bad_frame_offsets) {
+    // The CPU entropy backend re-checks the frame slices of its job: a frame
+    // that starts past the output or claims more raw bytes than remain is
+    // rejected before anything is written.
+    const std::unique_ptr<digamma::codec::dglz2::Backend> backend =
+        digamma::codec::dglz2::make_cpu_entropy_backend();
+    REQUIRE(backend != nullptr);
+    const std::pair<std::uint32_t, std::uint32_t> cases[] = {{16u, 1u}, {17u, 0u}};
+    for (const auto& [out_offset, raw_size] : cases) {
+        std::vector<std::byte> out(16);
+        std::array<digamma::codec::dglz2::DecodeFrameJob, 1> frames{};
+        frames[0].out_offset = out_offset;
+        frames[0].raw_size = raw_size;
+        digamma::codec::dglz2::DecodeJob job;
+        job.lanes = 8;
+        job.frames = frames;
+        job.total_raw = out.size();
+        const digamma::codec::dglz2::DecodeOutcome outcome = backend->decode(job, out);
+        REQUIRE(outcome.error == digamma::codec::dglz2::BackendError::kOk);
+        REQUIRE_EQ(outcome.status, Status::kInvalid);
+    }
 }
 
 TEST(out_of_memory_is_reported) {

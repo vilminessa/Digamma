@@ -65,7 +65,10 @@ inline constexpr std::uint8_t kSegmentedShift = 16;
 inline constexpr std::uint32_t kDefaultSubstreamSize = lz::kSegmentSize;
 inline constexpr std::uint8_t kMinMatch = static_cast<std::uint8_t>(lz::kMinMatch);
 inline constexpr std::uint32_t kDefaultMaxMatch = lz::kMaxMatchEnc;
-inline constexpr std::uint8_t kMaxLitCtxBits = 3;
+// The v2 payload rule for LIT context width: at most 3 bits. v3 widens the
+// range to 8 (order-1 contexts), so this is a v2 limit, not a global maximum;
+// valid() applies it only to v2 and params_of() uses it as the v3 threshold.
+inline constexpr std::uint8_t kV2MaxLitCtxBits = 3;
 inline constexpr std::uint8_t kRepCount = 4;
 
 struct CodecParams {
@@ -76,7 +79,7 @@ struct CodecParams {
     std::uint8_t flags = kFlagLz | kFlagRep | kFlagLitCtx | kFlagSparseTables;
     std::uint8_t segment_shift = kSegmentedShift;
     std::uint8_t min_match = kMinMatch;
-    std::uint8_t lit_ctx_bits = kMaxLitCtxBits;
+    std::uint8_t lit_ctx_bits = kV2MaxLitCtxBits;
     std::uint8_t rep_count = kRepCount;
     std::uint32_t substream_size = kDefaultSubstreamSize;
     std::uint32_t max_match = kDefaultMaxMatch;

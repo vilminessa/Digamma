@@ -204,6 +204,23 @@ TEST(params_v2_blocks_stay_readable) {
     REQUIRE_EQ(decode_status(later), Status::kUnsupported);
 }
 
+TEST(params_v2_with_sparse_flag_is_accepted) {
+    // SPARSE_TABLES is not tied to the parameter version (docs/DGLZ2.md §3):
+    // the decoder checks that the bit is known, not the version, so a v2
+    // parameter block carrying it stays valid. (Order-1 lit_ctx_bits is the
+    // one thing v2 still rejects.)
+    std::vector<std::byte> encoded = encode_params(CodecParams{});
+    encoded[0] = std::byte{2};
+    const CodecParams parsed = decode_ok(encoded);
+    REQUIRE_EQ(parsed.version, std::uint8_t{2});
+    REQUIRE((parsed.flags & digamma::codec::dglz2::kFlagSparseTables) != 0);
+    REQUIRE(parsed.valid());
+
+    // The v2 LIT limit still applies: 4 context bits need v3.
+    encoded[6] = std::byte{4};
+    REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
+}
+
 TEST(params_reserved_field) {
     std::vector<std::byte> encoded = encode_params(CodecParams{});
     encoded[22] = std::byte{1};

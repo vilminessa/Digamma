@@ -542,7 +542,8 @@ TEST(decompress_parameter_matrix) {
         }
     }
     for (const bool rep : {false, true}) {
-        for (const std::uint8_t lit_ctx_bits : {std::uint8_t{0}, std::uint8_t{3}}) {
+        for (const std::uint8_t lit_ctx_bits :
+             {std::uint8_t{0}, std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}}) {
             for (const std::uint8_t segment_shift : {std::uint8_t{0}, std::uint8_t{16}}) {
                 dglz2::Config config;
                 config.lanes = 4;

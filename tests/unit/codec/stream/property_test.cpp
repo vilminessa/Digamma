@@ -37,6 +37,48 @@ std::vector<std::byte> make_data(std::uint32_t kind, std::size_t size, std::uint
 
 }  // namespace
 
+TEST(stream_property_order1_lit) {
+    // Order-1 LIT contexts (lit_ctx_bits >= 4) carry a 32-byte presence bitmap
+    // and the compact model: the stream decoder must handle them, not only the
+    // block decoder.
+    Lcg lcg{0x5eed1234u};
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        const std::size_t size = 2000 + lcg.next() % 9000;
+        const std::uint32_t block_size = 512 + lcg.next() % 2048;
+        const std::size_t chunk = 1 + lcg.next() % 1500;
+        const std::vector<std::byte> data =
+            make_data(static_cast<std::uint32_t>(iteration), size, lcg.next());
+
+        dglz2::Config config;
+        config.lit_ctx_bits = iteration % 2 == 0 ? std::uint8_t{4} : std::uint8_t{8};
+        config.adaptive = false;  // force the LIT context model
+        config.segment_shift = iteration % 3 == 0 ? std::uint8_t{16} : std::uint8_t{0};
+        CompressStream compressor(config, block_size);
+        const std::vector<CollectedBlock> blocks = compress_blocks(data, compressor, chunk);
+
+        const dglz2::CodecParams params = dglz2::params_of(config);
+        std::size_t offset = 0;
+        for (const CollectedBlock& block : blocks) {
+            const std::size_t expected = std::min<std::size_t>(block_size, data.size() - offset);
+            REQUIRE_EQ(block.uncompressed_size, static_cast<std::uint32_t>(expected));
+            const dglz2::Result result =
+                dglz2::decompress(block.payload, block.uncompressed_size, params);
+            REQUIRE_EQ(result.status, Status::kOk);
+            REQUIRE(std::equal(result.bytes.begin(), result.bytes.end(),
+                               data.begin() + static_cast<std::ptrdiff_t>(offset)));
+            offset += expected;
+        }
+        REQUIRE_EQ(offset, data.size());
+
+        std::vector<std::byte> stream_bytes;
+        for (const CollectedBlock& block : blocks) {
+            stream_bytes.insert(stream_bytes.end(), block.payload.begin(), block.payload.end());
+        }
+        DecompressStream decoder(params);
+        REQUIRE(decompress_all(stream_bytes, decoder, 1 + lcg.next() % 2000) == data);
+    }
+}
+
 TEST(stream_property_roundtrip) {
     Lcg lcg{0x12345678u};
     for (int iteration = 0; iteration < 60; ++iteration) {

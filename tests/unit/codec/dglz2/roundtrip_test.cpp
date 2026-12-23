@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "dglz2_test_support.hpp"
+#include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
 
 namespace {
@@ -52,6 +53,30 @@ TEST(roundtrip_corpora_max) {
     for (const Corpus& corpus : all_corpora()) {
         roundtrip(corpus.data, config);
     }
+}
+
+TEST(roundtrip_optimal_parse) {
+    // ParseMode::kOptimal is a Config opt-in. parse_options_for must turn the
+    // cost-aware pass on for it: with CostMode::kAuto the DP only runs when the
+    // max preset also searches every REP candidate, and the default preset does
+    // not, so the opt-in used to be silently ignored.
+    using digamma::codec::dglz2::CostMode;
+    using digamma::codec::dglz2::ParseMode;
+    Config config;
+    config.parse_mode = ParseMode::kOptimal;
+    const auto options = digamma::codec::dglz2::parse_options_for(config);
+    REQUIRE(options.cost_mode == CostMode::kOn);
+    REQUIRE(options.parse_mode == ParseMode::kOptimal);
+
+    // End to end: the payload decodes back to the input...
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(60000);
+    roundtrip(data, config);
+
+    // ...and the DP really ran: on this corpus it wins over the greedy walk,
+    // so the payload differs (a no-op opt-in would produce the same bytes).
+    Config greedy = config;
+    greedy.parse_mode = ParseMode::kGreedy;
+    REQUIRE(compress_ok(data, config) != compress_ok(data, greedy));
 }
 
 TEST(dense_params_are_v2_and_decode) {

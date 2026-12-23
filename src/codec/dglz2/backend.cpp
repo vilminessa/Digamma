@@ -113,26 +113,8 @@ constexpr std::size_t kStreamCount = 8;
     return true;
 }
 
-// Visits every literal with its LIT context: the high ctx_bits of the previous
-// literal, restarted at every segment (the reference rule of the codec).
-template <typename Visit>
-void for_each_lit_context(std::span<const std::byte> literals,
-                          std::span<const std::uint32_t> segments, std::uint8_t ctx_bits,
-                          Visit&& visit) {
-    std::size_t offset = 0;
-    for (const std::uint32_t raw : segments) {
-        std::uint8_t previous = 0;
-        for (std::uint32_t index = 0; index < raw; ++index) {
-            const std::uint8_t value = std::to_integer<std::uint8_t>(literals[offset + index]);
-            const std::uint8_t context =
-                ctx_bits == 0 ? std::uint8_t{0}
-                              : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
-            visit(context, value);
-            previous = value;
-        }
-        offset += raw;
-    }
-}
+// Visits every literal with its LIT context: the reference rule lives in
+// detail::for_each_lit_context (lit_tables.hpp), shared with the codec.
 
 class CpuEntropyBackend final : public Backend {
 public:
@@ -173,7 +155,7 @@ public:
         // Heap: up to 256 contexts of 256 counters.
         std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
         std::vector<std::uint64_t> totals(context_count, 0);
-        for_each_lit_context(
+        detail::for_each_lit_context(
             job.streams[0], job.lit_segments, job.ctx_bits,
             [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
                 ++histogram[context][value];

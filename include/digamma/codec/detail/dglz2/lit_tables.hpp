@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #if defined(__CUDACC__)
@@ -84,6 +85,29 @@ DIGAMMA_LIT_FN void lit_build_coarse(const std::uint16_t* cum,
 
 [[nodiscard]] inline std::size_t lit_presence_size(std::uint8_t ctx_bits) noexcept {
     return (lit_context_count(ctx_bits) + 7) / 8;
+}
+
+// Visits every literal with its LIT context: the high ctx_bits bits of the
+// previous literal, the chain restarting at every segment (the reference rule
+// of docs/DGLZ2.md §6). Shared by the codec's presence scan and model builder
+// and by the CPU entropy backend, so the three cannot drift apart.
+template <typename Visit>
+inline void for_each_lit_context(std::span<const std::byte> literals,
+                                 std::span<const std::uint32_t> segment_sizes,
+                                 std::uint8_t ctx_bits, Visit&& visit) {
+    std::size_t offset = 0;
+    for (const std::uint32_t raw : segment_sizes) {
+        std::uint8_t previous = 0;
+        for (std::uint32_t index = 0; index < raw; ++index) {
+            const std::uint8_t value = std::to_integer<std::uint8_t>(literals[offset + index]);
+            const std::uint8_t context =
+                ctx_bits == 0 ? std::uint8_t{0}
+                              : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
+            visit(context, value);
+            previous = value;
+        }
+        offset += raw;
+    }
 }
 
 // Number of symbols with a non-zero count.

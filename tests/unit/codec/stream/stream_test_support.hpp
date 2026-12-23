@@ -98,7 +98,7 @@ inline DecompressStream make_decoder(std::uint8_t codec_id, StreamLimits limits 
                                      bool lit_ctx = true) {
     if (codec_id == kCodecDglz2) {
         dglz2::CodecParams params;
-        params.lit_ctx_bits = lit_ctx ? dglz2::kMaxLitCtxBits : std::uint8_t{0};
+        params.lit_ctx_bits = lit_ctx ? dglz2::kV2MaxLitCtxBits : std::uint8_t{0};
         if (!lit_ctx) {
             // The flag and the bit count go together: the decoder rejects a
             // payload that uses LIT contexts when the flag says they are off.

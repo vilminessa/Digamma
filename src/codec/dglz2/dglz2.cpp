@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -166,23 +167,8 @@ void append_distance(TokenStreams& streams, StreamIndex index, std::uint32_t seg
 
 // Visits every literal with its context: the high ctx_bits bits of the
 // previous literal, and the chain restarts (previous = 0) at every segment.
-// Shared by the presence scan and the model builder so both agree exactly.
-template <typename Function>
-void for_each_lit_context(std::span<const std::byte> literals, std::span<const std::uint32_t> segment_sizes,
-                          std::uint8_t ctx_bits, Function&& visit) {
-    std::size_t offset = 0;
-    for (const std::uint32_t raw : segment_sizes) {
-        std::uint8_t previous = 0;
-        for (std::uint32_t index = 0; index < raw; ++index) {
-            const std::uint8_t value = byte_value(literals[offset + index]);
-            const std::uint8_t context =
-                ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
-            visit(context, value);
-            previous = value;
-        }
-        offset += raw;
-    }
-}
+// Shared by the presence scan, the model builder and the entropy backend
+// (detail::for_each_lit_context in lit_tables.hpp) so they agree exactly.
 
 // Contexts that hold at least one literal, as the 32-byte presence bitmap.
 // Returns the number of present contexts.
@@ -192,8 +178,8 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
                                       std::array<std::uint8_t, detail::kLitPresenceBytes>& presence) noexcept {
     presence.fill(0);
     std::array<std::uint64_t, kMaxContexts> totals{};
-    for_each_lit_context(literals, segment_sizes, ctx_bits,
-                         [&totals](std::uint8_t context, std::uint8_t) { ++totals[context]; });
+    detail::for_each_lit_context(literals, segment_sizes, ctx_bits,
+                                 [&totals](std::uint8_t context, std::uint8_t) { ++totals[context]; });
     std::size_t count = 0;
     const std::size_t context_count = std::size_t{1} << ctx_bits;
     for (std::size_t context = 0; context < context_count; ++context) {
@@ -216,11 +202,11 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
     std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
     std::vector<std::uint64_t> totals(context_count, 0);
 
-    for_each_lit_context(streams.view(StreamIndex::kLit), streams.segments(StreamIndex::kLit), ctx_bits,
-                         [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
-                             ++histogram[context][value];
-                             ++totals[context];
-                         });
+    detail::for_each_lit_context(streams.view(StreamIndex::kLit), streams.segments(StreamIndex::kLit), ctx_bits,
+                                 [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
+                                     ++histogram[context][value];
+                                     ++totals[context];
+                                 });
 
     // Deterministic table selection (all contexts for ctx_bits <= 3, a
     // benefit-based subset for order-1).
@@ -555,7 +541,10 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
     for (const Token& token : tokens) {
         const std::uint32_t segment = segment_of(token.position, segment_shift);
         if (token.kind == Token::Kind::kLiteralRun) {
-            if (segment != lit_segment) {
+            // An empty run carries no literal: it must not break the context
+            // chain, exactly like for_each_lit_context, which only restarts at
+            // a segment boundary between real literals.
+            if (token.length > 0 && segment != lit_segment) {
                 lit_segment = segment;
                 previous = 0;
             }
@@ -1032,21 +1021,52 @@ struct PackScratch {
     return Status::kOk;
 }
 
+// Whether a match really reproduces the input: the decoder copies the source
+// forward, so an overlapping match is periodic with period `distance` and
+// every destination byte must equal the input byte `distance` back. memcmp is
+// exact only when the ranges do not overlap; overlapping matches compare byte
+// by byte (the source may reach into the region being written).
+[[nodiscard]] bool match_reproduces(std::span<const std::byte> data, const Token& token) noexcept {
+    const std::byte* const destination = data.data() + token.position;
+    const std::byte* const source = destination - token.distance;
+    if (token.distance >= token.length) {
+        return std::memcmp(destination, source, token.length) == 0;
+    }
+    for (std::uint32_t index = 0; index < token.length; ++index) {
+        if (destination[index] != source[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Cheap trust check of a backend-produced token sequence: positions are
-// monotone and gapless, the tokens cover the block exactly, every token stays
-// in bounds and every match is representable. The CPU parser guarantees all of
-// it; a backend is untrusted, and a garbage sequence would underflow stats_of
-// or index past the streams in build_streams.
-[[nodiscard]] bool tokens_are_consistent(const std::vector<Token>& tokens, std::uint32_t size,
+// monotone and gapless, the tokens cover the block exactly, they spell the §5
+// grammar (a literal run opens the sequence and precedes every match, no two
+// runs in a row, no tail run at the block end), every token stays in bounds,
+// every match is representable and every match reproduces the input bytes.
+// The CPU parser guarantees all of it; a backend is untrusted, and a garbage
+// sequence would underflow stats_of, index past the streams in build_streams
+// or decode to different bytes than the ones it was parsed from.
+[[nodiscard]] bool tokens_are_consistent(const std::vector<Token>& tokens,
+                                        std::span<const std::byte> data,
                                         std::uint8_t segment_shift,
                                         std::uint32_t max_window) noexcept {
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
     const std::uint32_t segments = num_segments(size, segment_shift);
     std::uint32_t reps[4] = {1, 1, 1, 1};  // the decoder's MTF state
     std::uint64_t cursor = 0;
+    bool expect_literal = true;
     for (const Token& token : tokens) {
         if (token.position != cursor || token.position >= size) {
             // Monotone, gapless, and no token may start at or after the block
             // end (a zero-length tail there would index past the streams).
+            return false;
+        }
+        // Token grammar of docs/DGLZ2.md §5: the decoder reads one LL value
+        // per match, so the sequence is exactly L M L M ... with the runs
+        // possibly empty and the trailing run optional.
+        if ((token.kind == Token::Kind::kLiteralRun) != expect_literal) {
             return false;
         }
         const std::uint64_t end = static_cast<std::uint64_t>(token.position) + token.length;
@@ -1063,6 +1083,10 @@ struct PackScratch {
                 token.rep_index >= static_cast<std::int8_t>(kRepCount)) {
                 return false;
             }
+            if (!match_reproduces(data, token)) {
+                return false;  // the decoder would write other bytes here
+            }
+            expect_literal = true;
             if (token.rep_index >= 0) {
                 const std::size_t index = static_cast<std::size_t>(token.rep_index);
                 if (reps[index] != token.distance) {
@@ -1084,7 +1108,9 @@ struct PackScratch {
                 }
                 reps[0] = token.distance;
             }
-        } else if (token.kind != Token::Kind::kLiteralRun) {
+        } else if (token.kind == Token::Kind::kLiteralRun) {
+            expect_literal = false;
+        } else {
             return false;
         }
         cursor = end;
@@ -1115,8 +1141,7 @@ struct PackScratch {
         }
         if (outcome.error == BackendError::kOk && ok(outcome.status) &&
             (!tokens.empty() || data.empty()) &&
-            tokens_are_consistent(tokens, static_cast<std::uint32_t>(data.size()), segment_shift,
-                                  options.max_window)) {
+            tokens_are_consistent(tokens, data, segment_shift, options.max_window)) {
             // An empty or inconsistent sequence cannot be a real parse: a
             // buggy backend falls back instead of producing a corrupt payload.
             return tokens;
@@ -1818,10 +1843,12 @@ CodecParams params_of(const Config& config) noexcept {
         params.lanes = 0;
         return params;
     }
-    // Version 3 only when a v3 feature is actually requested: a default archive
-    // must stay readable by a v2 decoder. kCodecParamsVersion is the maximum,
-    // checks go through is_supported_params_version().
-    const bool v3_feature = config.sparse_tables || config.lit_ctx_bits > kMaxLitCtxBits;
+    // Version 3 whenever a v3 feature is requested. v2 is written only for
+    // sparse_tables = false && lit_ctx_bits <= 3 (docs/DGLZ2.md §3); the
+    // default (sparse tables on) is v3, and a v2 decoder cannot read it.
+    // kCodecParamsVersion is the maximum; checks go through
+    // is_supported_params_version().
+    const bool v3_feature = config.sparse_tables || config.lit_ctx_bits > kV2MaxLitCtxBits;
     params.version = v3_feature ? kCodecParamsVersion : kMinSupportedParamsVersion;
     params.lanes = static_cast<std::uint8_t>(config.lanes);  // validated 1..32
     params.flags = kFlagLz;

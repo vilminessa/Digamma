@@ -288,6 +288,20 @@ TEST(optimal_parse_is_opt_in) {
     REQUIRE(parse(data, fast) == parse(data, fast_greedy));
 }
 
+TEST(optimal_parse_changes_the_priced_walk) {
+    // Same options except the parser: kGreedy runs the priced walk, kOptimal
+    // the DP. A different token sequence proves the DP actually ran and won.
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(30000);
+    ParseOptions options;
+    options.match_finder = kFastParams;
+    options.search_all_reps = false;
+    options.cost_mode = CostMode::kOn;  // both parses are priced
+    options.parse_mode = ParseMode::kGreedy;
+    const std::vector<Token> greedy = parse(data, options);
+    options.parse_mode = ParseMode::kOptimal;
+    REQUIRE(parse(data, options) != greedy);
+}
+
 TEST(parse_options_carry_the_config_parser_fields) {
     Config config;
     config.parse_mode = ParseMode::kOptimal;
@@ -295,10 +309,14 @@ TEST(parse_options_carry_the_config_parser_fields) {
     const ParseOptions options = parse_options_for(config);
     REQUIRE(options.parse_mode == ParseMode::kOptimal);
     REQUIRE_EQ(options.optimal_window, std::uint32_t{1024});
+    // The DP is the priced pass: opting into it turns the cost mode on even
+    // when the max preset (which alone sets search_all_reps) is off.
+    REQUIRE(options.cost_mode == CostMode::kOn);
 
     // The defaults stay auto/4096: the DP is opt-in.
     const ParseOptions defaults = parse_options_for(Config{});
     REQUIRE(defaults.parse_mode == ParseMode::kAuto);
+    REQUIRE(defaults.cost_mode == CostMode::kAuto);
     REQUIRE_EQ(defaults.optimal_window, std::uint32_t{4096});
 }
 

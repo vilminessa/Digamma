@@ -218,7 +218,7 @@ using dglz2_test::Config;
 using dglz2_test::Corpus;
 using dglz2_test::decompress_ok;
 using dglz2_test::params_of;
-using digamma::codec::dglz2::kMaxLitCtxBits;
+using digamma::codec::dglz2::kV2MaxLitCtxBits;
 using digamma::codec::dglz2::kStreamCount;
 
 std::string fixed(double value, int precision) {
@@ -452,7 +452,7 @@ TEST(config_sweep_report) {
                 config.max = use_max;
                 config.adaptive = false;  // isolate the structural parameters
                 config.rep = true;
-                config.lit_ctx_bits = kMaxLitCtxBits;
+                config.lit_ctx_bits = kV2MaxLitCtxBits;
                 config.segment_shift = static_cast<std::uint8_t>(segment);
                 config.lanes = lanes;
                 return config;
@@ -583,7 +583,7 @@ TEST(cost_aware_parse_never_packs_larger) {
     config.max = true;
     config.adaptive = false;
     config.rep = true;
-    config.lit_ctx_bits = kMaxLitCtxBits;
+    config.lit_ctx_bits = kV2MaxLitCtxBits;
     ParseOptions options = parse_options_for(config);
 
     for (const Corpus& corpus : corpora) {
@@ -812,7 +812,7 @@ TEST(phase_timing_report) {
     config.max = true;
     config.adaptive = false;
     config.rep = true;
-    config.lit_ctx_bits = kMaxLitCtxBits;
+    config.lit_ctx_bits = kV2MaxLitCtxBits;
 
     const std::vector<Corpus> corpora{
         {"prose_1m", dglz2_test::prose_bytes(1u << 20)},

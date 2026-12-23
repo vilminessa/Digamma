@@ -82,15 +82,18 @@ TEST(cpu_backend_order1_payloads_match_direct_path) {
                                                         dglz2_test::json_bytes()};
     for (const std::vector<std::byte>& data : corpora) {
         for (const std::uint8_t lit : {std::uint8_t{4}, std::uint8_t{8}}) {
-            for (const std::uint8_t shift : {std::uint8_t{0}, std::uint8_t{16}}) {
-                for (const std::uint32_t lanes : {4u, 8u}) {
-                    Config config;
-                    config.lit_ctx_bits = lit;
-                    config.rep = true;
-                    config.adaptive = false;
-                    config.segment_shift = shift;
-                    config.lanes = lanes;
-                    require_same_payload(backend.get(), data, config);
+            for (const bool sparse : {false, true}) {
+                for (const std::uint8_t shift : {std::uint8_t{0}, std::uint8_t{16}}) {
+                    for (const std::uint32_t lanes : {4u, 8u}) {
+                        Config config;
+                        config.lit_ctx_bits = lit;
+                        config.rep = true;
+                        config.adaptive = false;
+                        config.segment_shift = shift;
+                        config.lanes = lanes;
+                        config.sparse_tables = sparse;
+                        require_same_payload(backend.get(), data, config);
+                    }
                 }
             }
         }

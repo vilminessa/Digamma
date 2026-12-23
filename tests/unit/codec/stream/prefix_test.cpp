@@ -187,7 +187,7 @@ TEST(prefix_rejects_bad_params) {
     REQUIRE_EQ(v1.status, Status::kOk);
     dglz2::Config forced;
     forced.adaptive = false;  // keep LIT contexts in the payload
-    forced.lit_ctx_bits = dglz2::kMaxLitCtxBits;
+    forced.lit_ctx_bits = dglz2::kV2MaxLitCtxBits;
     const dglz2::Result v2 = dglz2::compress(data, forced);
     REQUIRE_EQ(v2.status, Status::kOk);
 

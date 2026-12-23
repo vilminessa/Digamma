@@ -25,7 +25,7 @@ using digamma::codec::dglz2::CodecParams;
 using digamma::codec::dglz2::compress;
 using digamma::codec::dglz2::Config;
 using digamma::codec::dglz2::decompress;
-using digamma::codec::dglz2::kMaxLitCtxBits;
+using digamma::codec::dglz2::kV2MaxLitCtxBits;
 using digamma::codec::dglz2::kStreamCount;
 using digamma::codec::dglz2::params_of;
 using digamma::codec::dglz2::Result;
@@ -275,7 +275,7 @@ inline std::size_t table_bytes_at(std::span<const std::byte> payload, std::size_
     return 32 + 2 * present;
 }
 
-inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx_bits = kMaxLitCtxBits) {
+inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx_bits = kV2MaxLitCtxBits) {
     REQUIRE(payload.size() >= 16);
     Layout out;
     out.header_flags = std::to_integer<std::uint8_t>(payload[1]);
