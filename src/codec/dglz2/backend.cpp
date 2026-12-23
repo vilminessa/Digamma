@@ -44,31 +44,53 @@ constexpr std::size_t kStreamCount = 8;
     }
 }
 
-// Expands the seam's context model into the CPU LitModel (tables, prefix sums
-// and the decode LUTs). The caller keeps it for the whole call: every LIT frame
-// of one block shares the model.
+// Expands the seam's context model into the CPU LitModel (tables plus the
+// decode LUTs for ctx_bits <= 3 or the compact cum+coarse model above). The
+// caller keeps it for the whole call: every LIT frame of one block shares the
+// model.
 [[nodiscard]] bool expand_context(const ContextModel& model, LitModel& lit) {
-    if (model.ctx_bits > 3) {
-        // LitModel holds at most 2^3 contexts; the public seam could hand us
-        // more, so reject it before indexing (and before the shift below).
+    if (model.ctx_bits > 8) {
+        return false;  // LitModel holds at most 2^8 contexts
+    }
+    const std::size_t presence_bytes = detail::lit_presence_size(model.ctx_bits);
+    const std::size_t context_count = detail::lit_context_count(model.ctx_bits);
+    if (model.presence.size() < presence_bytes || model.tables.size() < context_count) {
         return false;
     }
     // The tables and LUTs may come from a previous block: overwrite them in
     // place (build_lut keeps the capacity) instead of resetting the vectors.
     lit.ctx_bits = model.ctx_bits;
-    lit.presence = model.presence;
-    const std::size_t context_count = std::size_t{1} << model.ctx_bits;
-    if (model.tables.size() < context_count) {
-        return false;
+    lit.presence.fill(0);
+    for (std::size_t byte = 0; byte < presence_bytes; ++byte) {
+        lit.presence[byte] = model.presence[byte];
+    }
+    lit.tables.resize(context_count);
+    lit.luts.clear();
+    lit.cum.clear();
+    lit.coarse.clear();
+    const bool compact = model.ctx_bits >= 4;
+    if (compact) {
+        lit.cum.assign(context_count * detail::kLitSymbols, 0);
+        lit.coarse.assign(context_count * detail::kLitCoarseBuckets, 0);
+    } else {
+        lit.luts.resize(context_count);
     }
     for (std::size_t context = 0; context < context_count; ++context) {
-        if (((static_cast<unsigned>(model.presence) >> context) & 1u) == 0u) {
+        if (!lit.has_table(context)) {
             continue;
         }
         lit.tables[context] = model.tables[context];
         rans::build_cum(lit.tables[context].freq, lit.tables[context].cum);
-        if (rans::build_lut(lit.tables[context], rans::kScale, lit.luts[context]) !=
-            rans::Status::kOk) {
+        if (compact) {
+            std::uint16_t* const cum = lit.cum.data() + context * detail::kLitSymbols;
+            std::uint16_t* const coarse =
+                lit.coarse.data() + context * detail::kLitCoarseBuckets;
+            if (detail::lit_build_cum(lit.tables[context].freq.data(), cum) != rans::kScale) {
+                return false;
+            }
+            detail::lit_build_coarse(cum, coarse);
+        } else if (rans::build_lut(lit.tables[context], rans::kScale, lit.luts[context]) !=
+                   rans::Status::kOk) {
             return false;
         }
     }
@@ -121,7 +143,7 @@ public:
                                            LitTables& lit) override {
         ++metrics_.model_calls;
         if (job.streams.size() != kStreamCount || tables.size() != kStreamCount ||
-            job.ctx_bits > 3) {
+            job.ctx_bits > 8) {
             return {BackendError::kOk, Status::kInvalid};
         }
         for (std::size_t index = 0; index < kStreamCount; ++index) {
@@ -139,20 +161,23 @@ public:
         if (!job.lit_ctx) {
             return {BackendError::kOk, Status::kOk};
         }
-        std::array<std::array<std::uint64_t, rans::kSymbols>, 8> histogram{};
-        std::array<std::uint64_t, 8> totals{};
+        const std::size_t context_count = detail::lit_context_count(job.ctx_bits);
+        // Heap: up to 256 contexts of 256 counters.
+        std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
+        std::vector<std::uint64_t> totals(context_count, 0);
         for_each_lit_context(
             job.streams[0], job.lit_segments, job.ctx_bits,
             [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
                 ++histogram[context][value];
                 ++totals[context];
             });
-        const std::size_t context_count = std::size_t{1} << job.ctx_bits;
+        // The same deterministic selection as the codec's direct path.
+        detail::lit_select_contexts(histogram, totals, job.ctx_bits, lit.presence);
+        lit.tables.resize(context_count);
         for (std::size_t context = 0; context < context_count; ++context) {
-            if (totals[context] == 0) {
+            if (detail::lit_present(lit.presence.data(), context) == 0) {
                 continue;
             }
-            lit.presence = static_cast<std::uint8_t>(lit.presence | (1u << context));
             if (rans::normalize(histogram[context], totals[context], rans::kScale,
                                 lit.tables[context].freq) != rans::Status::kOk) {
                 return {BackendError::kOk, Status::kInvalid};
@@ -266,7 +291,7 @@ public:
         }
         const rans::CoderParams params;
         LitModel lit_model;
-        std::array<rans::EncodeModel, kMaxContexts> lit_encode_models{};
+        std::vector<rans::EncodeModel> lit_encode_models;
         bool lit_built = false;
         rans::EncoderOutput encoded;
         std::vector<std::byte> frame;
@@ -282,9 +307,11 @@ public:
                     if (!expand_context(*item.context, lit_model)) {
                         return {BackendError::kOk, Status::kInvalid};
                     }
-                    const std::size_t context_count = std::size_t{1} << lit_model.ctx_bits;
+                    const std::size_t context_count =
+                        detail::lit_context_count(lit_model.ctx_bits);
+                    lit_encode_models.resize(context_count);
                     for (std::size_t context = 0; context < context_count; ++context) {
-                        if ((lit_model.presence & (1u << context)) == 0) {
+                        if (!lit_model.has_table(context)) {
                             continue;
                         }
                         if (rans::build_encode_model(lit_model.tables[context], params,

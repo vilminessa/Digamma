@@ -68,6 +68,29 @@ TEST(cpu_backend_payloads_match_direct_path) {
     }
 }
 
+TEST(cpu_backend_order1_payloads_match_direct_path) {
+    // Order-1 LIT contexts go through the seam's ContextModel, its dynamic
+    // LitTables and the compact decoder model: the CPU backend must still
+    // produce the direct path's payload byte for byte.
+    const std::unique_ptr<digamma::codec::dglz2::Backend> backend =
+        digamma::codec::dglz2::make_cpu_entropy_backend();
+    REQUIRE(backend != nullptr);
+
+    const std::vector<std::vector<std::byte>> corpora = {dglz2_test::text_bytes(5000),
+                                                        dglz2_test::json_bytes()};
+    for (const std::vector<std::byte>& data : corpora) {
+        for (const std::uint8_t lit : {std::uint8_t{4}, std::uint8_t{8}}) {
+            Config config;
+            config.lit_ctx_bits = lit;
+            config.rep = true;
+            config.adaptive = false;
+            config.segment_shift = 0;
+            config.lanes = 8;
+            require_same_payload(backend.get(), data, config);
+        }
+    }
+}
+
 TEST(cpu_backend_multi_segment_payloads_match_direct_path) {
     const std::unique_ptr<digamma::codec::dglz2::Backend> backend =
         digamma::codec::dglz2::make_cpu_entropy_backend();

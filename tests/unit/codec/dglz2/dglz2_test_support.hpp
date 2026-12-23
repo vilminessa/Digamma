@@ -241,18 +241,39 @@ inline std::size_t popcount(std::uint8_t mask) {
     return static_cast<std::size_t>(std::popcount(mask));
 }
 
+inline std::size_t presence_count(std::span<const std::uint8_t> presence) {
+    std::size_t count = 0;
+    for (const std::uint8_t byte : presence) {
+        count += popcount(byte);
+    }
+    return count;
+}
+
 struct Layout {
     std::uint8_t header_flags = 0;
     std::uint8_t stream_mask = 0;
     std::uint32_t num_segments = 1;
     std::size_t bitmap_offset = 0;
     std::size_t bitmap_bytes = 0;
-    std::uint8_t presence = 0;
+    std::array<std::uint8_t, 32> presence{};
+    bool sparse_tables = false;
     std::size_t tables_offset = 0;
     std::size_t directory_offset = 0;
     std::size_t entry_count = 0;
     std::size_t frames_offset = 0;
 };
+
+// Serialised size of the table at `cursor`: 512 dense, 32 + 2K sparse.
+inline std::size_t table_bytes_at(std::span<const std::byte> payload, std::size_t cursor, bool sparse) {
+    if (!sparse) {
+        return 512;
+    }
+    std::size_t present = 0;
+    for (std::size_t byte = 0; byte < 32; ++byte) {
+        present += popcount(std::to_integer<std::uint8_t>(payload[cursor + byte]));
+    }
+    return 32 + 2 * present;
+}
 
 inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx_bits = kMaxLitCtxBits) {
     REQUIRE(payload.size() >= 16);
@@ -260,17 +281,15 @@ inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx
     out.header_flags = std::to_integer<std::uint8_t>(payload[1]);
     out.stream_mask = std::to_integer<std::uint8_t>(payload[9]);
     out.num_segments = load_u32(payload, 12);
+    out.sparse_tables = (out.header_flags & 0x10u) != 0;
 
     std::size_t cursor = 16;
     if ((out.header_flags & 0x04u) != 0) {
         const std::size_t context_count = std::size_t{1} << lit_ctx_bits;
         out.bitmap_offset = cursor;
         out.bitmap_bytes = (context_count + 7) / 8;
-        for (std::size_t context = 0; context < context_count; ++context) {
-            const std::uint8_t byte = std::to_integer<std::uint8_t>(payload[cursor + context / 8]);
-            if ((byte & (1u << (context % 8))) != 0) {
-                out.presence = static_cast<std::uint8_t>(out.presence | (1u << context));
-            }
+        for (std::size_t byte = 0; byte < out.bitmap_bytes; ++byte) {
+            out.presence[byte] = std::to_integer<std::uint8_t>(payload[cursor + byte]);
         }
         cursor += out.bitmap_bytes;
     }
@@ -279,10 +298,14 @@ inline Layout layout_of(std::span<const std::byte> payload, std::uint8_t lit_ctx
         if ((out.stream_mask & (1u << stream)) == 0) {
             continue;
         }
+        std::size_t count = 1;
         if (stream == 0 && (out.header_flags & 0x04u) != 0) {
-            cursor += popcount(out.presence) * 512;
-        } else {
-            cursor += 512;
+            count = presence_count(out.presence);
+        }
+        for (std::size_t table = 0; table < count; ++table) {
+            const std::size_t bytes = table_bytes_at(payload, cursor, out.sparse_tables);
+            REQUIRE(cursor + bytes <= payload.size());
+            cursor += bytes;
         }
     }
     out.directory_offset = cursor;

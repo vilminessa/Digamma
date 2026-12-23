@@ -184,30 +184,37 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
     }
 }
 
-// Contexts that hold at least one literal.
-[[nodiscard]] std::uint8_t lit_presence(std::span<const std::byte> literals,
-                                       std::span<const std::uint32_t> segment_sizes,
-                                       std::uint8_t ctx_bits) noexcept {
+// Contexts that hold at least one literal, as the 32-byte presence bitmap.
+// Returns the number of present contexts.
+[[nodiscard]] std::size_t lit_presence(std::span<const std::byte> literals,
+                                      std::span<const std::uint32_t> segment_sizes,
+                                      std::uint8_t ctx_bits,
+                                      std::array<std::uint8_t, detail::kLitPresenceBytes>& presence) noexcept {
+    presence.fill(0);
     std::array<std::uint64_t, kMaxContexts> totals{};
     for_each_lit_context(literals, segment_sizes, ctx_bits,
                          [&totals](std::uint8_t context, std::uint8_t) { ++totals[context]; });
-    std::uint8_t presence = 0;
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
+    std::size_t count = 0;
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+    for (std::size_t context = 0; context < context_count; ++context) {
         if (totals[context] != 0) {
-            presence = static_cast<std::uint8_t>(presence | (1u << context));
+            presence[context / 8] = static_cast<std::uint8_t>(presence[context / 8] | (1u << (context % 8)));
+            ++count;
         }
     }
-    return presence;
+    return count;
 }
 
 // Builds the per-context LIT models. Each segment restarts the context chain
-// (prev_literal = 0), exactly like the decoder.
+// (prev_literal = 0), exactly like the decoder. The histograms live on the heap:
+// 256 contexts of 256 counters would overflow the Windows stack.
 [[nodiscard]] Status build_lit_model(const TokenStreams& streams, std::uint8_t ctx_bits,
-                                     LitModel& out) noexcept {
+                                     LitModel& out) {
     out = LitModel{};
     out.ctx_bits = ctx_bits;
-    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> histogram{};
-    std::array<std::uint64_t, kMaxContexts> totals{};
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+    std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
+    std::vector<std::uint64_t> totals(context_count, 0);
 
     for_each_lit_context(streams.view(StreamIndex::kLit), streams.segments(StreamIndex::kLit), ctx_bits,
                          [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
@@ -215,12 +222,14 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
                              ++totals[context];
                          });
 
-    const std::size_t context_count = std::size_t{1} << ctx_bits;
+    // Deterministic table selection (all contexts for ctx_bits <= 3, a
+    // benefit-based subset for order-1).
+    detail::lit_select_contexts(histogram, totals, ctx_bits, out.presence);
+    out.tables.resize(context_count);
     for (std::size_t context = 0; context < context_count; ++context) {
-        if (totals[context] == 0) {
+        if (!out.has_table(context)) {
             continue;
         }
-        out.presence = static_cast<std::uint8_t>(out.presence | (1u << context));
         if (rans::normalize(histogram[context], totals[context], rans::kScale,
                             out.tables[context].freq) != rans::Status::kOk) {
             return Status::kInvalid;
@@ -395,7 +404,7 @@ void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> da
 // context, and few enough contexts that each table stays well trained.
 inline constexpr std::uint32_t kRepAmortiseMatches = 256;
 
-[[nodiscard]] Features choose_features(const BlockStats& stats, std::uint8_t presence,
+[[nodiscard]] Features choose_features(const BlockStats& stats, std::size_t contexts,
                                        const Config& config) noexcept {
     Features features;
     const bool rep_worthwhile =
@@ -403,11 +412,16 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
         ((stats.rep_matches >= kRepAmortiseMatches && 2ull * stats.rep_matches >= stats.matches) ||
          stats.rep_matches == stats.matches);
     features.rep = config.rep && rep_worthwhile;
-    const std::size_t contexts = popcount(presence);
-    // One context is exactly the unmodelled case (same table, plus a bitmap),
-    // so contexts are only worth it from two up to six.
-    features.lit_ctx = config.lit_ctx_bits > 0 && stats.size >= (1u << 20) &&
-                       stats.literals >= (64u << 10) && contexts >= 2 && contexts <= 6;
+    if (config.lit_ctx_bits >= 4) {
+        // Order-1: up to 256 contexts, so the count says nothing; the benefit
+        // estimate decides (choose_features_estimated always trusts it here).
+        features.lit_ctx = config.lit_ctx_bits > 0 && stats.literals >= (64u << 10);
+    } else {
+        // One context is exactly the unmodelled case (same table, plus a
+        // bitmap), so contexts are only worth it from two up to six.
+        features.lit_ctx = config.lit_ctx_bits > 0 && stats.size >= (1u << 20) &&
+                           stats.literals >= (64u << 10) && contexts >= 2 && contexts <= 6;
+    }
     return features;
 }
 
@@ -481,8 +495,9 @@ struct StreamEstimate {
     std::array<std::array<std::uint64_t, rans::kSymbols>, kStreamCount> symbols{};
     std::array<std::uint32_t, kStreamCount> non_empty_segments{};
     std::array<std::uint32_t, kStreamCount> last_segment{};
-    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> lit{};
-    std::array<std::uint64_t, kMaxContexts> lit_totals{};
+    // Heap: up to 256 contexts of 256 counters.
+    std::vector<std::array<std::uint64_t, rans::kSymbols>> lit;
+    std::vector<std::uint64_t> lit_totals;
     std::uint64_t lit_total = 0;
     std::uint32_t lit_non_empty_segments = 0;
     std::uint32_t lit_last_segment = kNoSegment;
@@ -520,6 +535,8 @@ void add_lz_stream(StreamEstimate& estimate, std::size_t stream, std::uint32_t s
 void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::byte> data,
                          bool rep, std::uint8_t segment_shift, std::uint8_t ctx_bits,
                          StreamEstimate& estimate) {
+    estimate.lit.assign(std::size_t{1} << ctx_bits, {});
+    estimate.lit_totals.assign(std::size_t{1} << ctx_bits, 0);
     std::uint8_t previous = 0;
     std::uint32_t lit_segment = kNoSegment;
     for (const Token& token : tokens) {
@@ -611,18 +628,38 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
 
     if (estimate.lit_total > 0) {
         ++present_streams;
+        const std::size_t context_count = std::size_t{1} << ctx_bits;
         if (lit_ctx) {
-            bytes += static_cast<double>((std::size_t{1} << ctx_bits) + 7) / 8.0;
-            for (std::size_t context = 0; context < kMaxContexts; ++context) {
-                if (estimate.lit_totals[context] == 0) {
+            bytes += static_cast<double>(detail::lit_presence_size(ctx_bits));
+            // The encoder's deterministic selection, on a copy of the estimate
+            // histograms (the selection may normalise context 0).
+            std::vector<std::array<std::uint64_t, rans::kSymbols>> histograms = estimate.lit;
+            std::vector<std::uint64_t> totals = estimate.lit_totals;
+            std::array<std::uint8_t, detail::kLitPresenceBytes> presence{};
+            detail::lit_select_contexts(histograms, totals, ctx_bits, presence);
+
+            // Present contexts are coded by their table; the others escape to
+            // context 0 (order-1) or are impossible (lower orders already have
+            // a table for every occurring context).
+            const double escape = entropy_bytes(histograms[0], totals[0]);
+            double coded = escape;
+            bytes += table_cost(histograms[0]);
+            for (std::size_t context = 1; context < context_count; ++context) {
+                if (totals[context] == 0) {
                     continue;
                 }
-                bytes += entropy_bytes(estimate.lit[context], estimate.lit_totals[context]) +
-                         table_cost(estimate.lit[context]);
+                if (detail::lit_present(presence.data(), context) != 0) {
+                    coded += entropy_bytes(histograms[context], totals[context]);
+                    bytes += table_cost(histograms[context]);
+                } else {
+                    coded += static_cast<double>(totals[context]) * escape /
+                             static_cast<double>(totals[0]);
+                }
             }
+            bytes += coded;
         } else {
             std::array<std::uint64_t, rans::kSymbols> pooled{};
-            for (std::size_t context = 0; context < kMaxContexts; ++context) {
+            for (std::size_t context = 0; context < context_count; ++context) {
                 for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
                     pooled[symbol] += estimate.lit[context][symbol];
                 }
@@ -658,7 +695,7 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                                                  bool expansion_differs,
                                                  std::span<const std::byte> data,
                                                  const BlockStats& stats, const Config& config,
-                                                 std::uint8_t presence, std::uint32_t segments) {
+                                                 std::size_t presence, std::uint32_t segments) {
     const Features heuristic = choose_features(stats, presence, config);
 
     StreamEstimate rep_estimate;
@@ -689,6 +726,11 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                 second_cost = cost;
             }
         }
+    }
+    if (config.lit_ctx_bits >= 4) {
+        // Order-1: the heuristic is not calibrated for hundreds of contexts,
+        // the benefit estimate always wins here.
+        return best_features;
     }
     if (best_cost * (1.0 + kEstimateMargin) <= second_cost) {
         return best_features;
@@ -751,7 +793,7 @@ struct PackScratch {
             }
             if (index == 0 && lit_ctx) {
                 for (std::size_t context = 0; context < context_count; ++context) {
-                    if ((lit_model.presence & (1u << context)) != 0) {
+                    if (lit_model.has_table(context)) {
                         add_table(lit_model.tables[context]);
                     }
                 }
@@ -772,7 +814,7 @@ struct PackScratch {
     // of the frame loop.
     const bool use_backend = entropy_backend != nullptr;
     std::array<rans::EncodeModel, kStreamCount> encode_models{};
-    std::optional<std::array<rans::EncodeModel, kMaxContexts>> lit_encode_models;
+    std::optional<std::vector<rans::EncodeModel>> lit_encode_models;
     if (!use_backend) {
         for (std::size_t index = 0; index < kStreamCount; ++index) {
             if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -787,9 +829,9 @@ struct PackScratch {
             }
         }
         if (lit_ctx) {
-            lit_encode_models.emplace();
-            for (std::size_t context = 0; context < kMaxContexts; ++context) {
-                if ((lit_model.presence & (1u << context)) == 0) {
+            lit_encode_models.emplace(context_count);
+            for (std::size_t context = 0; context < context_count; ++context) {
+                if (!lit_model.has_table(context)) {
                     continue;
                 }
                 if (rans::build_encode_model(lit_model.tables[context], params,
@@ -811,15 +853,10 @@ struct PackScratch {
     out.insert(out.end(), header_bytes.begin(), header_bytes.end());
 
     if (lit_ctx) {
-        const std::size_t bitmap_bytes = (context_count + 7) / 8;
-        std::vector<std::byte> bitmap(bitmap_bytes, std::byte{0});
-        for (std::size_t context = 0; context < context_count; ++context) {
-            if ((lit_model.presence & (1u << context)) != 0) {
-                bitmap[context / 8] = static_cast<std::byte>(byte_value(bitmap[context / 8]) |
-                                                            (1u << (context % 8)));
-            }
+        const std::size_t bitmap_bytes = detail::lit_presence_size(ctx_bits);
+        for (std::size_t byte = 0; byte < bitmap_bytes; ++byte) {
+            out.push_back(static_cast<std::byte>(lit_model.presence[byte]));
         }
-        out.insert(out.end(), bitmap.begin(), bitmap.end());
     }
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -827,7 +864,7 @@ struct PackScratch {
         }
         if (index == 0 && lit_ctx) {
             for (std::size_t context = 0; context < context_count; ++context) {
-                if ((lit_model.presence & (1u << context)) != 0) {
+                if (lit_model.has_table(context)) {
                     append_table(lit_model.tables[context], sparse, out);
                 }
             }
@@ -848,7 +885,8 @@ struct PackScratch {
     ContextModel context_model;
     if (use_backend && lit_ctx) {
         context_model.ctx_bits = ctx_bits;
-        context_model.presence = lit_model.presence;
+        context_model.presence = std::span<const std::uint8_t>(
+            lit_model.presence.data(), detail::lit_presence_size(ctx_bits));
         context_model.tables =
             std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
     }
@@ -1121,12 +1159,15 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         std::vector<std::uint32_t> lit_segments;
         collect_lit(tokens, data, config.segment_shift, base.num_segments, stats.literals, literals,
                     lit_segments);
-        const std::uint8_t presence =
-            config.lit_ctx_bits > 0 ? lit_presence(literals, lit_segments, config.lit_ctx_bits) : 0;
+        std::array<std::uint8_t, detail::kLitPresenceBytes> presence{};
+        const std::size_t context_count_present =
+            config.lit_ctx_bits > 0
+                ? lit_presence(literals, lit_segments, config.lit_ctx_bits, presence)
+                : 0;
         const bool has_short = stats.short_matches > 0;
         candidates.push_back(choose_features_estimated(tokens, has_short ? expanded_view() : tokens,
-                                                       has_short, data, stats, config, presence,
-                                                       base.num_segments));
+                                                       has_short, data, stats, config,
+                                                       context_count_present, base.num_segments));
     }
 
     TokenStreams streams;
@@ -1246,10 +1287,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     if (!params.valid()) {
         return Status::kInvalid;
     }
-    if (params.lit_ctx_bits > kMaxLitCtxBits) {
-        // v3 reserves 4..8 for order-1 contexts: not implemented in this build.
-        return Status::kUnsupported;
-    }
     if (params.dist_mode != 0) {
         return Status::kUnsupported;
     }
@@ -1304,19 +1341,24 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
     // LIT context presence bitmap, then the context tables.
     LitModel& lit_model = ws.lit_model;
-    lit_model.presence = 0;
+    lit_model.presence.fill(0);
     lit_model.ctx_bits = params.lit_ctx_bits;
+    lit_model.tables.clear();
+    lit_model.luts.clear();
+    lit_model.cum.clear();
+    lit_model.coarse.clear();
     const std::size_t context_count = std::size_t{1} << params.lit_ctx_bits;
+    const bool compact_lit = params.lit_ctx_bits >= 4;
     if (lit_ctx) {
-        const std::size_t bitmap_bytes = (context_count + 7) / 8;
+        const std::size_t bitmap_bytes = detail::lit_presence_size(params.lit_ctx_bits);
         if (payload.size() - cursor < bitmap_bytes) {
             return Status::kTruncated;
         }
-        std::uint8_t presence = 0;
         for (std::size_t context = 0; context < context_count; ++context) {
             const std::uint8_t value = byte_value(payload[cursor + context / 8]);
             if ((value & (1u << (context % 8))) != 0) {
-                presence = static_cast<std::uint8_t>(presence | (1u << context));
+                lit_model.presence[context / 8] = static_cast<std::uint8_t>(
+                    lit_model.presence[context / 8] | (1u << (context % 8)));
             }
         }
         const std::uint8_t last = byte_value(payload[cursor + bitmap_bytes - 1]);
@@ -1324,11 +1366,42 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             return Status::kInvalid;  // reserved bits of the bitmap
         }
         cursor += bitmap_bytes;
-        lit_model.presence = presence;
+    }
+    lit_model.tables.resize(context_count);
+    if (params.lit_ctx_bits <= 3) {
+        lit_model.luts.resize(context_count);  // the v2 full-LUT behaviour
+    } else {
+        // Compact model: 256 cum + 1024 coarse entries per context.
+        lit_model.cum.assign(context_count * detail::kLitSymbols, 0);
+        lit_model.coarse.assign(context_count * detail::kLitCoarseBuckets, 0);
     }
 
     // Reads one frequency table (dense or sparse, by the block flag) and
-    // derives its prefix sums and decode LUT.
+    // derives either the decode LUT (ctx_bits <= 3) or the compact cum+coarse
+    // model (ctx_bits >= 4).
+    const auto read_lit_table = [&](std::size_t context) -> Status {
+        FrequencyTable& table = lit_model.tables[context];
+        const Status status = read_table(payload, cursor, sparse_tables, table);
+        if (!ok(status)) {
+            return status;
+        }
+        rans::build_cum(table.freq, table.cum);
+        if (!compact_lit) {
+            if (rans::build_lut(table, rans::kScale, lit_model.luts[context]) != rans::Status::kOk) {
+                return Status::kInvalid;
+            }
+            return Status::kOk;
+        }
+        std::uint16_t* const cum = lit_model.cum.data() + context * detail::kLitSymbols;
+        std::uint16_t* const coarse = lit_model.coarse.data() + context * detail::kLitCoarseBuckets;
+        if (detail::lit_build_cum(table.freq.data(), cum) != rans::kScale) {
+            return Status::kInvalid;
+        }
+        detail::lit_build_coarse(cum, coarse);
+        return Status::kOk;
+    };
+
+    // Reads one plain-stream table and derives its decode LUT.
     const auto read_codec_table = [&](FrequencyTable& table, DecodeTable& lut) -> Status {
         const Status status = read_table(payload, cursor, sparse_tables, table);
         if (!ok(status)) {
@@ -1349,10 +1422,10 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         }
         if (index == to_index(StreamIndex::kLit) && lit_ctx) {
             for (std::size_t context = 0; context < context_count; ++context) {
-                if ((lit_model.presence & (1u << context)) == 0) {
+                if (!lit_model.has_table(context)) {
                     continue;
                 }
-                const Status status = read_codec_table(lit_model.tables[context], lit_model.luts[context]);
+                const Status status = read_lit_table(context);
                 if (!ok(status)) {
                     return status;
                 }
@@ -1438,7 +1511,8 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     // instead of one per frame.
     ContextModel context_model;
     context_model.ctx_bits = params.lit_ctx_bits;
-    context_model.presence = lit_model.presence;
+    context_model.presence = std::span<const std::uint8_t>(
+        lit_model.presence.data(), detail::lit_presence_size(params.lit_ctx_bits));
     context_model.tables =
         std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
 
@@ -1710,7 +1784,8 @@ CodecParams params_of(const Config& config) noexcept {
     // Version 3 only when a v3 feature is actually requested: a default archive
     // must stay readable by a v2 decoder. kCodecParamsVersion is the maximum,
     // checks go through is_supported_params_version().
-    params.version = config.sparse_tables ? kCodecParamsVersion : kMinSupportedParamsVersion;
+    const bool v3_feature = config.sparse_tables || config.lit_ctx_bits > kMaxLitCtxBits;
+    params.version = v3_feature ? kCodecParamsVersion : kMinSupportedParamsVersion;
     params.lanes = static_cast<std::uint8_t>(config.lanes);  // validated 1..32
     params.flags = kFlagLz;
     if (config.rep) {

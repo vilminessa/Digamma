@@ -72,6 +72,30 @@ TEST(dense_params_are_v2_and_decode) {
     REQUIRE(restored == data);
 }
 
+TEST(roundtrip_order1_contexts) {
+    // Order-1 LIT contexts (params v3), k = 4 and k = 8, on text-like data.
+    const std::vector<std::vector<std::byte>> corpora{
+        dglz2_test::text_bytes(20000), dglz2_test::prose_bytes(40000), dglz2_test::mixed_bytes()};
+    for (const std::vector<std::byte>& data : corpora) {
+        for (const std::uint8_t bits : {std::uint8_t{4}, std::uint8_t{8}}) {
+            Config config;
+            config.adaptive = false;  // force the LIT context model
+            config.lit_ctx_bits = bits;
+            roundtrip(data, config);
+        }
+    }
+}
+
+TEST(roundtrip_order1_with_sparse_tables) {
+    // The two v3 features combine: order-1 contexts and sparse tables.
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(40000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    config.sparse_tables = true;
+    roundtrip(data, config);
+}
+
 TEST(roundtrip_corpora_sparse_tables) {
     // The sparse table layout is an encoder choice: every corpus must
     // round-trip in both the dense and the sparse form.
@@ -517,7 +541,9 @@ TEST(config_validate_matrix) {
     REQUIRE_EQ(config.validate(), Status::kInvalid);
 
     config = Config{};
-    config.lit_ctx_bits = 4;
+    config.lit_ctx_bits = 8;  // order-1 contexts are valid for the encoder
+    REQUIRE_EQ(config.validate(), Status::kOk);
+    config.lit_ctx_bits = 9;
     REQUIRE_EQ(config.validate(), Status::kInvalid);
     config.lit_ctx_bits = 3;
     REQUIRE_EQ(config.validate(), Status::kOk);
@@ -548,7 +574,7 @@ TEST(compress_rejects_bad_config) {
     config.max_window = 0;
     REQUIRE_EQ(compress(data, config).status, Status::kInvalid);
     config = Config{};
-    config.lit_ctx_bits = 4;
+    config.lit_ctx_bits = 9;
     REQUIRE_EQ(compress(data, config).status, Status::kInvalid);
     config = Config{};
     config.max_block_size = 4;

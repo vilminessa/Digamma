@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -606,6 +607,77 @@ TEST(cost_aware_parse_never_packs_larger) {
             return best;
         };
         REQUIRE(packed_size(priced) <= packed_size(plain));
+    }
+}
+
+// Order-1 LIT contexts: k = 4 and k = 8 against the current k = 3 block, all
+// with sparse tables on. The micro gain is the mean over the corpora; the
+// spread is reported as the MDE proxy (2 sigma / sqrt(n), 95%).
+TEST(order1_ratio_report) {
+    const std::vector<Corpus> corpora{
+        {"text_256k", dglz2_test::text_bytes(256 * 1024)},
+        {"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)},
+        {"prose_256k", dglz2_test::prose_bytes(256 * 1024)},
+        {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
+        {"mixed_200k", dglz2_test::mixed_bytes()},
+        {"rep_records", dglz2_test::rep_bytes(64 * 1024)},
+    };
+    Config config;
+    config.sparse_tables = true;
+    config.adaptive = false;
+    config.rep = true;
+    std::vector<double> gains4;
+    std::vector<double> gains8;
+    std::cout << "\n[order1] corpus        k=3      k=4      k=8   gain4   gain8\n";
+    for (const Corpus& corpus : corpora) {
+        std::array<std::size_t, 3> sizes{};
+        std::size_t index = 0;
+        for (const std::uint8_t bits : {std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}}) {
+            config.lit_ctx_bits = bits;
+            sizes[index++] = compress_ok(corpus.data, config).size();
+        }
+        gains4.push_back(gain(sizes[0], sizes[1]));
+        gains8.push_back(gain(sizes[0], sizes[2]));
+        std::cout << "[order1] " << std::left << std::setw(13) << corpus.name << std::right
+                  << std::setw(8) << sizes[0] << std::setw(9) << sizes[1] << std::setw(9) << sizes[2]
+                  << std::setw(8) << fixed(gains4.back(), 1) << "%" << std::setw(7)
+                  << fixed(gains8.back(), 1) << "%\n";
+    }
+    const auto summarize = [](const std::vector<double>& gains) {
+        double mean = 0.0;
+        for (const double value : gains) {
+            mean += value;
+        }
+        mean /= static_cast<double>(gains.size());
+        double variance = 0.0;
+        for (const double value : gains) {
+            variance += (value - mean) * (value - mean);
+        }
+        variance /= static_cast<double>(gains.size() - 1);
+        const double mde = 2.0 * std::sqrt(variance / static_cast<double>(gains.size()));
+        return std::array<double, 2>{mean, mde};
+    };
+    const auto [micro4, mde4] = summarize(gains4);
+    const auto [micro8, mde8] = summarize(gains8);
+    std::cout << "[order1] micro gain k=4: " << fixed(micro4, 2) << "% (MDE " << fixed(mde4, 2)
+              << "%), k=8: " << fixed(micro8, 2) << "% (MDE " << fixed(mde8, 2) << "%)\n";
+
+    // Speed on 256 KiB of prose: compress + decompress, best of 3.
+    std::cout << "[order1] speed prose_256k (compress+decompress, best of 3)\n";
+    const std::vector<std::byte> speed_data = dglz2_test::prose_bytes(256 * 1024);
+    const std::uint32_t speed_size = static_cast<std::uint32_t>(speed_data.size());
+    for (const std::uint8_t bits : {std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}}) {
+        config.lit_ctx_bits = bits;
+        double best = 1e18;
+        for (int run = 0; run < 3; ++run) {
+            const auto start = std::chrono::steady_clock::now();
+            const std::vector<std::byte> payload = compress_ok(speed_data, config);
+            const std::vector<std::byte> restored = decompress_ok(payload, speed_size, params_of(config));
+            REQUIRE(restored == speed_data);
+            const auto stop = std::chrono::steady_clock::now();
+            best = std::min(best, std::chrono::duration<double, std::milli>(stop - start).count());
+        }
+        std::cout << "[order1]   k=" << static_cast<int>(bits) << ": " << fixed(best, 1) << " ms\n";
     }
 }
 

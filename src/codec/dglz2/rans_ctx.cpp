@@ -40,33 +40,49 @@ constexpr std::byte kUnusedByte{};
 // Per-context invariants of one LIT frame, hoisted out of the symbol loop.
 // `error[c]` keeps the decoder's per-symbol check order: 1 (no table, the
 // presence bit is clear) is kCorrupt and is reported before 2 (table size is
-// not the scale), which is kInvalid.
+// not the scale), which is kInvalid. The full-LUT pointers (ctx_bits <= 3) and
+// the compact cum+coarse pointers (ctx_bits >= 4) are never both used.
 struct LitContexts {
     const std::uint32_t* lut[kMaxContexts]{};
+    const std::uint16_t* cum[kMaxContexts]{};
+    const std::uint16_t* coarse[kMaxContexts]{};
     std::uint8_t error[kMaxContexts]{};
     const std::byte* payload = nullptr;
+    std::uint32_t scale = 0;
     std::uint32_t scale_bits = 0;
     std::uint32_t scale_mask = 0;
     std::uint32_t lower_bound = 0;
+    bool compact = false;
+    bool fallback = false;  // order-1: a missing context escapes to context 0
 };
 
 [[nodiscard]] LitContexts make_contexts(const LitModel& model, const rans::CoderParams& params,
-                                       const std::byte* payload) noexcept {
+                                       const std::byte* payload, bool compact,
+                                       bool fallback) noexcept {
     LitContexts contexts;
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
-        if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
+    const std::size_t context_count = std::size_t{1} << model.ctx_bits;
+    for (std::size_t context = 0; context < context_count; ++context) {
+        if (!model.has_table(context)) {
             contexts.error[context] = 1;
             continue;
         }
-        contexts.lut[context] = model.luts[context].entries.data();
-        if (model.luts[context].entries.size() != params.scale) {
-            contexts.error[context] = 2;
+        if (compact) {
+            contexts.cum[context] = model.cum.data() + context * detail::kLitSymbols;
+            contexts.coarse[context] = model.coarse.data() + context * detail::kLitCoarseBuckets;
+        } else {
+            contexts.lut[context] = model.luts[context].entries.data();
+            if (model.luts[context].entries.size() != params.scale) {
+                contexts.error[context] = 2;
+            }
         }
     }
     contexts.payload = payload;
+    contexts.scale = params.scale;
     contexts.scale_bits = params.scale_bits;
     contexts.scale_mask = params.scale - 1;
     contexts.lower_bound = params.lower_bound;
+    contexts.compact = compact;
+    contexts.fallback = fallback;
     return contexts;
 }
 
@@ -104,18 +120,36 @@ struct LitContexts {
                                                      std::byte*& out, const std::byte*& cursor,
                                                      const std::byte* end,
                                                      std::uint8_t& previous) noexcept {
-    const std::uint8_t error = contexts.error[context];
+    std::uint8_t error = contexts.error[context];
     if (error != 0) [[unlikely]] {
-        return error == 1 ? Status::kCorrupt : Status::kInvalid;
+        if (contexts.fallback && context != 0) {
+            context = 0;  // PPM escape to the order-0 table
+            error = contexts.error[0];
+        }
+        if (error != 0) {
+            return error == 1 ? Status::kCorrupt : Status::kInvalid;
+        }
     }
     const std::uint32_t slot = x & contexts.scale_mask;
-    const std::uint32_t entry = contexts.lut[context][slot];
-    const std::uint8_t symbol = rans::lut_symbol(entry);
+    std::uint32_t symbol = 0;
+    std::uint32_t frequency = 0;
+    std::uint32_t cumulative = 0;
+    if (contexts.compact) {
+        const std::uint16_t* const cum = contexts.cum[context];
+        symbol = detail::lit_symbol(contexts.coarse[context], cum, slot);
+        cumulative = cum[symbol];
+        const std::uint32_t next =
+            symbol + 1 < detail::kLitSymbols ? cum[symbol + 1] : contexts.scale;
+        frequency = next - cumulative;
+    } else {
+        const std::uint32_t entry = contexts.lut[context][slot];
+        symbol = rans::lut_symbol(entry);
+        frequency = rans::lut_freq(entry, contexts.scale_bits, contexts.scale_mask);
+        cumulative = rans::lut_cum(entry, contexts.scale_mask);
+    }
     *out++ = static_cast<std::byte>(symbol);
-    x = rans::lut_freq(entry, contexts.scale_bits, contexts.scale_mask) *
-            (x >> contexts.scale_bits) +
-        slot - rans::lut_cum(entry, contexts.scale_mask);
-    previous = symbol;
+    x = frequency * (x >> contexts.scale_bits) + slot - cumulative;
+    previous = static_cast<std::uint8_t>(symbol);
     return renorm_lit(x, cursor, end, contexts.lower_bound) ? Status::kOk : Status::kTruncated;
 }
 
@@ -250,12 +284,15 @@ template <std::uint32_t CtxBits>
 }  // namespace
 
 Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
-                  const std::array<rans::EncodeModel, kMaxContexts>& encode_models,
+                  const std::vector<rans::EncodeModel>& encode_models,
                   const rans::CoderParams& params, std::uint32_t lanes, rans::EncoderOutput& out) {
     if (!params.valid()) {
         return Status::kInvalid;
     }
     if (lanes == 0 || lanes > rans::kMaxLanes) {
+        return Status::kInvalid;
+    }
+    if (encode_models.size() < (std::size_t{1} << model.ctx_bits)) {
         return Status::kInvalid;
     }
 
@@ -279,10 +316,16 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
             const std::uint8_t context = index == 0
                                              ? std::uint8_t{0}
                                              : context_of(symbol_at(symbols, index - 1), model.ctx_bits);
-            if ((model.presence & static_cast<std::uint8_t>(1u << context)) == 0) {
-                return Status::kInvalid;
+            std::size_t selected = context;
+            if (!model.has_table(selected)) {
+                // Same escape rule as the decoder: order-1 falls back to 0.
+                if (model.ctx_bits >= 4 && model.has_table(0)) {
+                    selected = 0;
+                } else {
+                    return Status::kInvalid;
+                }
             }
-            if (!rans::encode_step(out.state[lane], encode_models[context], symbol,
+            if (!rans::encode_step(out.state[lane], encode_models[selected], symbol,
                                    buffers[lane])) {
                 return Status::kInvalid;  // zero frequency
             }
@@ -313,8 +356,20 @@ Status decode_lit(std::span<const std::uint32_t> state, std::span<const std::uin
     if (raw_size == 0 || static_cast<std::size_t>(raw_size) > max_output) {
         return Status::kInvalid;
     }
-    if (model.ctx_bits > 3) {
-        return Status::kInvalid;  // LitModel has at most 2^3 contexts
+    if (model.ctx_bits > 8) {
+        return Status::kInvalid;  // LitModel has at most 2^8 contexts
+    }
+    const std::size_t context_count = std::size_t{1} << model.ctx_bits;
+    const bool compact = model.ctx_bits >= 4;
+    if (compact) {
+        // The escape target must exist whenever LIT carries symbols.
+        if (!model.has_table(0)) {
+            return Status::kCorrupt;
+        }
+        if (model.cum.size() < context_count * detail::kLitSymbols ||
+            model.coarse.size() < context_count * detail::kLitCoarseBuckets) {
+            return Status::kInvalid;
+        }
     }
 
     std::uint64_t payload_total = 0;
@@ -339,7 +394,7 @@ Status decode_lit(std::span<const std::uint32_t> state, std::span<const std::uin
     }
 
     const std::byte* const payload_base = payload.empty() ? &kUnusedByte : payload.data();
-    const LitContexts contexts = make_contexts(model, params, payload_base);
+    const LitContexts contexts = make_contexts(model, params, payload_base, compact, compact);
     const std::span<std::byte> output(out);
 
     if (lanes == rans::kDefaultLanes) {

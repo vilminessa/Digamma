@@ -79,7 +79,9 @@ struct Config {
         if (max_block_size == 0) {
             return Status::kInvalid;
         }
-        if (lit_ctx_bits > kMaxLitCtxBits) {
+        if (lit_ctx_bits > 8) {
+            // Order-1 contexts: up to one table per previous byte. Values 4..8
+            // require a v3 parameter block (params_of decides the version).
             return Status::kInvalid;
         }
         return Status::kOk;
@@ -89,6 +91,12 @@ struct Config {
 // Blocks up to this size are packed twice (all requested features and none)
 // and the smaller payload wins; larger blocks use the heuristic only.
 inline constexpr std::uint32_t kAutoTrialLimit = 512u * 1024u;
+
+// Recommended lit_ctx_bits when order-1 contexts are requested: the ratio gate
+// (tests/unit/codec/dglz2/ratio_test.cpp) measured k = 8 ahead of k = 4
+// (+4.5% vs +3.9% micro gain, no corpus regressed). The Config default stays
+// 3 so default archives remain readable by a v2 decoder.
+inline constexpr std::uint8_t kOrder1LitCtxBits = 8;
 
 // Common shape of a codec call that returns a byte buffer
 // (digamma/codec/status.hpp).
