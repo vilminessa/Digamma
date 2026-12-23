@@ -192,6 +192,56 @@ TEST(cuda_rans_model_lit_contexts_match_cpu) {
     }
 }
 
+TEST(cuda_rans_model_lit_segments_and_ctx_bits) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    const std::unique_ptr<digamma::codec::dglz2::Backend> cuda =
+        digamma::cuda::make_cuda_entropy_backend();
+    const std::unique_ptr<digamma::codec::dglz2::Backend> cpu =
+        digamma::codec::dglz2::make_cpu_entropy_backend();
+    REQUIRE(cuda != nullptr);
+    REQUIRE(cpu != nullptr);
+
+    std::vector<std::vector<std::byte>> all(8);
+    all[0] = dglz2_test::text_bytes(4000);
+    std::array<FrequencyTable, 8> cuda_tables{};
+    std::array<FrequencyTable, 8> cpu_tables{};
+    LitTables cuda_lit{};
+    LitTables cpu_lit{};
+
+    // With lit_ctx the per-segment counts must describe exactly the LIT
+    // stream: a smaller sum would build a different model, a larger one reads
+    // past it. The CPU reference rejects both.
+    for (const std::vector<std::uint32_t>& segments :
+         {std::vector<std::uint32_t>{2000, 1999}, std::vector<std::uint32_t>{2000, 2001}}) {
+        const ModelJob job{all, segments, 3, true};
+        REQUIRE_EQ(cuda->build_models(job, cuda_tables, cuda_lit).status, Status::kInvalid);
+        REQUIRE_EQ(cpu->build_models(job, cpu_tables, cpu_lit).status, Status::kInvalid);
+    }
+
+    // Without lit_ctx the LIT stream is not context-modelled: the segments are
+    // ignored (these values would read far past the stream if the kernel used
+    // them) and ctx_bits is not capped at the kernels' shared-memory limit.
+    for (const std::uint8_t ctx_bits : {std::uint8_t{0}, std::uint8_t{8}}) {
+        const std::vector<std::uint32_t> garbage{0xFFFFFFFFu, 0xFFFFFFFFu};
+        const ModelJob job{all, garbage, ctx_bits, false};
+        REQUIRE_EQ(cuda->build_models(job, cuda_tables, cuda_lit).status, Status::kOk);
+        REQUIRE_EQ(cpu->build_models(job, cpu_tables, cpu_lit).status, Status::kOk);
+        for (std::size_t index = 0; index < 8; ++index) {
+            REQUIRE(cuda_tables[index].freq == cpu_tables[index].freq);
+        }
+    }
+
+    // The CPU reference holds at most 2^8 contexts and rejects more even when
+    // no LIT model is built at all.
+    {
+        const ModelJob job{all, {}, 9, false};
+        REQUIRE_EQ(cuda->build_models(job, cuda_tables, cuda_lit).status, Status::kInvalid);
+        REQUIRE_EQ(cpu->build_models(job, cpu_tables, cpu_lit).status, Status::kInvalid);
+    }
+}
+
 TEST(cuda_rans_encode_payload_matches_cpu) {
     if (!require_gpu(__func__)) {
         return;

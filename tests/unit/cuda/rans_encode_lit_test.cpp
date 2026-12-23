@@ -320,6 +320,13 @@ TEST(cuda_rans_encode_lit_validation_errors) {
     REQUIRE_EQ(call(bad, 4, std::span<const digamma::cuda::RansEncodeLitInput>(&input, 1), payload)
                    .error(),
                digamma::core::ResourceError::kInvalidArgument);
+    std::vector<std::uint16_t> bad_sum(packed.tables);
+    bad_sum[0] += 1;  // the table no longer sums to M = 4096
+    bad = packed.model;
+    bad.tables = bad_sum;
+    REQUIRE_EQ(call(bad, 4, std::span<const digamma::cuda::RansEncodeLitInput>(&input, 1), payload)
+                   .error(),
+               digamma::core::ResourceError::kInvalidArgument);
     REQUIRE_EQ(call(packed.model, 0, std::span<const digamma::cuda::RansEncodeLitInput>(&input, 1),
                     payload)
                    .error(),

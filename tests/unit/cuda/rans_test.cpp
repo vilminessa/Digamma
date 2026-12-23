@@ -415,10 +415,15 @@ TEST(cuda_rans_validation_errors) {
     REQUIRE_EQ(call(table.freq.data(), 4, one_view(bad), output).error(),
                digamma::core::ResourceError::kInvalidArgument);
 
+    // Header and descriptor disagree: the CPU decoder reports that frame as
+    // corrupt, so the call succeeds and the frame status carries it.
     bad = valid;
-    bad.raw_size += 1;  // header and descriptor disagree
-    REQUIRE_EQ(call(table.freq.data(), 4, one_view(bad), output).error(),
-               digamma::core::ResourceError::kInvalidArgument);
+    bad.raw_size += 1;
+    std::vector<std::byte> bigger(bad.raw_size);
+    const auto mismatched = call(table.freq.data(), 4, one_view(bad), bigger);
+    REQUIRE(mismatched.ok());
+    REQUIRE_EQ(mismatched.value().status, RansStatus::kCorrupt);
+    REQUIRE_EQ(mismatched.value().first_failed_frame, std::uint32_t{0});
 
     bad = valid;
     bad.payload = valid.payload.subspan(0, valid.payload.size() - 1);  // lane_len sum mismatch
