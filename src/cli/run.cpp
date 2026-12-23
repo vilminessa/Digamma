@@ -661,6 +661,7 @@ ExitCode run_add(const ParsedArgs& args, Session& session) {
         options.codec = core::codec_id_by_name(*args.options.codec);
     }
     options.block_alignment = args.options.block_alignment;
+    options.block_size = args.options.block_size;
     options.threads = thread_count(args.options);
 
     ProgressPrinter progress(session.progress, args.command, session.err);

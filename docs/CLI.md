@@ -98,6 +98,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
 | `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
 | `--block-alignment=SIZE` | `--block-alignment=SIZE`, `-block-alignment=SIZE` | `a`: alignment of block starts, `512`, `4096` (default) or `65536` bytes; K/M suffix accepted (§4.6) |
+| `--block-size=SIZE` | `--block-size=SIZE`, `-block-size=SIZE` | `a`: target size of one solid block, `256K`..`256M` bytes and a multiple of 4096 (default `4M` = 4 MiB); K/M/G suffix accepted, no suffix = bytes (§4.7) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
 | `--cpu-fallback` | `--cpu-fallback`, `-cpu-fallback` | allow the CPU fallback (default) |
 | `--gpu-max-memory=SIZE` | `--gpu-max-memory=SIZE`, `-gpu-max-memory=SIZE` | GPU memory limit; K/M/G binary suffix, no suffix = MiB (§4.3) |
@@ -107,7 +108,7 @@ Repetition rules:
 
 * Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
   `--device`, `--gpu-max-memory`, `--max-decode-memory`, `--block-alignment`,
-  `--codec`, `-p`) keep the **last** value.
+  `--block-size`, `--codec`, `-p`) keep the **last** value.
 * `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
   including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
@@ -247,6 +248,26 @@ choice when large archives are mmap'ed or read with direct I/O, where the buffer
 alignment should match the device block size. The value is recorded in the file
 header (shown by `dgm i`), and readers accept all three, so a 512-aligned
 archive is read like any other.
+
+### 4.7 Block size
+
+`--block-size=SIZE` sets the target size of one solid block written by `add`
+(`AddOptions::block_size`). `SIZE` is a byte count with an optional binary
+suffix (`K` = KiB, `M` = MiB, `G` = GiB, case-insensitive); no suffix means
+bytes, so `--block-size=262144` equals `--block-size=256K`. The value must be
+a multiple of 4096 in `[256K, 256M]` (the `.v6` `default_block_size`
+limits). The default is `4M` (4 MiB). An empty value, zero, a value outside
+the range, a value not divisible by 4096, trailing garbage or a missing value
+is a usage error (exit 3).
+
+A larger block gives better compression on large inputs (more of the data is
+presented to the codec as one solid stream) at the cost of memory: one block
+is buffered and compressed at a time (times `--threads` with parallel
+compression). A smaller block limits peak memory and lets multithreaded `add`
+split the work into more parallel blocks. The value is recorded in the file
+header as `default_block_size` (shown by `dgm i`), and readers accept any
+valid block size, so archives written with a custom size are read like any
+other.
 
 ---
 

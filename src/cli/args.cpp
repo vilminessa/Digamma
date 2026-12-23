@@ -243,6 +243,7 @@ enum class OptionId {
     kStrictChecksums,
     kMaxDecodeMemory,
     kBlockAlignment,
+    kBlockSize,
     kDevice,
     kNoCpuFallback,
     kCpuFallback,
@@ -288,6 +289,7 @@ constexpr OptionSpec kOptions[] = {
     {"--strict-checksums", OptionId::kStrictChecksums, ValueKind::kNone, 0},
     {"--max-decode-memory", OptionId::kMaxDecodeMemory, ValueKind::kRequired, kStyleEquals},
     {"--block-alignment", OptionId::kBlockAlignment, ValueKind::kRequired, kStyleEquals},
+    {"--block-size", OptionId::kBlockSize, ValueKind::kRequired, kStyleEquals},
     {"--device", OptionId::kDevice, ValueKind::kRequired, kStyleEquals},
     {"--no-cpu-fallback", OptionId::kNoCpuFallback, ValueKind::kNone, 0},
     {"--cpu-fallback", OptionId::kCpuFallback, ValueKind::kNone, 0},
@@ -461,6 +463,18 @@ ParseResult parse(std::span<const std::string> argv) {
                                 "' (expected 512, 4096 or 65536 bytes)");
                     }
                     options.block_alignment = static_cast<std::uint32_t>(bytes);
+                    break;
+                }
+                case OptionId::kBlockSize: {
+                    std::uint64_t bytes = 0;
+                    if (!parse_size(value, bytes, 1) || bytes > UINT32_MAX ||
+                        bytes < format::kMinDefaultBlockSize ||
+                        bytes > format::kMaxDefaultBlockSize || bytes % 4096 != 0) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid block size '" + std::string(value) +
+                                "' (expected 256K..256M bytes, a multiple of 4096)");
+                    }
+                    options.block_size = static_cast<std::uint32_t>(bytes);
                     break;
                 }
                 case OptionId::kDevice: {
@@ -715,6 +729,7 @@ void print_help(std::ostream& out) {
     out << "  --strict-checksums  fail on checksums this build cannot verify (x, e, t)\n";
     out << "  --max-decode-memory=SIZE  cap the peak memory of decoding a block (K/M/G, no suffix = MiB)\n";
     out << "  --block-alignment=SIZE  align blocks to 512, 4096 (default) or 65536 bytes (a)\n";
+    out << "  --block-size=SIZE  solid block size for add: 256K..256M, multiple of 4096 (default 4M)\n";
     out << "  --device=SPEC     auto, cpu, gpu, gpu:N or N\n";
     out << "  --cpu-fallback    allow falling back to the CPU (default)\n";
     out << "  --no-cpu-fallback forbid the CPU fallback\n";

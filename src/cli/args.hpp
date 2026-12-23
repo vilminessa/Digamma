@@ -80,6 +80,9 @@ struct Options {
     // --block-alignment=SIZE: alignment of block starts for add (512, 4096
     // or 65536 bytes; the default is 4096).
     std::uint32_t block_alignment = format::kDefaultBlockAlignment;
+    // --block-size=SIZE: target size of one solid block for add, a multiple
+    // of 4096 in [256 KiB, 256 MiB] (the default is 4 MiB).
+    std::uint32_t block_size = format::kDefaultBlockSize;
     // --max-decode-memory=SIZE: cap on the estimated peak memory of decoding
     // one block (DGLZ2); applied process-wide while the command runs.
     std::optional<std::uint64_t> max_decode_memory;
