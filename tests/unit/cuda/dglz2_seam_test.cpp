@@ -2,6 +2,7 @@
 // CUDA backend must match the CPU result, and the CUDA encoder must produce the
 // same payload as the CPU one.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -17,10 +18,14 @@
 
 namespace {
 
+using digamma::codec::dglz2::BackendError;
 using digamma::codec::dglz2::Config;
 using digamma::codec::dglz2::kMaxBlockSize;
+using digamma::codec::dglz2::LitTables;
+using digamma::codec::dglz2::ModelJob;
 using digamma::codec::dglz2::params_of;
 using digamma::codec::dglz2::Status;
+using digamma::codec::rans::FrequencyTable;
 
 bool require_gpu(const char* name) {
     return digamma::cuda::test::require_device(name);
@@ -117,11 +122,18 @@ TEST(cuda_dglz2_backend_sparse_tables_match_cpu) {
             digamma::codec::dglz2::compress(corpus.data, config, backend.get());
         REQUIRE_EQ(seamed.status, Status::kOk);
         REQUIRE(seamed.bytes == direct.bytes);
+        // Per case, not aggregated: one encode per corpus must run on the GPU
+        // (a decline would show as accelerated_calls < calls).
+        const digamma::codec::dglz2::Metrics metrics = backend->take_metrics();
+        REQUIRE(metrics.calls > 0);
+        REQUIRE_EQ(metrics.accelerated_calls, metrics.calls);
+        // The sparse payload still decodes to the input.
+        const auto decoded =
+            digamma::codec::dglz2::decompress(seamed.bytes, size32(corpus.data), params_of(config));
+        REQUIRE_EQ(decoded.status, Status::kOk);
+        REQUIRE(decoded.bytes == corpus.data);
         ++cases;
     }
-    const digamma::codec::dglz2::Metrics metrics = backend->take_metrics();
-    REQUIRE(metrics.calls > 0);
-    REQUIRE(metrics.accelerated_calls > 0);
     std::printf("[ INFO ] sparse-table backend payload parity: %llu case(s)\n",
                 static_cast<unsigned long long>(cases));
 }
@@ -155,6 +167,17 @@ TEST(cuda_dglz2_backend_declines_high_order_contexts) {
             direct.bytes, size32(corpus.data), params_of(config), kMaxBlockSize, backend.get());
         REQUIRE_EQ(decoded.status, Status::kOk);
         REQUIRE(decoded.bytes == corpus.data);
+    }
+    // Directly on the model stage: 16 LIT contexts (ctx_bits 4) do not fit the
+    // kernels' shared memory, so build_models declines instead of launching a
+    // kernel that would write past shared[8][256].
+    {
+        std::vector<std::vector<std::byte>> streams(8);
+        streams[0] = std::vector<std::byte>(64, std::byte{1});
+        std::array<FrequencyTable, 8> tables{};
+        LitTables lit{};
+        const ModelJob job{streams, {}, 4, true};
+        REQUIRE_EQ(backend->build_models(job, tables, lit).error, BackendError::kDeclined);
     }
     const digamma::codec::dglz2::Metrics metrics = backend->take_metrics();
     REQUIRE(metrics.calls > 0);

@@ -161,6 +161,7 @@ TEST(cuda_rans_model_lit_contexts_match_cpu) {
         REQUIRE_EQ(cpu->build_models(job, cpu_tables, cpu_lit).status, Status::kOk);
         REQUIRE_EQ(cuda_lit.ctx_bits, ctx_bits);
         REQUIRE_EQ(cuda_lit.presence, cpu_lit.presence);
+        REQUIRE_EQ(cuda_lit.tables.size(), cpu_lit.tables.size());
         for (std::size_t context = 0; context < (std::size_t{1} << ctx_bits); ++context) {
             if (((static_cast<unsigned>(cuda_lit.presence[context / 8]) >> (context % 8)) & 1u) ==
                 0u) {
@@ -168,6 +169,26 @@ TEST(cuda_rans_model_lit_contexts_match_cpu) {
             }
             REQUIRE(cuda_lit.tables[context].freq == cpu_lit.tables[context].freq);
         }
+    }
+
+    // 16 contexts do not fit the LIT kernels' shared memory: the model stage
+    // declines (the codec finishes the block on the CPU), while the CPU
+    // reference builds all 16 tables.
+    {
+        const std::array<std::uint32_t, 2> segments{7000, 13000};
+        std::vector<std::vector<std::byte>> all(8);
+        all[0] = literals;
+        const ModelJob job{all, segments, 4, true};
+        std::array<FrequencyTable, 8> cuda_tables{};
+        std::array<FrequencyTable, 8> cpu_tables{};
+        LitTables cuda_lit{};
+        LitTables cpu_lit{};
+        REQUIRE_EQ(cuda->build_models(job, cuda_tables, cuda_lit).error,
+                   BackendError::kDeclined);
+        REQUIRE_EQ(cpu->build_models(job, cpu_tables, cpu_lit).status, Status::kOk);
+        REQUIRE_EQ(cpu_lit.tables.size(), std::size_t{16});
+        // The declined stage leaves the CUDA LitTables untouched.
+        REQUIRE_EQ(cuda_lit.tables.size(), std::size_t{0});
     }
 }
 

@@ -50,6 +50,26 @@ constexpr std::uint8_t kMaxLitCtxBits = 3;
     return (value + kAlign - 1) & ~(kAlign - 1);
 }
 
+// Drains the stream on early returns so the DeviceBuffer of the caller is
+// freed only after the queued copies/kernels stopped using it (the same guard
+// as rans_lit.cpp). The successful path dismisses it after its synchronize.
+class StreamDrain {
+public:
+    explicit StreamDrain(cudaStream_t stream) : stream_(stream) {}
+    ~StreamDrain() {
+        if (!dismissed_) {
+            cudaStreamSynchronize(stream_);  // best effort: the caller reports the error
+        }
+    }
+    StreamDrain(const StreamDrain&) = delete;
+    StreamDrain& operator=(const StreamDrain&) = delete;
+    void dismiss() noexcept { dismissed_ = true; }
+
+private:
+    cudaStream_t stream_ = nullptr;
+    bool dismissed_ = false;
+};
+
 // What the LIT kernels can take: at most 2^3 context rows and a presence
 // bitmap that covers them. Anything else goes back to the CPU.
 [[nodiscard]] bool lit_supported(const codec::dglz2::ContextModel& model) noexcept {
@@ -117,10 +137,13 @@ public:
         // stream), LIT frames to rans_decode_lit_frames (one context model).
         std::vector<RansFrameView> plain_views;
         std::vector<std::uint32_t> plain_targets;  // absolute out offsets
+        std::vector<std::size_t> plain_positions;  // index of the frame in job.frames
         std::vector<RansDecodeLitInput> lit_inputs;
         std::vector<std::uint32_t> lit_targets;
+        std::vector<std::size_t> lit_positions;
         const ContextModel* lit_model = nullptr;
-        for (const codec::dglz2::DecodeFrameJob& item : job.frames) {
+        for (std::size_t index = 0; index < job.frames.size(); ++index) {
+            const codec::dglz2::DecodeFrameJob& item = job.frames[index];
             if (item.out_offset > out.size() || item.raw_size > out.size() - item.out_offset) {
                 return {BackendError::kOk, codec::dglz2::Status::kInvalid};
             }
@@ -143,6 +166,7 @@ public:
                 input.out_offset = item.out_offset;
                 lit_inputs.push_back(input);
                 lit_targets.push_back(item.out_offset);
+                lit_positions.push_back(index);
             } else {
                 if (item.table_index >= job.tables.size()) {
                     return {BackendError::kOk, codec::dglz2::Status::kInvalid};
@@ -155,8 +179,15 @@ public:
                 view.table_index = item.table_index;
                 plain_views.push_back(view);
                 plain_targets.push_back(item.out_offset);
+                plain_positions.push_back(index);
             }
         }
+
+        // Both groups run even if one fails: the codec walks job.frames in
+        // order, so the reported error must be the one of the frame with the
+        // lowest original index, whichever group it belongs to.
+        std::uint32_t first_failed = kNoFailedFrame;
+        RansStatus first_failed_status = RansStatus::kOk;
 
         if (!plain_views.empty()) {
             // rans_decode_frames wants output.size() == raw total of its
@@ -176,13 +207,19 @@ public:
                 return to_decode_failure(stats.error());
             }
             if (stats.value().status != RansStatus::kOk) {
-                return {BackendError::kOk, to_codec_status(stats.value().status)};
+                first_failed = static_cast<std::uint32_t>(
+                    plain_positions[stats.value().first_failed_frame]);
+                first_failed_status = stats.value().first_failed_status;
+            } else {
+                scatter(group, plain_views, plain_targets, out);
             }
-            scatter(group, plain_views, plain_targets, out);
         }
 
         if (!lit_inputs.empty()) {
             const PackedLit packed = pack_model(*lit_model);
+            if (!packed.valid) {
+                return {BackendError::kOk, codec::dglz2::Status::kInvalid};
+            }
             std::vector<std::byte> group = arena_of(lit_inputs);
             std::uint32_t running = 0;
             for (RansDecodeLitInput& input : lit_inputs) {
@@ -195,14 +232,25 @@ public:
                 return to_decode_failure(stats.error());
             }
             if (stats.value().status != RansStatus::kOk) {
-                return {BackendError::kOk, to_codec_status(stats.value().status)};
+                const std::uint32_t lit_index = static_cast<std::uint32_t>(
+                    lit_positions[stats.value().first_failed_frame]);
+                if (first_failed == kNoFailedFrame || lit_index < first_failed) {
+                    first_failed = lit_index;
+                    first_failed_status = stats.value().first_failed_status;
+                }
+            } else {
+                std::uint32_t offset = 0;
+                for (std::size_t index = 0; index < lit_inputs.size(); ++index) {
+                    std::copy(group.begin() + offset,
+                              group.begin() + offset + lit_inputs[index].raw_size,
+                              out.begin() + lit_targets[index]);
+                    offset += lit_inputs[index].raw_size;
+                }
             }
-            std::uint32_t offset = 0;
-            for (std::size_t index = 0; index < lit_inputs.size(); ++index) {
-                std::copy(group.begin() + offset, group.begin() + offset + lit_inputs[index].raw_size,
-                          out.begin() + lit_targets[index]);
-                offset += lit_inputs[index].raw_size;
-            }
+        }
+
+        if (first_failed != kNoFailedFrame) {
+            return {BackendError::kOk, to_codec_status(first_failed_status)};
         }
 
         metrics_.frames += job.frames.size();
@@ -286,6 +334,9 @@ public:
 
         if (!lit_inputs.empty()) {
             const PackedLit packed = pack_model(*lit_model);
+            if (!packed.valid) {
+                return {BackendError::kOk, codec::dglz2::Status::kInvalid};
+            }
             auto stats =
                 rans_encode_lit_frames(packed.model, job.lanes, lit_inputs, payload_out, stream_);
             if (!stats) {
@@ -318,16 +369,23 @@ public:
         if (job.streams.size() != kStreamCount || tables.size() != kStreamCount) {
             return {BackendError::kOk, Status::kInvalid};
         }
-        if (job.ctx_bits > kMaxLitCtxBits) {
-            // The model kernels keep 2^3 context rows in shared memory; more
-            // contexts are built by the CPU.
+        if (job.lit_ctx && job.ctx_bits > kMaxLitCtxBits) {
+            // The LIT model kernels keep 2^3 context rows in shared memory;
+            // more contexts are built by the CPU. Without lit_ctx no LIT model
+            // is built at all, so ctx_bits does not matter (the same rule as
+            // the CPU reference).
             return {BackendError::kDeclined, Status::kOk};
         }
+        // Without lit_ctx the LIT stream is not context-modelled: no segment
+        // histogram is needed (and ctx_bits may exceed the shared-memory cap).
+        const std::uint32_t lit_segment_count =
+            job.lit_ctx ? static_cast<std::uint32_t>(job.lit_segments.size()) : 0u;
         std::uint64_t stream_bytes = 0;
         for (const std::vector<std::byte>& stream : job.streams) {
             stream_bytes += stream.size();
         }
-        const std::uint64_t segment_bytes = job.lit_segments.size() * sizeof(std::uint32_t);
+        const std::uint64_t segment_bytes =
+            static_cast<std::uint64_t>(lit_segment_count) * sizeof(std::uint32_t);
         constexpr std::uint64_t kHistogramBytes =
             2 * kStreamCount * 256 * sizeof(std::uint64_t);
         constexpr std::uint64_t kFrequencyBytes = 2 * kStreamCount * 256 * sizeof(std::uint16_t);
@@ -338,6 +396,7 @@ public:
         }
 
         const DeviceGuard guard(device_);
+        StreamDrain drain(stream_.handle());
         const std::size_t stream_offset = 0;
         const std::size_t segment_offset = align_up(stream_offset + stream_bytes);
         const std::size_t histogram_offset = align_up(segment_offset + segment_bytes);
@@ -396,7 +455,7 @@ public:
             offset += job.streams[index].size();
         }
         args.lit_segments = segments;
-        args.lit_segment_count = static_cast<std::uint32_t>(job.lit_segments.size());
+        args.lit_segment_count = lit_segment_count;
         args.ctx_bits = job.ctx_bits;
         args.stream_histogram = stream_histogram;
         args.context_histogram = context_histogram;
@@ -416,6 +475,7 @@ public:
             !synchronized) {
             return {BackendError::kDeviceError, Status::kOk};
         }
+        drain.dismiss();
 
         std::uint32_t normalize_error = 0;
         if (const core::Result<void, core::ResourceError> copied =
@@ -433,11 +493,13 @@ public:
             !copied) {
             return {BackendError::kDeviceError, Status::kOk};
         }
-        if (const core::Result<void, core::ResourceError> copied = copy_d2h(
-                context_freq, frequencies.data() + kStreamCount * 256,
-                kStreamCount * 256 * sizeof(std::uint16_t));
-            !copied) {
-            return {BackendError::kDeviceError, Status::kOk};
+        if (job.lit_ctx) {
+            if (const core::Result<void, core::ResourceError> copied = copy_d2h(
+                    context_freq, frequencies.data() + kStreamCount * 256,
+                    kStreamCount * 256 * sizeof(std::uint16_t));
+                !copied) {
+                return {BackendError::kDeviceError, Status::kOk};
+            }
         }
 
         for (std::size_t index = 0; index < kStreamCount; ++index) {
@@ -452,6 +514,11 @@ public:
         }
         lit = codec::dglz2::LitTables{};
         lit.ctx_bits = job.ctx_bits;
+        if (!job.lit_ctx) {
+            // No context model: the CPU reference also stops after the
+            // streaming tables, leaving `lit` empty but for ctx_bits.
+            return {BackendError::kOk, Status::kOk};
+        }
         const std::size_t context_count = std::size_t{1} << job.ctx_bits;
         lit.tables.resize(context_count);
         for (std::size_t context = 0; context < context_count; ++context) {
@@ -565,12 +632,20 @@ private:
     struct PackedLit {
         std::vector<std::uint16_t> tables;
         RansLitModel model;
+        bool valid = true;  // false: the ContextModel is inconsistent
     };
 
     [[nodiscard]] static PackedLit pack_model(const ContextModel& model) {
         PackedLit packed;
-        if (model.presence.empty()) {
-            return packed;  // no presence bitmap: an empty model, the caller declines
+        // Validate before reading: an inconsistent model would index past the
+        // presence bitmap or the table span (and presence[0] would silently
+        // truncate a larger bitmap).
+        if (model.ctx_bits > kMaxLitCtxBits ||
+            model.presence.size() <
+                codec::dglz2::detail::lit_presence_size(model.ctx_bits) ||
+            model.tables.size() < (std::size_t{1} << model.ctx_bits)) {
+            packed.valid = false;
+            return packed;
         }
         const std::size_t context_count = std::size_t{1} << model.ctx_bits;
         for (std::size_t context = 0; context < context_count; ++context) {
