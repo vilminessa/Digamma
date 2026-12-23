@@ -149,6 +149,7 @@ TEST(prefix_dglz2_matches_the_decoder) {
         Variant{true, 0, false, 4},                         // rep only
         Variant{false, 3, false, 4},                        // lit ctx only
         Variant{true, 1, false, 8},                         // fewer contexts
+        Variant{true, 8, false, 8},                         // order-1: 32-byte bitmap
     };
     for (const std::vector<std::byte>& data : corpora()) {
         for (const Variant& variant : variants) {
