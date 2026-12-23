@@ -6,6 +6,7 @@
 
 #if DIGAMMA_HAS_CUDA
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -16,6 +17,7 @@
 #include "cuda_util.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/cuda/lz_parse.hpp"
+#include "token_arena.hpp"
 
 namespace digamma::cuda {
 namespace {
@@ -28,15 +30,27 @@ using codec::dglz2::Status;
 using codec::dglz2::Token;
 using detail::DeviceGuard;
 
-// Conservative peak of one parse: the match finder keeps the data plus a few
-// u32 arrays per position (hash, sorted, temp, prev, find_best output) and the
-// decision stage adds the chain matches and the token arena (20 bytes per
-// token, at most size + 2). The stages do not overlap, so their peak - not the
-// sum - bounds the call; the estimate keeps a wide margin.
+// Conservative peak of one parse. The stages do not overlap, so their peak -
+// not the sum - bounds the call:
+//  - match finder: build_match_finder stages data plus four u32 arrays per
+//    position (hash, sorted, temp, prev) and three bucket arrays
+//    (offsets, cursor, head): 17 * size + 12 * buckets; find_best_all stages
+//    data plus three u32 arrays: 13 * size;
+//  - decision: data + chain matches (8 bytes/pos) + prev (4 bytes/pos for
+//    cost-aware blocks) + the token arena. The arena no longer reserves the
+//    worst case (size + 2 tokens = 20 * size bytes); it starts from
+//    detail::initial_token_capacity() (size / 4 + 16, ...
+//    token_arena.hpp) and only doubles for a block whose parse overflows it,
+//    up to the old worst case. The estimate uses the initial arena, plus a
+//    constant for the 256-byte region alignment and the descriptors.
 [[nodiscard]] std::uint64_t parse_estimate(std::size_t size, std::uint32_t hash_bits) noexcept {
     const std::uint64_t positions = size;
     const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
-    return 32 * positions + 16 * buckets + 65536;
+    const std::uint64_t match_finder = 17 * positions + 12 * buckets;
+    const std::uint64_t decide_staging = 13 * positions;
+    const std::uint64_t token_arena =
+        detail::token_arena_bytes(detail::initial_token_capacity(size));
+    return std::max(match_finder, decide_staging + token_arena) + 65536;
 }
 
 class CudaParseBackend final : public codec::dglz2::ParseBackend {

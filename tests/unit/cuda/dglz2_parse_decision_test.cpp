@@ -20,6 +20,7 @@
 #include "digamma/cuda/dglz2_backend.hpp"
 #include "digamma/cuda/lz_parse.hpp"
 #include "test.hpp"
+#include "token_arena.hpp"
 
 namespace {
 
@@ -146,6 +147,36 @@ void require_same_tokens(const std::vector<digamma::cuda::ParseToken>& gpu,
 
 std::uint32_t size32(std::span<const std::byte> data) {
     return static_cast<std::uint32_t>(data.size());
+}
+
+// Many short matches: a repeated 5-byte gram followed by a pseudo-random
+// separator byte forces short matches every few bytes - well above the initial
+// size/4 + 16 token guess. The pseudo-random separators keep long runs from
+// becoming one giant match.
+std::vector<std::byte> dense_match_bytes(std::size_t count) {
+    const char gram[] = {'a', 'b', 'c', 'd', 'e'};
+    std::vector<std::byte> out;
+    out.reserve(count);
+    std::uint32_t state = 0x9E3779B9u;
+    const auto next_separator = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return static_cast<std::byte>(state >> 24);
+    };
+    while (out.size() < count) {
+        for (const char character : gram) {
+            if (out.size() == count) {
+                break;
+            }
+            out.push_back(static_cast<std::byte>(character));
+        }
+        if (out.size() == count) {
+            break;
+        }
+        out.push_back(next_separator());
+    }
+    return out;
 }
 
 }  // namespace
@@ -275,6 +306,81 @@ TEST(cuda_dglz2_decide_batches_blocks) {
     for (std::size_t index = 0; index < expected.size(); ++index) {
         require_same_tokens(actual.value()[index], expected[index], "batch", datas[index].size(),
                             options[index]);
+    }
+}
+
+TEST(cuda_dglz2_decide_token_arena_peak) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    auto stream = digamma::cuda::Stream::create();
+    REQUIRE(stream.ok());
+
+    // Text compresses into long matches: the initial guess is enough, so the
+    // single wave allocates a token arena far below the size + 2 worst case.
+    const std::vector<std::byte> data = dglz2_test::text_bytes(256 * 1024);
+    const ParseOptions options;
+    const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
+    digamma::cuda::detail::reset_token_arena_stats();
+    auto decided = digamma::cuda::lz_decide_blocks(
+        std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
+    REQUIRE(decided.ok());
+
+    const std::uint32_t initial = digamma::cuda::detail::initial_token_capacity(data.size());
+    const std::size_t initial_bytes = digamma::cuda::detail::token_arena_bytes(initial);
+    const std::size_t worst_case = digamma::cuda::detail::token_arena_bytes(
+        digamma::cuda::detail::max_token_capacity(data.size()));
+    const auto& stats = digamma::cuda::detail::token_arena_stats();
+    REQUIRE_EQ(stats.allocations.load(), std::uint64_t{1});
+    REQUIRE_EQ(stats.peak_token_bytes.load(), initial_bytes);
+    REQUIRE(stats.peak_token_bytes.load() < worst_case);
+    REQUIRE(stats.peak_arena_bytes.load() < worst_case);
+    std::printf("[ INFO ] 256 KiB text: token arena peak %zu bytes, worst case %zu bytes\n",
+                stats.peak_token_bytes.load(), worst_case);
+}
+
+TEST(cuda_dglz2_decide_batch_with_growth_matches_cpu) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    auto stream = digamma::cuda::Stream::create();
+    REQUIRE(stream.ok());
+
+    std::vector<std::vector<std::byte>> datas;
+    datas.push_back(dense_match_bytes(64 * 1024));  // needs arena growth
+    datas.push_back(dglz2_test::text_bytes(32 * 1024));
+    datas.push_back(dglz2_test::random_bytes(32 * 1024, 5));
+
+    std::vector<ParseOptions> options_list;
+    {
+        ParseOptions options;
+        options_list.push_back(options);
+    }
+    {
+        ParseOptions options;
+        options.match_finder = kMaxParams;
+        options.search_all_reps = true;  // cost-aware path
+        options_list.push_back(options);
+    }
+    {
+        ParseOptions options;
+        options.rep = false;
+        options_list.push_back(options);
+    }
+
+    std::vector<digamma::cuda::ParseBlock> blocks;
+    std::vector<std::vector<Token>> expected;
+    for (std::size_t index = 0; index < datas.size(); ++index) {
+        const std::span<const std::byte> data(datas[index].data(), datas[index].size());
+        blocks.push_back(digamma::cuda::ParseBlock{data, to_params(options_list[index], data.size())});
+        expected.push_back(digamma::codec::dglz2::parse(data, options_list[index]));
+    }
+    auto actual = digamma::cuda::lz_decide_blocks(blocks, stream.value());
+    REQUIRE(actual.ok());
+    REQUIRE_EQ(actual.value().size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        require_same_tokens(actual.value()[index], expected[index], "batch growth",
+                            datas[index].size(), options_list[index]);
     }
 }
 
