@@ -417,8 +417,9 @@ Two versioning axes are independent:
   `find_package` requests accept the same minor version and a compatible patch
   (`SameMinorVersion`). `DIGAMMA_CODEC_API_VERSION` (in the umbrella header)
   is bumped on incompatible API changes.
-- **Payload formats**: DGLZ v1, DGLZ2 v2 and their parameter blocks have their
-  own format versions. A future library release that keeps the API can still
+- **Payload formats**: DGLZ v1, the DGLZ2 payload (header version 2) and its
+  parameter blocks (versions 2 and 3) have their own format versions. A future
+  library release that keeps the API can still
   add or change a codec version; always check the params version and the
   payload header when mixing writers and readers. The format specifications in
   `docs/` are normative and stable per format version.

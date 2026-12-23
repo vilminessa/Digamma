@@ -80,3 +80,10 @@ define the payload and the meaning of the id.
 * Every supported recipe must be maintained and tested; dropping support for a
   recipe later is a format change, not a cleanup, because payloads in the wild
   may use it.
+
+## Errata
+
+- 2026-12-23: The inner parameter block is the DGLZ2 parameter block in
+  version 2 or 3, not "v2" only (`docs/DGLZ2.md` §3). The decision - the media
+  wrapper reuses the `0x11` parameter block and introduces no new parameter
+  grammar - is unchanged.

@@ -684,6 +684,10 @@ treat it as opaque text and must accept unknown values (for example a future
 | `0x20..0x2F` | GPU codecs |
 | `0x30..0x3F` | experimental |
 
+`0x12` is reserved for the media wrapper (`MEDIA`, `docs/MEDIA.md`); its
+registration in this table, the codec registry and the writer is pending (a
+separate PR).
+
 Codec ids are never reused for a different meaning.
 
 The `codec_id` field is `u16` in the container, but only `0x00..0xFF` are

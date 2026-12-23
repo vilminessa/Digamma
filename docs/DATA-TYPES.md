@@ -68,7 +68,7 @@ and, when present, the harness output under `bench/results/`.
 | Mixed blocks | yes | per block (design expectation); DGLZ2 adapts features per block (from spec §10.1) | one model per stream per block; heterogeneity costs | group similar files/sections in one block |
 | Already-compressed data (png, zip, zstd/gzip streams) | yes, round-trips | ~1.0 (design expectation; `precompressed-2m` exists for this) | no matches to find, entropy near uniform | rely on the STORE fallback; do not expect gain |
 | Encrypted data, random bytes | yes, round-trips | ~1.0; `random_4m`: 4,224,601 B (v1 max) -> 4,196,504 B (v2 auto), +0.7% (measured in internal runs, not reproduced in-tree) | incompressible | STORE |
-| Small blocks (16 KiB - 2 MiB) | yes | overhead-dominated (from spec); 256 KiB of text: no DGLZ2 gain over v1 (measured in internal runs, not reproduced in-tree) | framing per block, per stream and per segment; short match history | use blocks of several MiB; STORE for tiny inputs |
+| Small blocks (16 KiB - 2 MiB) | yes | overhead-dominated (from spec); 256 KiB of text: no DGLZ2 gain over v1 before sparse tables (measured in internal runs, not reproduced in-tree; sparse tables cut the table cost, so this needs re-measuring) | framing per block, per stream and per segment; short match history | use blocks of several MiB; STORE for tiny inputs |
 
 The bench manifest ([bench/corpora.json](../bench/corpora.json)) has a corpus
 for most rows: `zeros-8m` (redundant), `rand-8m` (random), `text-repo`,
@@ -123,7 +123,8 @@ at least 256 repeat matches and they are at least half of all matches; LIT
 contexts only when `N >= 1 MiB`, there are at least 64 KiB of literals and the
 number of present contexts `C` is `2 <= C <= 6` (one context is equivalent to no
 contexts, and above six the per-context tables (512 B each in dense form) do
-not amortize). The
+not amortize). For order-1 (`k >= 4`) the heuristic is skipped: the estimate
+always decides. The
 chosen combination is packed exactly once
 (`src/codec/dglz2/dglz2.cpp`, `docs/DGLZ2.md` §10.1).
 

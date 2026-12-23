@@ -41,6 +41,11 @@ of the first unreleased version.
   retry when the output buffer is small, sticky fatal errors), `StreamLimits`
   (16 MiB default block limit plus optional total/payload caps) and the batch
   decoder (`BatchDecoder`/`decode_batch`) with per-block results.
+- **codec ratio**: sparse frequency tables under parameter block version 3
+  (`SPARSE_TABLES`) - a 32-byte presence bitmap plus the frequencies of the
+  present symbols - enabled by default (up to 79% smaller payload on text).
+  Order-1 literal contexts (`lit_ctx_bits` up to 8, compact cum+coarse model,
+  escape to context 0) are available opt-in.
 - **core**: the archive pipeline - `create_archive`, `list_archive`,
   `extract_archive`, `test_archive_report` / `test_archive`,
   `inspect_archive` - with compression presets, overwrite policies, progress
@@ -134,6 +139,8 @@ of the first unreleased version.
 - `-mmt` now scales compression and extraction: the writer and reader run
   blocks through a thread pool with an ordered commit, a byte-bounded queue
   and an LRU block cache.
+- Codec parameter blocks are version 3 by default (sparse tables); version 2
+  stays readable and is written when sparse tables are disabled.
 - The benchmark no longer ships a third external archive-tool adapter.
 - DGLZ2 CPU encoder optimisations: the match finder's hash table is sized from
   the block (`hash_bits_for_size`, 2^16..2^22 buckets), the fast/max presets
