@@ -246,13 +246,13 @@ struct DecodeWorkspace;
 // uncompressed size, required for every codec (STORE included).
 //
 // The 24-byte block is the TOC codec table entry, little-endian:
-//   0  u8   version (1 DGLZ, 2 DGLZ2)
+//   0  u8   version (1 DGLZ; 2 or 3 DGLZ2)
 //   1  u8   lanes
 //   2  u8   rans_scale_bits
-//   3  u8   flags (LZ / REP / LIT_CTX, format specific)
+//   3  u8   flags (LZ / REP / LIT_CTX / SPARSE_TABLES, format specific)
 //   4  u8   segment_shift
 //   5  u8   min_match
-//   6  ...  format specific (v2: lit_ctx_bits, rep_count)
+//   6  ...  format specific (v2/v3: lit_ctx_bits, rep_count)
 //   8  u32  substream_size
 //   12 u32  max_match
 //   16 u32  window

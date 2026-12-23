@@ -292,6 +292,9 @@ Status encode_lit(std::span<const std::byte> symbols, const LitModel& model,
     if (lanes == 0 || lanes > rans::kMaxLanes) {
         return Status::kInvalid;
     }
+    if (model.ctx_bits > 8) {
+        return Status::kInvalid;  // LitModel has at most 2^8 contexts
+    }
     if (encode_models.size() < (std::size_t{1} << model.ctx_bits)) {
         return Status::kInvalid;
     }

@@ -159,6 +159,29 @@ public:
     }
 };
 
+// A parse backend that appends a zero-length literal run at the block end: the
+// coverage check alone would accept it, but a token at position == size would
+// index past the streams.
+class TailTokenParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "tail-token";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, size));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(size, 0));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
 FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
     FrameSlot slot;
     std::size_t offset = layout.frames_offset;
@@ -210,8 +233,12 @@ TEST(error_truncated_frames) {
 }
 
 TEST(error_frequency_sum) {
+    // Dense tables: the tables start with the raw frequencies (a sparse table
+    // starts with its 32-byte bitmap, which is a different test).
     const std::vector<std::byte> data = sample();
-    std::vector<std::byte> payload = sample_payload();
+    Config config;
+    config.sparse_tables = false;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     const std::uint16_t frequency = load_u16(payload, layout.tables_offset);
     const std::uint16_t patched = static_cast<std::uint16_t>(frequency + 1);
@@ -529,6 +556,65 @@ TEST(error_sparse_header_without_params) {
 
     // With the permission the same payload decodes.
     REQUIRE(decompress_ok(payload, size, params_of(config)) == data);
+}
+
+TEST(error_order1_truncated_presence_bitmap) {
+    // The order-1 bitmap is 32 bytes: a cut inside it is truncated, not invalid.
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    std::vector<std::byte> payload = compress_ok(data, config);
+    payload.resize(16 + 10);
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(config)).status,
+               Status::kTruncated);
+}
+
+TEST(error_order1_corrupt_context_table) {
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    config.sparse_tables = false;  // the first table's frequencies start at tables_offset
+    std::vector<std::byte> payload = compress_ok(data, config);
+    const Layout layout = layout_of(payload, 8);
+    const std::uint16_t frequency = load_u16(payload, layout.tables_offset);
+    const std::uint16_t patched = static_cast<std::uint16_t>(frequency + 1);
+    payload[layout.tables_offset] = static_cast<std::byte>(patched & 0xFFu);
+    payload[layout.tables_offset + 1] = static_cast<std::byte>((patched >> 8) & 0xFFu);
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(config)).status,
+               Status::kInvalid);
+}
+
+TEST(error_order1_missing_escape_table) {
+    // Context 0 is the fallback target: removing its table (and its presence
+    // bit, keeping the rest aligned) must be rejected as corrupt.
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    config.sparse_tables = false;
+    std::vector<std::byte> payload = compress_ok(data, config);
+    const Layout layout = layout_of(payload, 8);
+    REQUIRE((std::to_integer<std::uint8_t>(payload[layout.bitmap_offset]) & 0x01u) != 0);
+    payload.erase(payload.begin() + static_cast<std::ptrdiff_t>(layout.tables_offset),
+                  payload.begin() + static_cast<std::ptrdiff_t>(layout.tables_offset + 512));
+    payload[layout.bitmap_offset] = static_cast<std::byte>(
+        std::to_integer<std::uint8_t>(payload[layout.bitmap_offset]) & ~0x01u);
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(config)).status,
+               Status::kCorrupt);
+}
+
+TEST(error_parse_backend_tail_token_is_validated) {
+    // A zero-length token at position == size is not trusted: the codec falls
+    // back to the CPU parser.
+    const std::vector<std::byte> data = text_bytes(1000);
+    TailTokenParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
 }
 
 TEST(error_parse_backend_rep_tokens_are_validated) {

@@ -109,6 +109,9 @@ struct ModelJob {
     std::span<const std::uint32_t> lit_segments;
     std::uint8_t ctx_bits = 0;
     bool lit_ctx = false;
+    // Whether the block may use sparse tables (the selection heuristic then
+    // prices a table as min(512, 32 + 2K) instead of 512).
+    bool sparse_tables = false;
 };
 
 // The LIT tables of a block: table c belongs to context c (absent contexts

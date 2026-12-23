@@ -84,7 +84,7 @@ struct CodecParams {
     std::uint8_t parse_mode = 0;
     std::uint8_t dist_mode = 0;
 
-    // Checks every field against the values DGLZ2 v2 defines. dist_mode != 0
+    // Checks every field against the values DGLZ2 v2/v3 define. dist_mode != 0
     // is a valid field but an unsupported feature, so valid() accepts it and
     // decode_params() reports it as kUnsupported.
     [[nodiscard]] bool valid() const noexcept;

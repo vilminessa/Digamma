@@ -49,8 +49,8 @@ bool CodecParams::valid() const noexcept {
     if (min_match != kMinMatch) {
         return false;
     }
-    // v3 reserves the wider range for order-1 contexts (not implemented yet);
-    // v2 stays at the three bits its payload format defines.
+    // v3 allows the wider range for order-1 contexts; v2 stays at the three
+    // bits its payload format defines.
     if (lit_ctx_bits > (version >= 3 ? 8 : kMaxLitCtxBits)) {
         return false;
     }

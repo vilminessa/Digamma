@@ -136,13 +136,13 @@ DIGAMMA_LIT_FN void lit_build_coarse(const std::uint16_t* cum,
 // kept when its saving over the current fallback exceeds its table cost:
 //
 //   saving_c = n_c * H(h_fallback) / n_fallback - H(h_c)      [bits]
-//   cost_c   = 8 * min(512, 32 + 2 * K_c)                     [bits]
+//   cost_c   = 8 * (sparse_tables ? min(512, 32 + 2*K_c) : 512) [bits]
 //
 // and a kept context becomes the new fallback. Deterministic: only integer
 // counts and the histogram order enter, the entropy is a plain double sum.
 inline void lit_select_contexts(
     std::vector<std::array<std::uint64_t, kLitSymbols>>& histograms,
-    std::vector<std::uint64_t>& totals, std::uint8_t ctx_bits,
+    std::vector<std::uint64_t>& totals, std::uint8_t ctx_bits, bool sparse_tables,
     std::array<std::uint8_t, kLitPresenceBytes>& presence) {
     presence.fill(0);
     const std::size_t context_count = lit_context_count(ctx_bits);
@@ -197,7 +197,9 @@ inline void lit_select_contexts(
             static_cast<double>(totals[context]) * fallback_bits /
                 static_cast<double>(fallback_total) -
             context_bits;
-        const double cost = 8.0 * static_cast<double>(lit_table_cost(histograms[context]));
+        const double cost =
+            8.0 * static_cast<double>(sparse_tables ? lit_table_cost(histograms[context])
+                                                    : kLitDenseTableBytes);
         if (saving > cost) {
             presence[context / 8] = static_cast<std::uint8_t>(
                 presence[context / 8] | (1u << (context % 8)));

@@ -76,17 +76,23 @@ TEST(cpu_backend_order1_payloads_match_direct_path) {
         digamma::codec::dglz2::make_cpu_entropy_backend();
     REQUIRE(backend != nullptr);
 
-    const std::vector<std::vector<std::byte>> corpora = {dglz2_test::text_bytes(5000),
+    // 70 KiB so segment_shift 16 really splits the block, and both a default
+    // and a reduced lane count (the seam carries lanes in the frame header).
+    const std::vector<std::vector<std::byte>> corpora = {dglz2_test::text_bytes(70000),
                                                         dglz2_test::json_bytes()};
     for (const std::vector<std::byte>& data : corpora) {
         for (const std::uint8_t lit : {std::uint8_t{4}, std::uint8_t{8}}) {
-            Config config;
-            config.lit_ctx_bits = lit;
-            config.rep = true;
-            config.adaptive = false;
-            config.segment_shift = 0;
-            config.lanes = 8;
-            require_same_payload(backend.get(), data, config);
+            for (const std::uint8_t shift : {std::uint8_t{0}, std::uint8_t{16}}) {
+                for (const std::uint32_t lanes : {4u, 8u}) {
+                    Config config;
+                    config.lit_ctx_bits = lit;
+                    config.rep = true;
+                    config.adaptive = false;
+                    config.segment_shift = shift;
+                    config.lanes = lanes;
+                    require_same_payload(backend.get(), data, config);
+                }
+            }
         }
     }
 }

@@ -61,6 +61,7 @@ TEST(dense_params_are_v2_and_decode) {
     Config config;
     config.sparse_tables = false;
     const std::vector<std::byte> payload = compress_ok(data, config);
+    REQUIRE((std::to_integer<std::uint8_t>(payload[1]) & digamma::codec::dglz2::kHdrFlagSparseTables) == 0);
     const auto params = params_of(config);
     REQUIRE_EQ(params.version, std::uint8_t{2});
 
@@ -78,13 +79,27 @@ TEST(roundtrip_order1_contexts) {
     const std::vector<std::vector<std::byte>> corpora{
         dglz2_test::text_bytes(20000), dglz2_test::prose_bytes(40000), dglz2_test::mixed_bytes()};
     for (const std::vector<std::byte>& data : corpora) {
-        for (const std::uint8_t bits : {std::uint8_t{4}, std::uint8_t{8}}) {
+        for (const std::uint8_t bits : {std::uint8_t{4}, std::uint8_t{5}, std::uint8_t{6},
+                                        std::uint8_t{7}, std::uint8_t{8}}) {
             Config config;
             config.adaptive = false;  // force the LIT context model
             config.lit_ctx_bits = bits;
             roundtrip(data, config);
         }
     }
+}
+
+TEST(order1_adaptive_chooses_lit_ctx_on_large_blocks) {
+    // Above kAutoTrialLimit the feature chooser runs on the entropy estimate:
+    // it must pick LIT_CTX for order-1 text (the estimate used to double-count
+    // the pooled LIT entropy and always reject it).
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(1u << 20);
+    Config config;
+    config.lit_ctx_bits = 8;  // adaptive stays on
+    const std::vector<std::byte> payload = compress_ok(data, config);
+    REQUIRE((std::to_integer<std::uint8_t>(payload[1]) &
+             digamma::codec::dglz2::kHdrFlagLitCtx) != 0);
+    REQUIRE(decompress_ok(payload, static_cast<std::uint32_t>(data.size()), params_of(config)) == data);
 }
 
 TEST(roundtrip_order1_with_sparse_tables) {
@@ -179,6 +194,7 @@ TEST(golden_payload_forced_features) {
     config.adaptive = false;
     config.rep = true;
     config.lit_ctx_bits = 1;  // two LIT contexts
+    config.sparse_tables = false;  // this vector pins the dense layout
     const std::vector<std::byte> payload = compress_ok(data, config);
     // Captured with the old default segment_shift 16. The default is now 0, so
     // byte 8 of the header (segment_shift) is the only difference; the old
@@ -315,35 +331,10 @@ TEST(golden_payload_forced_features) {
         "0080000000800000008000000080000000800000008000000080000000000000"
         "000000000000000000000000000000000000000000000000000000");
 
-    REQUIRE_EQ(dglz2_test::to_hex(payload), std::string(
-        "021d000064000000007f00000100000001000000000140000000000000feffff"
-        "070000000000000000000000000000000034035b005b005b005b005b0011015b"
-        "005b00b6005b005b005b005b005b005b006c015b005b00b6005b00b600b6005b"
-        "005b005b005b005b000000000000200000000000000000000000000000000000"
-        "0000000000000000000010000000000000100000000000000000000000000000"
-        "0000000000000000000000001000000000001000000000000000000000000000"
-        "0000000000000000000000000000100100000000000000000000000000000000"
-        "0000000000000000000000000000000010010000000000000000000000000000"
-        "0000000000000000000000000000000000001010000000000000000000000000"
-        "0000000000000000000000000000000000000000102d0000005a000000010000"
-        "0044000000010000004400000001000000440000000100000044000000010000"
-        "004400000001000000440000002d000000021df43d2b77230883c54a0250b086"
-        "0162bb4a028f3db000bf679c008504ae08030000000200000003000000030000"
-        "000300000003000000030000000200000062c6ce27403bbb3d16d762aad4bddb"
-        "e2d38a34840afb01000000000080000000800000008000000080000000800000"
-        "0080000000800000008000000000000000000000000000000000000000000000"
-        "0000000000000000000000010000000000800000008000000080000000800000"
-        "0080000000800000008000000080000000000000000000000000000000000000"
-        "0000000000000000000000000000000100000000008000000080000000800000"
-        "0080000000800000008000000080000000800000000000000000000000000000"
-        "0000000000000000000000000000000000000001000000000080000000800000"
-        "0080000000800000008000000080000000800000008000000000000000000000"
-        "0000000000000000000000000000000000000000000000010000000000800000"
-        "0080000000800000008000000080000000800000008000000080000000000000"
-        "0000000000000000000000000000000000000000000000000000000100000000"
-        "0080000000800000008000000080000000800000008000000080000000800000"
-        "00000000000000000000000000000000000000000000000000000000000000"
-    ));
+        std::string expected_hex = legacy_hex;
+    expected_hex[16] = '0';  // byte 8: segment_shift 0 instead of 0x10
+    expected_hex[17] = '0';
+    REQUIRE_EQ(dglz2_test::to_hex(payload), expected_hex);
 
     // The old vector (captured before sparse tables became the default) stays
     // decode-only.
@@ -361,7 +352,8 @@ TEST(golden_payload_sparse_tables) {
     config.lit_ctx_bits = 1;
     config.sparse_tables = true;
     const std::vector<std::byte> payload = compress_ok(data, config);
-    REQUIRE((std::to_integer<std::uint8_t>(payload[1]) & 0x10) != 0);  // sparse header
+    REQUIRE((std::to_integer<std::uint8_t>(payload[1]) &
+             digamma::codec::dglz2::kHdrFlagSparseTables) != 0);
     REQUIRE_EQ(dglz2_test::to_hex(payload), std::string(
         "021d000064000000007f00000100000001000000000140000000000000feffff"
         "070000000000000000000000000000000034035b005b005b005b005b0011015b"

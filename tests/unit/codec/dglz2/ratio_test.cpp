@@ -157,7 +157,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     }
     if ((mask & stream_bit(0)) != 0) {
         if (config.lit_ctx_bits > 0) {
-            REQUIRE(ok(build_lit_model(streams, config.lit_ctx_bits, lit_model)));
+            REQUIRE(ok(build_lit_model(streams, config.lit_ctx_bits, config.sparse_tables, lit_model)));
         } else {
             REQUIRE(ok(build_table(streams.data[0], tables[0])));
         }
@@ -509,6 +509,8 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
         {"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)},
     };
     for (const Corpus& corpus : corpora) {
+      for (const std::uint8_t lit_ctx_bits : {std::uint8_t{3}, std::uint8_t{8}}) {
+        config.lit_ctx_bits = lit_ctx_bits;
         const ParseOptions options = parse_options_for(config);
         const std::vector<Token> tokens = parse(corpus.data, options);
         const auto size = static_cast<std::uint32_t>(corpus.data.size());
@@ -562,6 +564,7 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
             }
         }
         REQUIRE_EQ(estimated_best, packed_best);
+      }
     }
 }
 
@@ -641,12 +644,15 @@ TEST(order1_ratio_report) {
     for (const Corpus& corpus : corpora) {
         std::array<std::size_t, 3> sizes{};
         std::size_t index = 0;
-        for (const std::uint8_t bits : {std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}}) {
+        for (const std::uint8_t bits :
+             {std::uint8_t{3}, std::uint8_t{4}, digamma::codec::dglz2::kOrder1LitCtxBits}) {
             config.lit_ctx_bits = bits;
             sizes[index++] = compress_ok(corpus.data, config).size();
         }
         gains4.push_back(gain(sizes[0], sizes[1]));
         gains8.push_back(gain(sizes[0], sizes[2]));
+        // The gate: order-1 must never be worse on a corpus.
+        REQUIRE(gains8.back() >= 0.0);
         std::cout << "[order1] " << std::left << std::setw(13) << corpus.name << std::right
                   << std::setw(8) << sizes[0] << std::setw(9) << sizes[1] << std::setw(9) << sizes[2]
                   << std::setw(8) << fixed(gains4.back(), 1) << "%" << std::setw(7)
@@ -670,6 +676,8 @@ TEST(order1_ratio_report) {
     const auto [micro8, mde8] = summarize(gains8);
     std::cout << "[order1] micro gain k=4: " << fixed(micro4, 2) << "% (MDE " << fixed(mde4, 2)
               << "%), k=8: " << fixed(micro8, 2) << "% (MDE " << fixed(mde8, 2) << "%)\n";
+    // The gate: at least 3% micro gain for the recommended order-1 width.
+    REQUIRE(micro8 >= 3.0);
 
     // Speed on 256 KiB of prose: compress + decompress, best of 3.
     std::cout << "[order1] speed prose_256k (compress+decompress, best of 3)\n";

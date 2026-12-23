@@ -253,7 +253,7 @@ TEST(lit_select_contexts_keeps_the_escape_and_drops_noise) {
     totals[2] = 1;
 
     std::array<std::uint8_t, 32> presence{};
-    lit_select_contexts(histograms, totals, 4, presence);
+    lit_select_contexts(histograms, totals, 4, true, presence);
     REQUIRE((presence[0] & 0x01u) != 0);  // context 0
     REQUIRE((presence[0] & 0x02u) != 0);  // context 1
     REQUIRE((presence[0] & 0x04u) == 0);  // context 2

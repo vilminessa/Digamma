@@ -184,16 +184,24 @@ TEST(params_unknown_version_is_checked_first) {
 TEST(params_v2_blocks_stay_readable) {
     // Version 2 is the previous format: the new build must keep reading its
     // own older archives (never compare against kCodecParamsVersion alone).
-    std::vector<std::byte> encoded = encode_params(CodecParams{});
-    encoded[0] = std::byte{2};
+    // The vector is a real v2 block (flags 0x07, no SPARSE_TABLES), not a v3 one
+    // with only the version byte changed.
+    const std::vector<std::byte> encoded{
+        std::byte{0x02}, std::byte{0x08}, std::byte{0x0C}, std::byte{0x07}, std::byte{0x10},
+        std::byte{0x03}, std::byte{0x03}, std::byte{0x04}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
     CodecParams parsed;
     REQUIRE_EQ(decode_params(encoded, parsed), Status::kOk);
     REQUIRE_EQ(parsed.version, std::uint8_t{2});
     REQUIRE_EQ(parsed.lit_ctx_bits, std::uint8_t{3});
+    REQUIRE_EQ(parsed.flags & digamma::codec::dglz2::kFlagSparseTables, std::uint8_t{0});
 
     // A version outside [2, 3] is a later format, not corruption.
-    encoded[0] = std::byte{1};
-    REQUIRE_EQ(decode_status(encoded), Status::kUnsupported);
+    std::vector<std::byte> later = encoded;
+    later[0] = std::byte{4};
+    REQUIRE_EQ(decode_status(later), Status::kUnsupported);
 }
 
 TEST(params_reserved_field) {
@@ -229,19 +237,20 @@ TEST(params_lanes_scale_shift) {
 }
 
 TEST(params_lit_ctx_and_rep_fields) {
-    // v3 reserves lit_ctx_bits 4..8 for order-1 contexts (not implemented yet),
-    // with and without the sparse-tables flag; 9 is out of range.
+    // v3 allows lit_ctx_bits 4..8 (order-1 contexts), with and without the
+    // sparse-tables flag; 9 is out of range. The flag is masked first: the
+    // CodecParams default already carries it.
     for (const std::uint8_t sparse : {std::uint8_t{0}, std::uint8_t{0x08}}) {
         for (const std::uint8_t bits : {std::uint8_t{4}, std::uint8_t{8}}) {
             std::vector<std::byte> encoded = encode_params(CodecParams{});
             encoded[3] = static_cast<std::byte>(
-                std::to_integer<std::uint8_t>(encoded[3]) | sparse);
+                (std::to_integer<std::uint8_t>(encoded[3]) & ~0x08u) | sparse);
             encoded[6] = std::byte{bits};
             REQUIRE_EQ(decode_status(encoded), Status::kOk);
         }
         std::vector<std::byte> encoded = encode_params(CodecParams{});
         encoded[3] = static_cast<std::byte>(
-            std::to_integer<std::uint8_t>(encoded[3]) | sparse);
+            (std::to_integer<std::uint8_t>(encoded[3]) & ~0x08u) | sparse);
         encoded[6] = std::byte{9};
         REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
     }

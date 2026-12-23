@@ -8,7 +8,7 @@
 // The context rule is the high lit_ctx_bits of the previous literal (0..8; 8 is
 // the whole previous byte), the chain restarting at every LIT segment. For
 // lit_ctx_bits >= 4 the decoder keeps a compact model (cum + coarse search
-// table, 3 KiB per context) instead of the full 16 KiB decode LUT, and a
+// table, 2.5 KiB per context) instead of the full 16 KiB decode LUT, and a
 // context without a table escapes to context 0.
 
 #include <array>

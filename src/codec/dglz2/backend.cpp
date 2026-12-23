@@ -161,6 +161,14 @@ public:
         if (!job.lit_ctx) {
             return {BackendError::kOk, Status::kOk};
         }
+        // The per-segment literal counts must describe exactly the LIT stream.
+        std::uint64_t lit_segments_total = 0;
+        for (const std::uint32_t raw : job.lit_segments) {
+            lit_segments_total += raw;
+        }
+        if (lit_segments_total != job.streams[0].size()) {
+            return {BackendError::kOk, Status::kInvalid};
+        }
         const std::size_t context_count = detail::lit_context_count(job.ctx_bits);
         // Heap: up to 256 contexts of 256 counters.
         std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
@@ -172,7 +180,8 @@ public:
                 ++totals[context];
             });
         // The same deterministic selection as the codec's direct path.
-        detail::lit_select_contexts(histogram, totals, job.ctx_bits, lit.presence);
+        detail::lit_select_contexts(histogram, totals, job.ctx_bits, job.sparse_tables,
+                                    lit.presence);
         lit.tables.resize(context_count);
         for (std::size_t context = 0; context < context_count; ++context) {
             if (detail::lit_present(lit.presence.data(), context) == 0) {

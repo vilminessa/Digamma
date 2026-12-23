@@ -23,6 +23,7 @@
 // kNeedMore is not an error in a stream: it just means the caller has to push
 // more bytes. Everything else is a fatal payload error.
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -279,21 +280,22 @@ inline constexpr std::size_t kSymbolBitmapBytes = rans::kSymbols / 8;
 
     std::size_t cursor = dglz2::kHeaderSize;
 
-    // LIT context presence bitmap.
+    // LIT context presence bitmap. It is kept whole (up to 32 bytes for
+    // lit_ctx_bits = 8): truncating it to 8 bits loses the tables of the
+    // higher contexts and breaks streaming of order-1 blocks.
     const std::size_t context_count = std::size_t{1} << params.lit_ctx_bits;
-    std::uint8_t presence = 0;
+    std::array<std::uint8_t, 32> presence{};
+    std::size_t presence_count = 0;
     if (lit_ctx) {
         const std::size_t bitmap_bytes = (context_count + 7) / 8;
         if (data.size() - cursor < bitmap_bytes) {
             return need_more(cursor + bitmap_bytes);
         }
-        for (std::size_t context = 0; context < context_count; ++context) {
-            const std::uint8_t value = std::to_integer<std::uint8_t>(data[cursor + context / 8]);
-            if ((value & (1u << (context % 8))) != 0) {
-                presence = static_cast<std::uint8_t>(presence | (1u << context));
-            }
+        for (std::size_t byte = 0; byte < bitmap_bytes; ++byte) {
+            presence[byte] = std::to_integer<std::uint8_t>(data[cursor + byte]);
+            presence_count += popcount(presence[byte]);
         }
-        const std::uint8_t last = std::to_integer<std::uint8_t>(data[cursor + bitmap_bytes - 1]);
+        const std::uint8_t last = presence[bitmap_bytes - 1];
         if (context_count % 8 != 0 && (last >> (context_count % 8)) != 0) {
             return failure(PrefixStatus::kInvalid);  // reserved bits of the bitmap
         }
@@ -309,7 +311,7 @@ inline constexpr std::size_t kSymbolBitmapBytes = rans::kSymbols / 8;
         }
         std::size_t count = 1;
         if (index == dglz2::to_index(dglz2::StreamIndex::kLit) && lit_ctx) {
-            count = popcount(presence);
+            count = presence_count;
         }
         for (std::size_t table = 0; table < count; ++table) {
             if (!sparse) {
