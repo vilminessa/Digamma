@@ -82,9 +82,11 @@ bool parse_count(std::string_view text, int& value) {
     return true;
 }
 
-// SIZE for --gpu-max-memory: decimal digits plus an optional binary suffix
-// K/M/G (1024, 1024^2, 1024^3). No suffix means MiB.
-bool parse_size(std::string_view text, std::uint64_t& bytes) {
+// SIZE: decimal digits plus an optional binary suffix K/M/G (1024, 1024^2,
+// 1024^3). Without a suffix the value is multiplied by `default_multiplier`:
+// MiB for memory limits, 1 for byte counts such as --block-alignment.
+bool parse_size(std::string_view text, std::uint64_t& bytes,
+                std::uint64_t default_multiplier = 1024ull * 1024ull) {
     if (text.empty()) {
         return false;
     }
@@ -103,7 +105,7 @@ bool parse_size(std::string_view text, std::uint64_t& bytes) {
         return false;
     }
 
-    std::uint64_t multiplier = 1024ull * 1024ull;  // MiB
+    std::uint64_t multiplier = default_multiplier;
     if (digits < text.size()) {
         if (digits + 1 != text.size()) {
             return false;  // trailing garbage, including '%'
@@ -240,6 +242,7 @@ enum class OptionId {
     kLevel,
     kStrictChecksums,
     kMaxDecodeMemory,
+    kBlockAlignment,
     kDevice,
     kNoCpuFallback,
     kCpuFallback,
@@ -284,6 +287,7 @@ constexpr OptionSpec kOptions[] = {
     {"--no-auto-ext", OptionId::kNoAutoExt, ValueKind::kNone, 0},
     {"--strict-checksums", OptionId::kStrictChecksums, ValueKind::kNone, 0},
     {"--max-decode-memory", OptionId::kMaxDecodeMemory, ValueKind::kRequired, kStyleEquals},
+    {"--block-alignment", OptionId::kBlockAlignment, ValueKind::kRequired, kStyleEquals},
     {"--device", OptionId::kDevice, ValueKind::kRequired, kStyleEquals},
     {"--no-cpu-fallback", OptionId::kNoCpuFallback, ValueKind::kNone, 0},
     {"--cpu-fallback", OptionId::kCpuFallback, ValueKind::kNone, 0},
@@ -446,6 +450,17 @@ ParseResult parse(std::span<const std::string> argv) {
                                 "no suffix means MiB)");
                     }
                     options.max_decode_memory = bytes;
+                    break;
+                }
+                case OptionId::kBlockAlignment: {
+                    std::uint64_t bytes = 0;
+                    if (!parse_size(value, bytes, 1) || bytes > UINT32_MAX ||
+                        !format::is_valid_block_alignment(static_cast<std::uint32_t>(bytes))) {
+                        return fail(result, ParseError::kInvalidValue,
+                            "invalid block alignment '" + std::string(value) +
+                                "' (expected 512, 4096 or 65536 bytes)");
+                    }
+                    options.block_alignment = static_cast<std::uint32_t>(bytes);
                     break;
                 }
                 case OptionId::kDevice: {
@@ -699,6 +714,7 @@ void print_help(std::ostream& out) {
     out << "  --no-auto-ext     do not append .v6 to the archive name\n";
     out << "  --strict-checksums  fail on checksums this build cannot verify (x, e, t)\n";
     out << "  --max-decode-memory=SIZE  cap the peak memory of decoding a block (K/M/G, no suffix = MiB)\n";
+    out << "  --block-alignment=SIZE  align blocks to 512, 4096 (default) or 65536 bytes (a)\n";
     out << "  --device=SPEC     auto, cpu, gpu, gpu:N or N\n";
     out << "  --cpu-fallback    allow falling back to the CPU (default)\n";
     out << "  --no-cpu-fallback forbid the CPU fallback\n";

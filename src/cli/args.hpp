@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "digamma/core/resources.hpp"
+#include "digamma/format/constants.hpp"
 
 namespace digamma::cli {
 
@@ -76,6 +77,9 @@ struct Options {
     bool dry_run = false;                         // --dry-run
     std::optional<std::string> codec;              // --codec=NAME
     bool strict_checksums = false;                 // --strict-checksums
+    // --block-alignment=SIZE: alignment of block starts for add (512, 4096
+    // or 65536 bytes; the default is 4096).
+    std::uint32_t block_alignment = format::kDefaultBlockAlignment;
     // --max-decode-memory=SIZE: cap on the estimated peak memory of decoding
     // one block (DGLZ2); applied process-wide while the command runs.
     std::optional<std::uint64_t> max_decode_memory;

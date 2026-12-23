@@ -97,6 +97,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--max-decode-memory=SIZE` | `--max-decode-memory=SIZE`, `-max-decode-memory=SIZE` | cap the estimated peak memory of decoding a block; K/M/G binary suffix, no suffix = MiB (§4.5) |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
 | `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
+| `--block-alignment=SIZE` | `--block-alignment=SIZE`, `-block-alignment=SIZE` | `a`: alignment of block starts, `512`, `4096` (default) or `65536` bytes; K/M suffix accepted (§4.6) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
 | `--cpu-fallback` | `--cpu-fallback`, `-cpu-fallback` | allow the CPU fallback (default) |
 | `--gpu-max-memory=SIZE` | `--gpu-max-memory=SIZE`, `-gpu-max-memory=SIZE` | GPU memory limit; K/M/G binary suffix, no suffix = MiB (§4.3) |
@@ -105,8 +106,8 @@ separators listed below. Long names may be written with **one or two dashes**
 Repetition rules:
 
 * Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
-  `--device`, `--gpu-max-memory`, `--max-decode-memory`, `--codec`, `-p`) keep
-  the **last** value.
+  `--device`, `--gpu-max-memory`, `--max-decode-memory`, `--block-alignment`,
+  `--codec`, `-p`) keep the **last** value.
 * `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
   including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
@@ -230,6 +231,22 @@ anywhere and affects every command that decodes (`x`, `e`, `t`); the cap
 applies to DGLZ2 blocks (the only codec that can estimate its peak). Without
 the option, or with a value above the estimate, decoding is unchanged: every
 archive that decoded before still decodes.
+
+### 4.6 Block alignment
+
+`--block-alignment=SIZE` sets the alignment of block starts in the archive
+written by `add`. `SIZE` is a byte count with an optional binary suffix
+(`K` = KiB, `M` = MiB, case-insensitive); only the alignments the format allows
+are valid: `512`, `4096` (the default) or `65536`. An empty value, any other
+number or trailing garbage is a usage error (exit 3).
+
+The alignment trades padding against I/O friendliness: every block starts on an
+alignment boundary, so the 4096 default wastes a few kilobytes of padding in a
+tiny archive, while `512` keeps it small. `4096` (or `65536`) is the better
+choice when large archives are mmap'ed or read with direct I/O, where the buffer
+alignment should match the device block size. The value is recorded in the file
+header (shown by `dgm i`), and readers accept all three, so a 512-aligned
+archive is read like any other.
 
 ---
 

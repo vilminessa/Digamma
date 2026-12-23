@@ -49,6 +49,9 @@ using detail::format_status;
 using detail::io_status;
 using format::align_up;
 
+static_assert(default_block_alignment == format::kDefaultBlockAlignment,
+              "the core default must match the format default");
+
 constexpr std::uint64_t kNoParent = UINT64_MAX;
 
 // ---------------------------------------------------------------------------
@@ -585,7 +588,7 @@ private:
     // Writes one ordered block: padding, BLK header, payload, BLKX record and
     // the progress event. Runs on the writer thread only.
     Result<void> commit_block(const FinishedBlock& block) {
-        const std::uint64_t start = align_up(offset_, format::kDefaultBlockAlignment);
+        const std::uint64_t start = align_up(offset_, options_.block_alignment);
         if (!write_zeros(out_, start - offset_)) {
             return {CoreError::kIoError, "write block padding"};
         }
@@ -728,6 +731,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
         options.block_size > format::kMaxDefaultBlockSize || options.block_size % 4096 != 0) {
         return {CoreError::kInvalidArgument,
                 "block_size must be a multiple of 4096 in [256 KiB, 256 MiB]"};
+    }
+    if (!format::is_valid_block_alignment(options.block_alignment)) {
+        return {CoreError::kInvalidArgument, "block_alignment must be 512, 4096 or 65536"};
     }
     if (options.threads < 1) {
         return {CoreError::kInvalidArgument, "threads must be >= 1"};
@@ -897,7 +903,7 @@ Result<void> create_archive(const std::filesystem::path& archive,
 
     const bool has_blocks = !solid.block_entries().empty();
     const std::uint64_t toc_offset =
-        has_blocks ? align_up(offset, 8) : align_up(offset, format::kDefaultBlockAlignment);
+        has_blocks ? align_up(offset, 8) : align_up(offset, options.block_alignment);
     if (!write_zeros(out, toc_offset - offset)) {
         return {CoreError::kIoError, "write padding before the TOC"};
     }
@@ -972,7 +978,7 @@ Result<void> create_archive(const std::filesystem::path& archive,
     header.total_size_payload = total_payload;
     header.block_count = solid.block_entries().size();
     header.entry_count = toc.entries.size();
-    header.block_alignment = format::kDefaultBlockAlignment;
+    header.block_alignment = options.block_alignment;
     header.default_block_size = options.block_size;
     header.creator_version = (static_cast<std::uint32_t>(DIGAMMA_VERSION_MAJOR) << 16) |
                              (static_cast<std::uint32_t>(DIGAMMA_VERSION_MINOR) << 8) |

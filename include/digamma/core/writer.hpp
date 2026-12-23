@@ -18,6 +18,9 @@ namespace digamma::core {
 // Default size of one solid block: 4 MiB, the .v6 default.
 inline constexpr std::uint32_t default_block_size = 4u << 20;
 
+// Default alignment of block starts: 4 KiB, the .v6 default.
+inline constexpr std::uint32_t default_block_alignment = 4096;
+
 // How block payloads are compressed. DGLZ is always compared with the
 // uncompressed size: a block that would not get strictly smaller is stored.
 enum class Compression : std::uint8_t {
@@ -31,6 +34,11 @@ struct AddOptions {
     // Target size of one solid block. Must be a multiple of 4096 in
     // [256 KiB, 256 MiB] (the .v6 default_block_size limits).
     std::uint32_t block_size = default_block_size;
+    // Alignment of block starts (and of the TOC when there are no blocks) in
+    // bytes: 512, 4096 or 65536. The default is 4096; 512 removes most of the
+    // padding from small archives, while 4096 suits mmap/direct I/O of large
+    // ones. Any other value is rejected with kInvalidArgument.
+    std::uint32_t block_alignment = default_block_alignment;
     Compression compression = Compression::kAuto;
     // Codec id for block payloads: 0x00 STORE, 0x10 DGLZ, 0x11 DGLZ2. Empty
     // keeps the default (DGLZ v1). STORE never compresses, whatever the

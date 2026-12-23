@@ -140,6 +140,50 @@ TEST(help_lists_max_decode_memory) {
     REQUIRE(out.str().find("--max-decode-memory") != std::string::npos);
 }
 
+TEST(block_alignment_option) {
+    const ParseResult plain = parse_args({"dgm", "a", "--block-alignment=512", "archive.v6", "f"});
+    REQUIRE(plain.ok());
+    REQUIRE_EQ(plain.args.options.block_alignment, std::uint32_t{512});
+
+    const ParseResult suffixed =
+        parse_args({"dgm", "a", "--block-alignment=64K", "archive.v6", "f"});
+    REQUIRE(suffixed.ok());
+    REQUIRE_EQ(suffixed.args.options.block_alignment, std::uint32_t{65536});
+
+    // The default stays the .v6 default.
+    const ParseResult untouched = parse_args({"dgm", "a", "archive.v6", "f"});
+    REQUIRE(untouched.ok());
+    REQUIRE_EQ(untouched.args.options.block_alignment, std::uint32_t{4096});
+
+    // Long names also work with a single dash.
+    const ParseResult alias =
+        parse_args({"dgm", "a", "-block-alignment=4096", "archive.v6", "f"});
+    REQUIRE(alias.ok());
+    REQUIRE_EQ(alias.args.options.block_alignment, std::uint32_t{4096});
+}
+
+TEST(block_alignment_option_rejects_bad_values) {
+    for (const char* value : {"", "0", "1024", "4M", "abc", "512X"}) {
+        const std::vector<std::string> argv = {"dgm", "a",
+                                              std::string("--block-alignment=") + value,
+                                              "archive.v6", "file.txt"};
+        const ParseResult result = digamma::cli::parse(argv);
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+    // The value is required and must be attached with '='.
+    const ParseResult missing =
+        parse_args({"dgm", "a", "--block-alignment", "archive.v6", "file.txt"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(help_lists_block_alignment) {
+    std::ostringstream out;
+    digamma::cli::print_help(out);
+    REQUIRE(out.str().find("--block-alignment") != std::string::npos);
+}
+
 TEST(operands_after_command) {
     const ParseResult result = parse_args({"dgm", "a", "archive.v6", "file.txt"});
     REQUIRE(result.ok());

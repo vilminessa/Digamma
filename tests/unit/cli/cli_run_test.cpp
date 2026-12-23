@@ -491,6 +491,59 @@ TEST(run_cli_extract) {
     REQUIRE_EQ(read_file(temp.path() / "out" / "a.txt"), std::string("alpha"));
 }
 
+TEST(run_cli_block_alignment) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const std::string archive512 = temp.utf8() + "/a512.v6";
+    const std::string archive4096 = temp.utf8() + "/a4096.v6";
+    REQUIRE_EQ(run({"dgm", "a", archive512.c_str(), file.c_str(), "--block-alignment=512"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(run({"dgm", "a", archive4096.c_str(), file.c_str(), "--block-alignment=4096"}).code,
+               ExitCode::kOk);
+
+    // A smaller alignment means less padding for a small archive.
+    REQUIRE(std::filesystem::file_size(temp.path() / "a512.v6") <
+            std::filesystem::file_size(temp.path() / "a4096.v6"));
+
+    const RunResult info = run({"dgm", "i", archive512.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "block alignment: 512\n"));
+
+    // A 512-aligned archive is an ordinary archive: test and extract read it.
+    REQUIRE_EQ(run({"dgm", "t", archive512.c_str()}).code, ExitCode::kOk);
+    const std::string out_dir = temp.utf8() + "/out";
+    REQUIRE_EQ(run({"dgm", "x", archive512.c_str(), "-o", out_dir.c_str(), "-y"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "out" / "a.txt"), std::string("alpha"));
+}
+
+TEST(run_cli_block_alignment_default_stays_4096) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+    const RunResult info = run({"dgm", "i", archive.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "block alignment: 4096\n"));
+}
+
+TEST(run_cli_block_alignment_invalid) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const RunResult result =
+        run({"dgm", "a", archive.c_str(), file.c_str(), "--block-alignment=1024"});
+    REQUIRE_EQ(result.code, ExitCode::kUsage);
+    REQUIRE(contains(result.err, "invalid block alignment"));
+    REQUIRE(!std::filesystem::exists(temp.path() / "archive.v6"));
+}
+
 TEST(run_cli_ask_without_terminal_is_a_usage_error) {
     TempDir temp;
     digamma::test::write_text_file(temp.path() / "a.txt", "alpha");

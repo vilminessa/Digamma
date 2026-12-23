@@ -214,6 +214,44 @@ TEST(writer_parallel_extract_matches_sequential) {
     REQUIRE(std::is_sorted(block_events.begin(), block_events.end()));
 }
 
+TEST(block_alignment_option_controls_layout) {
+    TempDir temp;
+    const std::filesystem::path source = build_source(temp.path());
+    const std::array<std::filesystem::path, 1> items{source};
+
+    digamma::core::AddOptions add;
+    add.block_size = 256u * 1024u;
+    add.created_ns = 42;
+    add.block_alignment = 512;
+    const std::filesystem::path small = temp.path() / "a512.v6";
+    REQUIRE(digamma::core::create_archive(small, items, add).ok());
+
+    const digamma::core::Result<digamma::core::ArchiveInfo> info =
+        digamma::core::inspect_archive(small);
+    REQUIRE(info.ok());
+    REQUIRE_EQ(info.value().block_alignment, std::uint32_t{512});
+
+    // The reader derives the alignment from the header: test and extract work.
+    REQUIRE(digamma::core::test_archive(small).ok());
+    digamma::core::ExtractOptions extract;
+    extract.out_dir = temp.path() / "out";
+    REQUIRE(digamma::core::extract_archive(small, extract).ok());
+    require_same_tree(source, extract.out_dir / source.filename());
+
+    // Less alignment means less padding: the same input packs smaller.
+    add.block_alignment = 4096;
+    const std::filesystem::path big = temp.path() / "a4096.v6";
+    REQUIRE(digamma::core::create_archive(big, items, add).ok());
+    REQUIRE(std::filesystem::file_size(small) < std::filesystem::file_size(big));
+
+    // Only the alignments the format allows are accepted.
+    add.block_alignment = 1024;
+    const digamma::core::Result<void> rejected =
+        digamma::core::create_archive(temp.path() / "bad.v6", items, add);
+    REQUIRE(!rejected.ok());
+    REQUIRE_EQ(rejected.error(), digamma::core::CoreError::kInvalidArgument);
+}
+
 TEST(parallel_extract_cancels) {
     TempDir temp;
     const std::filesystem::path source = build_source(temp.path());
