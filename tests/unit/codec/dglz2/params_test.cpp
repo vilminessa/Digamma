@@ -134,42 +134,43 @@ TEST(params_of_maps_the_config) {
     Config tightened;
     tightened.max_window = 1u << 16;
     REQUIRE_EQ(params_of(tightened).window, std::uint32_t{1u << 16});
-    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{2});
+    REQUIRE_EQ(params_of(Config{}).version, std::uint8_t{3});  // sparse is the default
     REQUIRE_EQ(params_of(Config{}).parse_mode, std::uint8_t{0});
     Config strong;
     strong.max = true;
     REQUIRE_EQ(params_of(strong).parse_mode, std::uint8_t{1});
     // The sparse permission is recorded in the parameter block; the per-block
     // decision stays in the payload header.
-    Config sparse;
-    sparse.sparse_tables = true;
-    REQUIRE_EQ(params_of(sparse).flags & digamma::codec::dglz2::kFlagSparseTables,
-               digamma::codec::dglz2::kFlagSparseTables);
     REQUIRE_EQ(params_of(Config{}).flags & digamma::codec::dglz2::kFlagSparseTables,
+               digamma::codec::dglz2::kFlagSparseTables);
+    Config dense;
+    dense.sparse_tables = false;
+    REQUIRE_EQ(params_of(dense).flags & digamma::codec::dglz2::kFlagSparseTables,
                std::uint8_t{0});
 }
 
 TEST(params_of_version_follows_the_features) {
     using digamma::codec::dglz2::Config;
     using digamma::codec::dglz2::params_of;
-    // Dense (the default): version 2, so a v2 decoder keeps reading it.
-    const CodecParams dense = params_of(Config{});
-    REQUIRE_EQ(dense.version, std::uint8_t{2});
-    REQUIRE_EQ(dense.flags & digamma::codec::dglz2::kFlagSparseTables, std::uint8_t{0});
-    CodecParams parsed;
-    REQUIRE_EQ(decode_params(encode_params(dense), parsed), Status::kOk);
-    REQUIRE_EQ(parsed.version, std::uint8_t{2});
-    REQUIRE(parsed.valid());
-
-    // Sparse permission is a v3 feature.
-    Config config;
-    config.sparse_tables = true;
-    const CodecParams sparse = params_of(config);
+    // Sparse tables are the default now: version 3.
+    const CodecParams sparse = params_of(Config{});
     REQUIRE_EQ(sparse.version, std::uint8_t{3});
     REQUIRE_EQ(sparse.flags & digamma::codec::dglz2::kFlagSparseTables,
                digamma::codec::dglz2::kFlagSparseTables);
+    CodecParams parsed;
     REQUIRE_EQ(decode_params(encode_params(sparse), parsed), Status::kOk);
     REQUIRE_EQ(parsed.version, std::uint8_t{3});
+    REQUIRE(parsed.valid());
+
+    // The dense layout stays available and writes a v2 block, so a v2 decoder
+    // keeps reading it.
+    Config config;
+    config.sparse_tables = false;
+    const CodecParams dense = params_of(config);
+    REQUIRE_EQ(dense.version, std::uint8_t{2});
+    REQUIRE_EQ(dense.flags & digamma::codec::dglz2::kFlagSparseTables, std::uint8_t{0});
+    REQUIRE_EQ(decode_params(encode_params(dense), parsed), Status::kOk);
+    REQUIRE_EQ(parsed.version, std::uint8_t{2});
     REQUIRE(parsed.valid());
 }
 

@@ -343,7 +343,7 @@ TEST(error_bad_payload_header) {
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
 
     payload = sample_payload();
-    payload[1] = static_cast<std::byte>(std::to_integer<std::uint8_t>(payload[1]) | 0x10u);  // unknown flag
+    payload[1] = static_cast<std::byte>(std::to_integer<std::uint8_t>(payload[1]) | 0x20u);  // unknown flag
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
 
     payload = sample_payload();

@@ -60,9 +60,12 @@ struct Config {
     std::uint32_t optimal_window = 4096;
     // Allow the sparse frequency-table layout (params v3). The block decides
     // by the canonical rule once its models are built, so the payload may stay
-    // dense; the parameter block always records the permission. Off by
-    // default: the v2 (dense) output is kept until the ratio gates approve.
-    bool sparse_tables = false;
+    // dense; the parameter block always records the permission.
+    //
+    // On by default: the ratio gate measured no corpus worse and large wins
+    // (text_256k -78.7%, test-data/text.txt -50.6%, prose_1m -27.8%,
+    // json_256k -71.9%). Set false to write the v2 dense layout (params v2).
+    bool sparse_tables = true;
 
     // Checks every field this version defines. compress(), decompress() and
     // params_of() reject an invalid configuration.

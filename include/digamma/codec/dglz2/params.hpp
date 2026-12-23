@@ -72,7 +72,8 @@ struct CodecParams {
     std::uint8_t version = kCodecParamsVersion;
     std::uint8_t lanes = kDefaultLanes;
     std::uint8_t rans_scale_bits = kDefaultRansScaleBits;
-    std::uint8_t flags = kFlagLz | kFlagRep | kFlagLitCtx;
+    // The defaults describe the default encoder: sparse tables are on now.
+    std::uint8_t flags = kFlagLz | kFlagRep | kFlagLitCtx | kFlagSparseTables;
     std::uint8_t segment_shift = kSegmentedShift;
     std::uint8_t min_match = kMinMatch;
     std::uint8_t lit_ctx_bits = kMaxLitCtxBits;

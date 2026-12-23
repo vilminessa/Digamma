@@ -273,6 +273,7 @@ TEST(lit_context_selected_without_table_is_corrupt) {
     const std::vector<std::byte> data = text_bytes(20000);
     Config config;
     config.adaptive = false;
+    config.sparse_tables = false;  // the test erases one fixed 512-byte table
     const auto params = params_of(config);
     const std::vector<std::byte> original = compress_ok(data, config);
     const auto layout = layout_of(original);

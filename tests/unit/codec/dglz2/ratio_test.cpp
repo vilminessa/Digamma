@@ -399,19 +399,28 @@ std::vector<Corpus> report_corpora() {
 }  // namespace
 
 TEST(ratio_report) {
-    std::cout << "\n[ratio] corpus        v1 max    v2 max   v2 auto  auto gain\n";
+    // v2 max / v2 auto use the defaults (sparse tables on since the flip); the
+    // two dense columns are the explicit sparse_tables = false comparison.
+    std::cout << "\n[ratio] corpus        v1 max    v2 max   v2 auto  auto gain | max dense auto dense\n";
     for (const Corpus& corpus : report_corpora()) {
         Config forced;
         forced.max = true;
         forced.adaptive = false;
         Config automatic;
         automatic.max = true;  // adaptive is the default
+        Config forced_dense = forced;
+        forced_dense.sparse_tables = false;
+        Config auto_dense = automatic;
+        auto_dense.sparse_tables = false;
         const std::size_t v1 = v1_max_size(corpus.data);
         const std::size_t v2_forced = compress_ok(corpus.data, forced).size();
         const std::size_t v2_auto = compress_ok(corpus.data, automatic).size();
+        const std::size_t v2_forced_dense = compress_ok(corpus.data, forced_dense).size();
+        const std::size_t v2_auto_dense = compress_ok(corpus.data, auto_dense).size();
         std::cout << "[ratio] " << std::left << std::setw(14) << corpus.name << std::right << std::setw(9)
                   << v1 << std::setw(9) << v2_forced << std::setw(10) << v2_auto << std::setw(9)
-                  << fixed(gain(v1, v2_auto), 1) << "%\n";
+                  << fixed(gain(v1, v2_auto), 1) << "%" << std::setw(10) << v2_forced_dense
+                  << std::setw(11) << v2_auto_dense << "\n";
 
         // The codec's own rule: auto is never worse than v1 max by more than 2%.
         REQUIRE(v2_auto * 100 <= v1 * 102);
@@ -696,8 +705,8 @@ TEST(sparse_tables_gate) {
     std::cout << "\n[sparse] corpus          dense   sparse     gain\n";
     for (const Corpus& corpus : corpora) {
         Config dense;
-        Config sparse = dense;
-        sparse.sparse_tables = true;
+        dense.sparse_tables = false;
+        Config sparse;
         const std::size_t dense_size = compress_ok(corpus.data, dense).size();
         const std::size_t sparse_size = compress_ok(corpus.data, sparse).size();
         std::cout << "[sparse] " << std::left << std::setw(14) << corpus.name << std::right
@@ -710,8 +719,8 @@ TEST(sparse_tables_gate) {
     if (!path.empty()) {
         const std::vector<std::byte> data = read_file(path);
         Config dense;
-        Config sparse = dense;
-        sparse.sparse_tables = true;
+        dense.sparse_tables = false;
+        Config sparse;
         const std::size_t dense_size = compress_ok(data, dense).size();
         const std::size_t sparse_size = compress_ok(data, sparse).size();
         std::cout << "\n[sparse] " << path << ": dense " << dense_size << " B, sparse "
