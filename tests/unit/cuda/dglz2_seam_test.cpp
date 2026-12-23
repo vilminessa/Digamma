@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -86,6 +87,79 @@ TEST(cuda_dglz2_backend_decodes_cpu_payloads) {
     const digamma::codec::dglz2::Metrics metrics = backend->take_metrics();
     REQUIRE(metrics.calls > 0);
     REQUIRE(metrics.accelerated_calls > 0);
+}
+
+TEST(cuda_dglz2_backend_sparse_tables_match_cpu) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    // v3 sparse tables are a payload-layout detail: the seam hands the GPU dense
+    // FrequencyTables, so the CUDA payload must stay byte-identical.
+    const std::unique_ptr<digamma::codec::dglz2::Backend> backend =
+        digamma::cuda::make_cuda_entropy_backend();
+    REQUIRE(backend != nullptr);
+
+    Config config;
+    config.lit_ctx_bits = 3;
+    config.adaptive = false;   // force the LIT context model
+    config.sparse_tables = true;
+    std::uint64_t cases = 0;
+    for (const dglz2_test::Corpus& corpus : dglz2_test::corpora()) {
+        if (corpus.data.size() > (256u << 10)) {
+            continue;  // the 4 MiB corpus is for throughput
+        }
+        const auto direct = digamma::codec::dglz2::compress(corpus.data, config);
+        REQUIRE_EQ(direct.status, Status::kOk);
+        // The block really stores its tables in the sparse form.
+        REQUIRE((dglz2_test::layout_of(direct.bytes).header_flags &
+                 digamma::codec::dglz2::kHdrFlagSparseTables) != 0);
+        const auto seamed =
+            digamma::codec::dglz2::compress(corpus.data, config, backend.get());
+        REQUIRE_EQ(seamed.status, Status::kOk);
+        REQUIRE(seamed.bytes == direct.bytes);
+        ++cases;
+    }
+    const digamma::codec::dglz2::Metrics metrics = backend->take_metrics();
+    REQUIRE(metrics.calls > 0);
+    REQUIRE(metrics.accelerated_calls > 0);
+    std::printf("[ INFO ] sparse-table backend payload parity: %llu case(s)\n",
+                static_cast<unsigned long long>(cases));
+}
+
+TEST(cuda_dglz2_backend_declines_high_order_contexts) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    // 16 LIT contexts (lit_ctx_bits 4) would need 48 KiB of shared memory per
+    // CTA in the LIT kernels (one CTA per SM), so the backend declines and the
+    // codec finishes the block on the CPU: the payload stays the CPU one.
+    const std::unique_ptr<digamma::codec::dglz2::Backend> backend =
+        digamma::cuda::make_cuda_entropy_backend();
+    REQUIRE(backend != nullptr);
+
+    Config config;
+    config.lit_ctx_bits = 4;
+    config.adaptive = false;  // force the LIT context model on
+    for (const dglz2_test::Corpus& corpus : dglz2_test::corpora()) {
+        if (corpus.data.size() > (256u << 10)) {
+            continue;
+        }
+        const auto direct = digamma::codec::dglz2::compress(corpus.data, config);
+        REQUIRE_EQ(direct.status, Status::kOk);
+        const auto seamed =
+            digamma::codec::dglz2::compress(corpus.data, config, backend.get());
+        REQUIRE_EQ(seamed.status, Status::kOk);
+        REQUIRE(seamed.bytes == direct.bytes);
+        // Decode goes through the same decline: the CPU decoder reconstructs it.
+        const auto decoded = digamma::codec::dglz2::decompress(
+            direct.bytes, size32(corpus.data), params_of(config), kMaxBlockSize, backend.get());
+        REQUIRE_EQ(decoded.status, Status::kOk);
+        REQUIRE(decoded.bytes == corpus.data);
+    }
+    const digamma::codec::dglz2::Metrics metrics = backend->take_metrics();
+    REQUIRE(metrics.calls > 0);
+    // Every LIT job of these blocks was declined: the CPU did the work.
+    REQUIRE_EQ(metrics.accelerated_calls, std::uint64_t{0});
 }
 
 TEST(cuda_dglz2_backend_zero_budget_falls_back) {

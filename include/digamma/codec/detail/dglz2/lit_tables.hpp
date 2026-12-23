@@ -4,8 +4,9 @@
 // to 8): prefix sums, the coarse search table, the slot -> symbol lookup and
 // the deterministic table selection of the encoder.
 //
-// Host copy. digamma/cuda/rans_lit_tables.hpp keeps its device copy until the
-// CUDA task switches to this header (CUDA is out of scope here).
+// Used by the CPU codec and by the CUDA kernels (the device compiles the same
+// code), so the low-level helpers carry DIGAMMA_LIT_FN - __host__ __device__
+// under nvcc, plain inline for a C++ build.
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+#if defined(__CUDACC__)
+#define DIGAMMA_LIT_FN __host__ __device__ inline
+#else
+#define DIGAMMA_LIT_FN inline
+#endif
 
 namespace digamma::codec::dglz2::detail {
 
@@ -30,8 +37,8 @@ inline constexpr std::size_t kLitPresenceBytes = kLitMaxContexts / 8;  // 32
 
 // cum[s] = sum(freq[t] for t < s), 256 entries (no sentinel: a valid table
 // sums to M, so the last symbol needs no bound check). Returns the total.
-[[nodiscard]] inline std::uint32_t lit_build_cum(const std::uint16_t* freq,
-                                                std::uint16_t* cum) noexcept {
+[[nodiscard]] DIGAMMA_LIT_FN std::uint32_t lit_build_cum(const std::uint16_t* freq,
+                                                        std::uint16_t* cum) noexcept {
     std::uint32_t running = 0;
     for (std::uint32_t symbol = 0; symbol < kLitSymbols; ++symbol) {
         cum[symbol] = static_cast<std::uint16_t>(running);
@@ -41,7 +48,8 @@ inline constexpr std::size_t kLitPresenceBytes = kLitMaxContexts / 8;  // 32
 }
 
 // coarse[b] = the largest symbol with cum[s] <= b * 4.
-inline void lit_build_coarse(const std::uint16_t* cum, std::uint16_t* coarse) noexcept {
+DIGAMMA_LIT_FN void lit_build_coarse(const std::uint16_t* cum,
+                                    std::uint16_t* coarse) noexcept {
     std::uint32_t symbol = 0;
     for (std::uint32_t bucket = 0; bucket < kLitCoarseBuckets; ++bucket) {
         const std::uint32_t target = bucket << kLitCoarseShift;
@@ -55,9 +63,9 @@ inline void lit_build_coarse(const std::uint16_t* cum, std::uint16_t* coarse) no
 // Symbol of `slot`: the smallest s with cum[s] <= slot < cum[s + 1]. The coarse
 // table lands at or before it, so only a forward refine is needed. Requires a
 // table that sums to M = 4096 (then slot < M always finds a symbol).
-[[nodiscard]] inline std::uint32_t lit_symbol(const std::uint16_t* coarse,
-                                              const std::uint16_t* cum,
-                                              std::uint32_t slot) noexcept {
+[[nodiscard]] DIGAMMA_LIT_FN std::uint32_t lit_symbol(const std::uint16_t* coarse,
+                                                     const std::uint16_t* cum,
+                                                     std::uint32_t slot) noexcept {
     std::uint32_t symbol = coarse[slot >> kLitCoarseShift];
     while (symbol < kLitSymbols - 1 && cum[symbol + 1] <= slot) {
         ++symbol;
@@ -65,8 +73,8 @@ inline void lit_build_coarse(const std::uint16_t* cum, std::uint16_t* coarse) no
     return symbol;
 }
 
-[[nodiscard]] inline std::uint32_t lit_present(const std::uint8_t* presence,
-                                               std::size_t context) noexcept {
+[[nodiscard]] DIGAMMA_LIT_FN std::uint32_t lit_present(const std::uint8_t* presence,
+                                                      std::size_t context) noexcept {
     return (presence[context / 8] >> (context % 8)) & 1u;
 }
 

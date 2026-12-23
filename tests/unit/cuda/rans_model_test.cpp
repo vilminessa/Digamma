@@ -162,7 +162,8 @@ TEST(cuda_rans_model_lit_contexts_match_cpu) {
         REQUIRE_EQ(cuda_lit.ctx_bits, ctx_bits);
         REQUIRE_EQ(cuda_lit.presence, cpu_lit.presence);
         for (std::size_t context = 0; context < (std::size_t{1} << ctx_bits); ++context) {
-            if (((static_cast<unsigned>(cuda_lit.presence) >> context) & 1u) == 0u) {
+            if (((static_cast<unsigned>(cuda_lit.presence[context / 8]) >> (context % 8)) & 1u) ==
+                0u) {
                 continue;
             }
             REQUIRE(cuda_lit.tables[context].freq == cpu_lit.tables[context].freq);

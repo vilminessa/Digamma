@@ -22,7 +22,6 @@
 
 namespace lit_test {
 
-using digamma::codec::dglz2::kMaxContexts;
 using digamma::codec::dglz2::LitModel;
 using digamma::codec::rans::EncoderOutput;
 using digamma::codec::rans::FrequencyTable;
@@ -47,8 +46,11 @@ inline LitModel make_lit_model(std::uint8_t ctx_bits, std::uint8_t presence,
                                TableKind kind) {
     LitModel model;
     model.ctx_bits = ctx_bits;
-    model.presence = presence;
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
+    model.presence[0] = presence;
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+    model.tables.resize(context_count);
+    model.luts.resize(context_count);
+    for (std::size_t context = 0; context < context_count; ++context) {
         if (((static_cast<unsigned>(presence) >> context) & 1u) == 0u) {
             continue;
         }
@@ -70,15 +72,16 @@ struct PackedLitModel {
 
 inline PackedLitModel pack_model(const LitModel& lit) {
     PackedLitModel packed;
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
-        if (((static_cast<unsigned>(lit.presence) >> context) & 1u) == 0u) {
+    const std::size_t context_count = std::size_t{1} << lit.ctx_bits;
+    for (std::size_t context = 0; context < context_count; ++context) {
+        if (digamma::codec::dglz2::detail::lit_present(lit.presence.data(), context) == 0) {
             continue;
         }
         packed.tables.insert(packed.tables.end(), lit.tables[context].freq.begin(),
                              lit.tables[context].freq.end());
     }
     packed.model.ctx_bits = lit.ctx_bits;
-    packed.model.presence = lit.presence;
+    packed.model.presence = lit.presence[0];
     packed.model.tables = packed.tables;
     return packed;
 }
@@ -104,11 +107,12 @@ inline std::vector<std::byte> make_context_data(std::uint8_t ctx_bits,
 // Precomputed encoder model per present LIT context: the `encode_models`
 // argument of encode_lit. Contexts without a table are left default-built;
 // encode_lit never selects them because it checks the presence bitmap first.
-inline std::array<digamma::codec::rans::EncodeModel, kMaxContexts> encode_models_of(
+inline std::vector<digamma::codec::rans::EncodeModel> encode_models_of(
     const LitModel& model) {
-    std::array<digamma::codec::rans::EncodeModel, kMaxContexts> encode_models{};
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
-        if (((static_cast<unsigned>(model.presence) >> context) & 1u) == 0u) {
+    std::vector<digamma::codec::rans::EncodeModel> encode_models(
+        std::size_t{1} << model.ctx_bits);
+    for (std::size_t context = 0; context < encode_models.size(); ++context) {
+        if (digamma::codec::dglz2::detail::lit_present(model.presence.data(), context) == 0) {
             continue;
         }
         REQUIRE_EQ(digamma::codec::rans::build_encode_model(model.tables[context], kDefaultParams,
@@ -257,10 +261,10 @@ inline CpuDecode cpu_decode_raw(std::span<const std::byte> bytes, std::uint32_t 
 // Rebuilds a model with one context removed: the presence bit cleared and its
 // table dropped from the packed tables.
 inline LitModel without_context(const LitModel& model, std::size_t context) {
-    REQUIRE(((static_cast<unsigned>(model.presence) >> context) & 1u) != 0u);
+    REQUIRE(((static_cast<unsigned>(model.presence[context / 8]) >> (context % 8)) & 1u) != 0u);
     LitModel reduced = model;
-    reduced.presence = static_cast<std::uint8_t>(static_cast<unsigned>(model.presence) &
-                                                 ~(1u << context));
+    reduced.presence[context / 8] = static_cast<std::uint8_t>(
+        reduced.presence[context / 8] & ~(1u << (context % 8)));
     return reduced;
 }
 

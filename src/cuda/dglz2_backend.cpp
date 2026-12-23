@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "cuda_util.hpp"
+#include "digamma/codec/detail/dglz2/lit_tables.hpp"
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/cuda/rans.hpp"
 #include "digamma/cuda/rans_lit.hpp"
@@ -38,9 +39,21 @@ constexpr std::uint32_t kMaxLanes = 32;
 constexpr std::uint32_t kScale = 1u << 12;
 constexpr std::size_t kStreamCount = 8;
 constexpr std::size_t kAlign = 256;
+// The LIT kernels keep one row per context in shared memory, which caps them at
+// 2^3 contexts (24 KiB per CTA, two CTAs per SM). 2^4 contexts would need
+// 48 KiB per CTA, and with a single static allocation every launch - including
+// the common k <= 3 ones - would pay that size, so higher context counts are
+// declined and the CPU finishes the block.
+constexpr std::uint8_t kMaxLitCtxBits = 3;
 
 [[nodiscard]] std::size_t align_up(std::size_t value) noexcept {
     return (value + kAlign - 1) & ~(kAlign - 1);
+}
+
+// What the LIT kernels can take: at most 2^3 context rows and a presence
+// bitmap that covers them. Anything else goes back to the CPU.
+[[nodiscard]] bool lit_supported(const codec::dglz2::ContextModel& model) noexcept {
+    return model.ctx_bits <= kMaxLitCtxBits && !model.presence.empty();
 }
 
 using detail::DeviceGuard;
@@ -116,6 +129,11 @@ public:
             }
             if (item.context != nullptr) {
                 if (lit_model != nullptr && lit_model != item.context) {
+                    return {BackendError::kDeclined, codec::dglz2::Status::kOk};
+                }
+                if (!lit_supported(*item.context)) {
+                    // Order-1 contexts beyond the shared-memory budget: the CPU
+                    // finishes this block.
                     return {BackendError::kDeclined, codec::dglz2::Status::kOk};
                 }
                 lit_model = item.context;
@@ -224,6 +242,11 @@ public:
                 if (lit_model != nullptr && lit_model != item.context) {
                     return {BackendError::kDeclined, codec::dglz2::Status::kOk};
                 }
+                if (!lit_supported(*item.context)) {
+                    // Order-1 contexts beyond the shared-memory budget: the CPU
+                    // finishes this block.
+                    return {BackendError::kDeclined, codec::dglz2::Status::kOk};
+                }
                 lit_model = item.context;
                 RansEncodeLitInput input;
                 input.symbols = item.symbols;
@@ -292,9 +315,13 @@ public:
         using codec::dglz2::ModelOutcome;
         using codec::dglz2::Status;
         ++metrics_.model_calls;
-        if (job.streams.size() != kStreamCount || tables.size() != kStreamCount ||
-            job.ctx_bits > 3) {
+        if (job.streams.size() != kStreamCount || tables.size() != kStreamCount) {
             return {BackendError::kOk, Status::kInvalid};
+        }
+        if (job.ctx_bits > kMaxLitCtxBits) {
+            // The model kernels keep 2^3 context rows in shared memory; more
+            // contexts are built by the CPU.
+            return {BackendError::kDeclined, Status::kOk};
         }
         std::uint64_t stream_bytes = 0;
         for (const std::vector<std::byte>& stream : job.streams) {
@@ -426,6 +453,7 @@ public:
         lit = codec::dglz2::LitTables{};
         lit.ctx_bits = job.ctx_bits;
         const std::size_t context_count = std::size_t{1} << job.ctx_bits;
+        lit.tables.resize(context_count);
         for (std::size_t context = 0; context < context_count; ++context) {
             const std::size_t base_index = kStreamCount * 256 + context * 256;
             std::uint32_t sum = 0;
@@ -436,7 +464,8 @@ public:
             if (sum == 0) {
                 continue;  // empty context: no table, the presence bit stays clear
             }
-            lit.presence = static_cast<std::uint8_t>(lit.presence | (1u << context));
+            lit.presence[context / 8] = static_cast<std::uint8_t>(
+                lit.presence[context / 8] | (1u << (context % 8)));
             codec::rans::build_cum(lit.tables[context].freq, lit.tables[context].cum);
         }
         return {BackendError::kOk, Status::kOk};
@@ -540,16 +569,20 @@ private:
 
     [[nodiscard]] static PackedLit pack_model(const ContextModel& model) {
         PackedLit packed;
+        if (model.presence.empty()) {
+            return packed;  // no presence bitmap: an empty model, the caller declines
+        }
         const std::size_t context_count = std::size_t{1} << model.ctx_bits;
         for (std::size_t context = 0; context < context_count; ++context) {
-            if (((static_cast<unsigned>(model.presence) >> context) & 1u) == 0u) {
+            if (codec::dglz2::detail::lit_present(model.presence.data(), context) == 0) {
                 continue;
             }
             const codec::rans::FrequencyTable& table = model.tables[context];
             packed.tables.insert(packed.tables.end(), table.freq.begin(), table.freq.end());
         }
         packed.model.ctx_bits = model.ctx_bits;
-        packed.model.presence = model.presence;
+        // The kernels take the presence mask of ctx_bits <= 3 as one byte.
+        packed.model.presence = model.presence[0];
         packed.model.tables = packed.tables;
         return packed;
     }
