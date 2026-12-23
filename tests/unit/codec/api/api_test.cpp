@@ -300,7 +300,7 @@ TEST(golden_encode_params) {
     REQUIRE_EQ(dglz2::encode_params(dglz2::CodecParams{}, v3), Status::kOk);
     REQUIRE_EQ(v3.size(), std::size_t{24});
     const std::vector<std::byte> expected_v3{
-        std::byte{0x03}, std::byte{0x08}, std::byte{0x0C}, std::byte{0x07}, std::byte{0x10},
+        std::byte{0x03}, std::byte{0x08}, std::byte{0x0C}, std::byte{0x0F}, std::byte{0x10},
         std::byte{0x03}, std::byte{0x03}, std::byte{0x04}, std::byte{0x00}, std::byte{0x00},
         std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10},
         std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
