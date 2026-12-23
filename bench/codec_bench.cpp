@@ -103,6 +103,7 @@ namespace digamma::codec::dglz2 {
 #define decode_token_streams dglz2_bench_decode_token_streams
 #define decompress dglz2_bench_decompress
 #define decompress_into dglz2_bench_decompress_into
+#define decompress_into_limited dglz2_bench_decompress_into_limited
 #define params_of dglz2_bench_params_of
 #define reconstruct dglz2_bench_reconstruct
 #include "dglz2.cpp"
@@ -111,6 +112,7 @@ namespace digamma::codec::dglz2 {
 #undef decode_token_streams
 #undef decompress
 #undef decompress_into
+#undef decompress_into_limited
 #undef params_of
 #undef reconstruct
 
