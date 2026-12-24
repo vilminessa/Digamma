@@ -20,15 +20,17 @@ and archives use the `.v6` extension.
   (id `0x11`, see [docs/DGLZ2.md](docs/DGLZ2.md)); solid blocks, per-block codec
   ids, STORE fallback. `-mx=0..9` selects store/fast/max presets, and
   `--codec=<store|dglz|dglz2>` picks the block codec explicitly (the default
-  is DGLZ2, `0x11`).
+  is DGLZ2, `0x11`), and `--block-size=SIZE` / `--block-alignment=SIZE`
+  tune the block layout.
 - **Extraction**: safe path validation (no escapes from the output directory),
   overwrite modes (`ask`, `all`, `skip`, `rename`, `rename-new`, `none`),
   atomic file publication, include/exclude wildcards, mtime restoration. Hard
   links and symbolic links are not extracted: `x`/`e` report
   `kUnsupportedEntry`.
 - **CLI**: UTF-8 arguments, JSON output documents (`--json`), progress modes
-  (`auto`, `bar`, `plain`, `none`, `json`), cancellation with Ctrl+C. The full
-  contract is [docs/CLI.md](docs/CLI.md).
+  (`auto`, `bar`, `plain`, `none`, `json`), cancellation with Ctrl+C, and
+  `--max-decode-memory=SIZE` for a decode memory cap on untrusted archives.
+  The full contract is [docs/CLI.md](docs/CLI.md).
 - **Tests and benchmarks**: unit tests per module, round-trip and CLI
   integration tests wired into CTest, and a reproducible benchmark harness in
   [bench/](bench).
@@ -111,7 +113,7 @@ src/codec/stream/  streaming API and batch decoder (R6/R7)
 src/core/          archive pipeline (create/list/extract/test/inspect),
                    codec registry, policies, progress, cancellation, resources
 src/cli/           dgm executable, argument parser, output
-src/cuda/          optional CUDA backend (rANS kernels, resources)
+src/cuda/          optional CUDA backend (rANS/LIT/LZ kernels, growing token arena, resources)
 tests/             unit, round-trip, CLI integration
 tests/fuzz/        decoder fuzz harnesses (DIGAMMA_BUILD_FUZZ)
 bench/             benchmark harness and corpora

@@ -89,7 +89,8 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
   `DIGAMMA_CODEC_API_VERSION` (currently 1).
 - `digamma/codec/stream.hpp` - the streaming API and the batch decoder:
   `CompressStream`, `DecompressStream`, `StreamLimits`, `StreamBlock`,
-  `BatchBlock`, `BatchItemResult`, `BatchDecoder`, `decode_batch` (see
+  `BatchBlock`, `BatchItemResult`, `BatchDecoder`, `decode_batch`,
+  `kNoLimit`, `set_decode_memory_limit` and `decode_memory_limit` (see
   "Streaming and batch" below).
 
 The media wrapper codec (`0x12`, `docs/MEDIA.md`) is **not** part of the
@@ -196,12 +197,17 @@ prefix, because a DGLZ/DGLZ2 payload is self-delimiting, so
 `StreamLimits::max_block_size` (default 16 MiB) - not `Config::max_block_size`
 - is what bounds a block there. `max_total_in`, `max_total_out`,
 `max_block_payload` and `expected_total_out` default to `kNoLimit`: set them
-for untrusted streams.
+for untrusted streams. `max_decode_memory` also defaults to `kNoLimit`, but
+there it means "fall back to the process-wide default" rather than "unlimited"
+(see the table below).
 
 For untrusted payloads:
 
 - keep the applicable `max_block_size` as small as your use case allows (the
   `Config` one for single blocks, the `StreamLimits` one for streams);
+- cap the estimated peak memory of one decoded block with
+  `StreamLimits::max_decode_memory` (or `codec::set_decode_memory_limit()`
+  for a process-wide default); `0` disables the check;
 - pass the exact `expected_size` from your own metadata where the API takes
   it;
 - prefer `decompress_into` with a buffer of the expected size when you already
@@ -296,11 +302,26 @@ after `finish()`, `flush` while a block is pending).
 | `max_total_in` | `kNoLimit` | total bytes accepted by `push()`/`push_block()` |
 | `max_total_out` | `kNoLimit` | total bytes produced (decoded or compressed) |
 | `max_block_payload` | `kNoLimit` | largest encoded payload of one block |
+| `max_decode_memory` | `kNoLimit` | estimated peak heap of decoding one block: token streams, entropy arena and output block (`2 * sum(raw_size) + expected_size` for DGLZ2); checked before those buffers are allocated; `kNoLimit` applies the process-wide default of `set_decode_memory_limit()`, `0` disables the check, any other value is the cap in bytes; only DGLZ2 can estimate its peak |
 | `expected_total_out` | `kNoLimit` | if set, `finish()` requires exactly this many output bytes |
 
 `kNoLimit` is `UINT64_MAX`. The 16 MiB default of `max_block_size` is
 deliberately smaller than the 1 GiB block-level default: a stream is meant to
 be safe on untrusted input.
+
+`max_decode_memory` caps the estimated peak heap of decoding one block: the
+token streams, the entropy arena and the output block. For DGLZ2 the estimate
+is `2 * sum(raw_size) + expected_size` (with `sum(raw_size)` already bounded
+by the 4N raw-symbol budget) and is checked after the directory is validated
+but before those buffers are allocated; exceeding it returns `kInvalid`. Only
+the DGLZ2 decoder can estimate its peak; other codecs ignore the field. When
+`StreamLimits::max_decode_memory` is `kNoLimit`, the process-wide default from
+`set_decode_memory_limit(bytes)` is used instead; `decode_memory_limit()`
+returns it. The process-wide default starts at `0` (no check), is atomic and
+thread-safe, and is applied by the direct DGLZ2 decode entry points as well;
+an explicit `0` in `StreamLimits` disables the check even when the process-wide
+default is non-zero. The `dgm` CLI maps `--max-decode-memory=SIZE` to this
+process-wide default for the duration of one run (`docs/CLI.md` §4.5).
 
 ### Batch decoding
 
@@ -376,8 +397,10 @@ if (decoder.finish() != Status::kOk) { /* truncated stream or limit hit */ }
 
 All codec functions are reentrant and keep no mutable global state: different
 blocks can be compressed or decompressed concurrently from different threads.
-Configuration objects are copied per call. The exceptions are the backend
-objects of the acceleration seams: `dglz::RansBackend`
+Configuration objects are copied per call. The exceptions are the process-wide
+decode memory default (`set_decode_memory_limit()` / `decode_memory_limit()`,
+atomic and thread-safe) and the backend objects of the acceleration seams:
+`dglz::RansBackend`
 (`digamma/codec/dglz/backend.hpp`) and `dglz2::Backend`, `dglz2::ParseBackend`
 and `dglz2::BlockBackend` (`digamma/codec/dglz2/backend.hpp`). An instance keeps
 metrics and scratch buffers and is **not** thread-safe: one instance per thread,

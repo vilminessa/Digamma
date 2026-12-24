@@ -172,8 +172,10 @@ with a one-block cache and verified as they are extracted.
 3. **CUDA branch.** `DIGAMMA_WITH_CUDA` adds `src/cuda` to the build and defines
    `DIGAMMA_HAS_CUDA` / `DIGAMMA_HAS_NVML` in the generated `digamma/config.hpp`
    (the CLI gets `DIGAMMA_CUDA_ENABLED`). `src/cuda` contains device/buffer
-   helpers, rANS/LIT/LZ kernels, the resource backend and the GPU adapters of
-   the codec seams (`make_cuda_rans_backend`, `make_cuda_block_backend`). The
+   helpers, rANS/LIT/LZ kernels, the resource backend, the growing and
+   wave-scheduled token arena shared by `lz_parse_blocks`/`lz_decide_blocks`
+   (`src/cuda/token_arena.hpp`) and the GPU adapters of the codec seams
+   (`make_cuda_rans_backend`, `make_cuda_block_backend`). The
    backends are selected per `--device` in `src/core/accel.cpp`: when the
    resource snapshot resolves to a GPU, `make_rans_backend` /
    `make_dglz2_backend` return the CUDA adapters (a VRAM budget from

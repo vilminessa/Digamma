@@ -54,7 +54,10 @@ default:
   payload 6381 -> 2266 B (-64.5%), and the ratio gate found no corpus worse;
 - order-1 literal contexts on `cum + coarse`: **implemented, opt-in** -
   `lit_ctx_bits` 4..8 (up to 256 contexts, compact cum+coarse model, escape to
-  context 0); the default stays 3;
+  context 0); the default stays 3. The ratio report gates on >= 3% micro gain
+  and `micro - MDE > 0` by default, `DIGAMMA_ORDER1_GATE=1` additionally
+  enforces the 1.5% MDE budget, and `DIGAMMA_ORDER1_JSON=<path>` exports the
+  summary for `bench/perf_gate.py`;
 - `lenState` distance models;
 - REP/new separation;
 - per-segment LIT.

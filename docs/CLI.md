@@ -236,13 +236,19 @@ applies to DGLZ2 blocks (the only codec that can estimate its peak). Without
 the option, or with a value above the estimate, decoding is unchanged: every
 archive that decoded before still decodes.
 
+The CLI applies the value as the process-wide codec default
+(`codec::set_decode_memory_limit()`) for the duration of the run; the
+equivalent embedding API is `StreamLimits::max_decode_memory`
+(`docs/EMBEDDING.md`).
+
 ### 4.6 Block alignment
 
 `--block-alignment=SIZE` sets the alignment of block starts in the archive
-written by `add`. `SIZE` is a byte count with an optional binary suffix
-(`K` = KiB, `M` = MiB, case-insensitive); only the alignments the format allows
-are valid: `512`, `4096` (the default) or `65536`. An empty value, any other
-number or trailing garbage is a usage error (exit 3).
+written by `add` (`AddOptions::block_alignment`). `SIZE` is a byte count with
+an optional binary suffix (`K` = KiB, `M` = MiB, case-insensitive); only the
+alignments the format allows are valid: `512`, `4096` (the default) or
+`65536`. An empty value, any other number or trailing garbage is a usage error
+(exit 3).
 
 The alignment trades padding against I/O friendliness: every block starts on an
 alignment boundary, so the 4096 default wastes a few kilobytes of padding in a

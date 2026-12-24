@@ -100,6 +100,29 @@ of the first unreleased version.
   block codec (default DGLZ2) and `AddOptions` carries the codec id to the
   writer. Unknown or unavailable codecs are usage errors; the TOC codec table
   gets real DGLZ2 parameters from the encoder configuration.
+- **block layout in the CLI**: `dgm a --block-alignment=SIZE` sets the
+  alignment of block starts (`512`, `4096` (default) or `65536`; `K`/`M`
+  suffix accepted, no suffix = bytes) and `--block-size=SIZE` sets the target
+  size of one solid block (`256K`..`256M`, a multiple of 4096, default `4M`;
+  `K`/`M`/`G` suffix, no suffix = bytes). `AddOptions::block_alignment` and
+  `AddOptions::block_size` carry them to the writer; both values are recorded
+  in the file header (`block_alignment`, `default_block_size`) and shown by
+  `dgm i` (`docs/CLI.md` §4.6 and §4.7).
+- **decode memory limit**: `dgm --max-decode-memory=SIZE` caps the estimated
+  peak memory of decoding one block (token streams, entropy arena and output)
+  so untrusted archives are refused before the buffers are allocated
+  (`docs/CLI.md` §4.5). The codec API exposes the same cap as
+  `StreamLimits::max_decode_memory` and as the process-wide
+  `codec::set_decode_memory_limit()` / `codec::decode_memory_limit()`
+  (`0` disables the check and is the default process-wide value;
+  `StreamLimits::max_decode_memory == kNoLimit` falls back to the process-wide
+  default). Only the DGLZ2 decoder can estimate its peak.
+- **tests**: the DGLZ2 order-1 ratio report (`order1_ratio_report`) now has a
+  three-level gate: by default it requires at least 3% micro gain and
+  `micro8 - mde8 > 0` (plus a non-negative gain on every corpus),
+  `DIGAMMA_ORDER1_GATE=1` additionally enforces the 1.5% MDE budget, and
+  `DIGAMMA_ORDER1_JSON=<path>` writes the gain/MDE summary as JSON (schema 1,
+  k=4/k=8 gains, MDE and per-corpus gains) for `bench/perf_gate.py`.
 - **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
   code 2).
 - **fs**: a saturating FILETIME/Unix-ns conversion helper
@@ -145,6 +168,17 @@ of the first unreleased version.
 - Codec parameter blocks are version 3 by default (sparse tables); version 2
   stays readable and is written when sparse tables are disabled.
 - The benchmark no longer ships a third external archive-tool adapter.
+- The GPU DGLZ2 parser now uses a growing, wave-scheduled token arena
+  (`src/cuda/token_arena.hpp`) shared by `lz_parse_blocks` and
+  `lz_decide_blocks`: each block starts at `size/4 + 16` tokens (clamped to
+  `[min(1024, size + 2), size + 2]`), retries with a doubled capacity when
+  the kernel reports a token overflow (up to the `size + 2` worst case), and
+  blocks run in waves whose complete device staging (block data,
+  hash/chain/prev arrays, token arenas, counters and descriptors) fits 64 MiB;
+  a single block larger than the budget still runs alone. The VRAM budget
+  check still covers the worst-case arena. Measured peak VRAM on a 4 MiB block
+  dropped from ~113 to ~50 MiB (parse) and from ~122 to ~59 MiB (fast decide);
+  on 16 MiB from ~436 to ~185 MiB and from ~487 to ~235 MiB.
 - DGLZ2 CPU encoder optimisations: the match finder's hash table is sized from
   the block (`hash_bits_for_size`, 2^16..2^22 buckets), the fast/max presets
   carry the chain depth, nice length and lazy budget (8/128, 32/96, 1/2),
