@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/core/reader.hpp"
 #include "digamma/core/writer.hpp"
+#include "digamma/format/constants.hpp"
 #include "digamma/cuda/dglz2_block_backend.hpp"
 #include "temp_dir.hpp"
 #include "test.hpp"
@@ -66,7 +68,11 @@ struct Archive {
     std::array<std::filesystem::path, 2> names;
 };
 
-void build_archive(const std::filesystem::path& root, Archive& archive) {
+// Writes the archive with an explicit codec; empty codec keeps the product
+// default (DGLZ2). The rANS-path tests pass kCodecDglz so the DGLZ v1 blocks
+// actually exercise the rANS backend.
+void build_archive(const std::filesystem::path& root, Archive& archive,
+                    std::optional<std::uint16_t> codec = digamma::format::kCodecDglz) {
     const std::vector<std::byte> text = dglz2_test::text_bytes(2u << 20);
     const std::vector<std::byte> noise = dglz2_test::random_bytes(1536 * 1024, 7);
     write_file(root / "text.txt", text);
@@ -74,7 +80,9 @@ void build_archive(const std::filesystem::path& root, Archive& archive) {
     const std::array<std::filesystem::path, 2> items{root / "text.txt", root / "noise.bin"};
     archive.names = {std::filesystem::path("text.txt"), std::filesystem::path("noise.bin")};
     archive.path = root / "archive.v6";
-    REQUIRE(digamma::core::create_archive(archive.path, items, {}).ok());
+    digamma::core::AddOptions options;
+    options.codec = codec;
+    REQUIRE(digamma::core::create_archive(archive.path, items, options).ok());
 }
 
 }  // namespace
@@ -99,7 +107,8 @@ TEST(cuda_archiver_extracts_and_tests_on_gpu) {
     REQUIRE(gpu_report.ok());
     REQUIRE_EQ(gpu_report.value().blocks_checked, cpu_report.value().blocks_checked);
     REQUIRE_EQ(gpu_report.value().bytes_checked, cpu_report.value().bytes_checked);
-    // The CUDA backend was actually selected and did the entropy work.
+    // The archive was written with DGLZ v1, so the DGLZ2 block backend is not
+    // involved and the CUDA rANS backend was selected and did the entropy work.
     REQUIRE_EQ(gpu_report.value().rans_backend, std::string("cuda"));
     REQUIRE(gpu_report.value().rans_accelerated_calls > 0);
     REQUIRE(gpu_report.value().vram_budget_bytes > 0);
@@ -118,6 +127,27 @@ TEST(cuda_archiver_extracts_and_tests_on_gpu) {
         REQUIRE(gpu == cpu);
         REQUIRE(gpu == read_file(dir.path() / name));
     }
+}
+
+TEST(cuda_archiver_default_codec_uses_dglz2_block_backend) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    digamma::test::TempDir dir;
+    Archive archive;
+    // Pass an empty codec so the writer's default (DGLZ2, 0x11) is used.
+    build_archive(dir.path(), archive, std::nullopt);
+
+    TestOptions gpu_options;
+    gpu_options.resources.device = 0;
+    const auto gpu_report = digamma::core::test_archive_report(archive.path, gpu_options);
+    REQUIRE(gpu_report.ok());
+    REQUIRE(gpu_report.value().blocks_checked > 0);
+    // DGLZ2 blocks are decoded through the CUDA block backend, not rANS v1.
+    REQUIRE_EQ(gpu_report.value().dglz2_backend, std::string("cuda"));
+    REQUIRE(gpu_report.value().dglz2_accelerated_blocks > 0);
+    REQUIRE_EQ(gpu_report.value().rans_accelerated_calls, std::uint64_t{0});
+    REQUIRE(gpu_report.value().vram_budget_bytes > 0);
 }
 
 TEST(cuda_archiver_rejects_missing_device) {

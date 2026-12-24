@@ -97,10 +97,9 @@ of the first unreleased version.
 - **GPU selection in the CLI**: `--device`, `--cpu-fallback` /
   `--no-cpu-fallback`, `--gpu-max-memory`, and resource reporting in `dgm i`.
 - **codec selection in the CLI**: `dgm a --codec=<store|dglz|dglz2>` picks the
-  block codec (default DGLZ v1, so existing behaviour is unchanged) and
-  `AddOptions` carries the codec id to the writer. Unknown or unavailable
-  codecs are usage errors; the TOC codec table gets real DGLZ2 parameters from
-  the encoder configuration.
+  block codec (default DGLZ2) and `AddOptions` carries the codec id to the
+  writer. Unknown or unavailable codecs are usage errors; the TOC codec table
+  gets real DGLZ2 parameters from the encoder configuration.
 - **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
   code 2).
 - **fs**: a saturating FILETIME/Unix-ns conversion helper
@@ -115,6 +114,10 @@ of the first unreleased version.
 
 ### Changed
 
+- **DGLZ2 (`0x11`) is now the default write codec** for `dgm a` and
+  `core::create_archive` (parameter block version 3, sparse tables).
+  `--codec=dglz` (or `AddOptions::codec = 0x10`) still selects DGLZ v1, and
+  `--codec=store` / `-mx=0` still write STORE blocks.
 - DGLZ2 parser: master's cost-aware parser is kept over dev-b's alternative
   ranking. The GPU parse oracle and decision kernel mirror it exactly, so the
   alternative (fixed-bit score ranking, chain match reclassified as REP, a
@@ -160,6 +163,11 @@ of the first unreleased version.
 
 ### Fixed
 
+- Parallel extraction deadlock: `ParallelBlockSource` pins the block the
+  consumer is waiting for (`BlockCache::await`) so it is no longer evicted by
+  prefetched insertions, keeping the wakeup condition alive. Worker startup
+  and loader failures are also reported as errors instead of terminating the
+  process.
 - Codec correctness, robustness and performance findings from review
   (bounds checks, state validation, allocation budgets).
 - Forward-compatibility policy: version fields, required/optional flags,

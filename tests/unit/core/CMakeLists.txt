@@ -26,3 +26,10 @@ add_executable(digamma_pipeline_test pipeline_test.cpp)
 target_link_libraries(digamma_pipeline_test PRIVATE digamma_core digamma_test_support)
 digamma_set_warnings(digamma_pipeline_test)
 add_test(NAME unit.core_pipeline COMMAND digamma_pipeline_test)
+
+add_executable(digamma_parallel_block_source_test parallel_block_source_test.cpp)
+target_link_libraries(digamma_parallel_block_source_test PRIVATE digamma_core digamma_test_support)
+# parallel_block_source.hpp is an internal header living next to the core sources.
+target_include_directories(digamma_parallel_block_source_test PRIVATE "${PROJECT_SOURCE_DIR}/src/core")
+digamma_set_warnings(digamma_parallel_block_source_test)
+add_test(NAME unit.core_parallel_block_source COMMAND digamma_parallel_block_source_test)
