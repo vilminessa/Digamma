@@ -65,7 +65,10 @@ lz_parse_blocks(std::span<const ParseBlock> blocks, Stream& stream);
 struct ParseTiming {
     double chains_ms = 0.0;     // parallel hash-chain construction
     double find_best_ms = 0.0;  // parallel find_best, one thread per position
-    double decide_ms = 0.0;     // decision kernel, one thread per block
+    // Decision kernel, one thread per block. Sums every successful wave launch,
+    // including retries of blocks whose token arena had to grow; not updated
+    // when a launch fails.
+    double decide_ms = 0.0;
 
     [[nodiscard]] double total_ms() const noexcept {
         return chains_ms + find_best_ms + decide_ms;

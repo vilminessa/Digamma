@@ -335,8 +335,25 @@ TEST(cuda_dglz2_decide_token_arena_peak) {
     REQUIRE_EQ(stats.peak_token_bytes.load(), initial_bytes);
     REQUIRE(stats.peak_token_bytes.load() < worst_case);
     REQUIRE(stats.peak_arena_bytes.load() < worst_case);
+    REQUIRE(stats.peak_arena_bytes.load() <=
+            digamma::cuda::detail::parse_peak_estimate(
+                data.size(), digamma::codec::dglz2::hash_bits_for_size(data.size())));
     std::printf("[ INFO ] 256 KiB text: token arena peak %zu bytes, worst case %zu bytes\n",
                 stats.peak_token_bytes.load(), worst_case);
+
+    // A dense block that overflows the initial guess: the recorded total
+    // device buffer must still fit the worst-case estimate used for budgets.
+    const std::vector<std::byte> dense = dense_match_bytes(64 * 1024);
+    const digamma::cuda::ParseBlock dense_block{dense, to_params(options, dense.size())};
+    digamma::cuda::detail::reset_token_arena_stats();
+    auto dense_decided = digamma::cuda::lz_decide_blocks(
+        std::span<const digamma::cuda::ParseBlock>(&dense_block, 1), stream.value());
+    REQUIRE(dense_decided.ok());
+    const auto& dense_stats = digamma::cuda::detail::token_arena_stats();
+    REQUIRE(dense_stats.allocations.load() >= 2);
+    REQUIRE(dense_stats.peak_arena_bytes.load() <=
+            digamma::cuda::detail::parse_peak_estimate(
+                dense.size(), digamma::codec::dglz2::hash_bits_for_size(dense.size())));
 }
 
 TEST(cuda_dglz2_decide_batch_with_growth_matches_cpu) {
@@ -468,6 +485,56 @@ TEST(cuda_dglz2_parse_backend_zero_budget_falls_back) {
     const digamma::codec::dglz2::ParseMetrics metrics = parse_backend->take_metrics();
     REQUIRE(metrics.calls > 0);
     REQUIRE_EQ(metrics.accelerated_calls, std::uint64_t{0});
+}
+
+TEST(cuda_dglz2_parse_backend_budget_covers_worst_case_arena) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    // A block whose parse needs the arena to grow: a budget above the
+    // initial-arena estimate but below the size + 2 worst case must decline
+    // instead of exceeding the user's allowed VRAM.
+    const std::vector<std::byte> data = dense_match_bytes(64 * 1024);
+    const std::uint32_t hash_bits = digamma::codec::dglz2::hash_bits_for_size(data.size());
+    const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
+    const std::uint64_t initial_estimate =
+        std::max(17 * std::uint64_t{data.size()} + 12 * buckets,
+                  13 * std::uint64_t{data.size()} +
+                      digamma::cuda::detail::token_arena_bytes(
+                          digamma::cuda::detail::initial_token_capacity(data.size()))) +
+        65536;
+    const std::uint64_t worst_estimate =
+        digamma::cuda::detail::parse_peak_estimate(data.size(), hash_bits);
+    REQUIRE(initial_estimate < worst_estimate);
+    const std::uint64_t middle =
+        initial_estimate + (worst_estimate - initial_estimate) / 2;
+    REQUIRE(middle < worst_estimate);
+
+    const Config config;
+    const auto cpu = digamma::codec::dglz2::compress(data, config);
+    REQUIRE_EQ(cpu.status, Status::kOk);
+
+    auto declined_backend = digamma::cuda::make_cuda_parse_backend(middle);
+    REQUIRE(declined_backend != nullptr);
+    const auto declined =
+        digamma::codec::dglz2::compress(data, config, nullptr, declined_backend.get());
+    REQUIRE_EQ(declined.status, Status::kOk);
+    REQUIRE(declined.bytes == cpu.bytes);
+    const auto declined_metrics = declined_backend->take_metrics();
+    REQUIRE(declined_metrics.calls > 0);
+    REQUIRE_EQ(declined_metrics.accelerated_calls, std::uint64_t{0});
+
+    // Exactly the worst-case estimate is admitted and reproduces the CPU
+    // payload (including the arena growth).
+    auto allowed_backend = digamma::cuda::make_cuda_parse_backend(worst_estimate);
+    REQUIRE(allowed_backend != nullptr);
+    const auto allowed =
+        digamma::codec::dglz2::compress(data, config, nullptr, allowed_backend.get());
+    REQUIRE_EQ(allowed.status, Status::kOk);
+    REQUIRE(allowed.bytes == cpu.bytes);
+    const auto allowed_metrics = allowed_backend->take_metrics();
+    REQUIRE(allowed_metrics.calls > 0);
+    REQUIRE(allowed_metrics.accelerated_calls > 0);
 }
 
 TEST(cuda_dglz2_decide_throughput) {

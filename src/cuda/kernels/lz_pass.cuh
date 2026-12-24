@@ -299,7 +299,7 @@ __device__ PassResult run_pass(const PassParams& params, const price::Model* pri
         }
 
         if (have_match) {
-            if (count + 2 > capacity) {
+            if (capacity < 2 || capacity - count < 2) {
                 result.failed = true;
                 break;
             }
@@ -318,7 +318,7 @@ __device__ PassResult run_pass(const PassParams& params, const price::Model* pri
         }
     }
     if (!result.failed && literal_start < total) {
-        if (count + 1 > capacity) {
+        if (capacity < 1 || capacity - count < 1) {
             result.failed = true;
         } else {
             tokens[count++] = LzParseToken{0, literal_start, total - literal_start, 0, -1};

@@ -101,10 +101,13 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
     // Per-block token capacity: starts at a guess far below the worst case
     // (size + 2) and doubles only for blocks whose parse overflows it.
     std::vector<std::uint32_t> capacities(block_count);
+    std::vector<std::uint32_t> max_capacities(block_count);
     std::vector<std::size_t> pending;
     pending.reserve(block_count);
     for (std::size_t index = 0; index < block_count; ++index) {
-        capacities[index] = detail::initial_token_capacity(blocks[index].data.size());
+        const std::size_t size = blocks[index].data.size();
+        capacities[index] = detail::initial_token_capacity(size);
+        max_capacities[index] = detail::max_token_capacity(size);
         pending.push_back(index);
     }
 
@@ -115,7 +118,7 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
     const auto run_wave = [&](const std::vector<std::size_t>& wave,
                                std::vector<std::uint32_t>& host_counts,
                                std::vector<std::uint32_t>& host_errors)
-        -> core::Result<void, core::ResourceError> {
+        -> core::ResourceError {
         const std::size_t wave_count = wave.size();
         // --- Staging layout: data | chains | prevs | tokens | counts |
         //     errors | plain blocks | priced blocks ---
@@ -131,11 +134,16 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         for (std::size_t local = 0; local < wave_count; ++local) {
             const ParseBlock& block = blocks[wave[local]];
             const std::size_t size = block.data.size();
+            const bool cost_aware = block.params.search_all_reps != 0;
             data_offsets[local] = data_bytes;
             data_bytes += align_up(size);
-            chain_offsets[local] = chain_bytes;
-            chain_bytes += align_up(size * sizeof(detail::LzChainMatch));
-            if (block.params.search_all_reps != 0) {
+            // The priced path rebuilds the Pareto front from prev only: it
+            // never reads the per-position chain match, so cost-aware blocks
+            // do not reserve or upload a chain region.
+            if (!cost_aware) {
+                chain_offsets[local] = chain_bytes;
+                chain_bytes += align_up(size * sizeof(detail::LzChainMatch));
+            } else {
                 prev_offsets[local] = prev_bytes;
                 prev_bytes += align_up(size * sizeof(std::uint32_t));
             }
@@ -196,13 +204,14 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
                 error != core::ResourceError::kOk) {
                 return error;
             }
-            if (const core::ResourceError error = upload(
-                    base + chain_region + chain_offsets[local], matches[index].data(),
-                    matches[index].size() * sizeof(detail::LzChainMatch));
-                error != core::ResourceError::kOk) {
-                return error;
-            }
-            if (cost_aware) {
+            if (!cost_aware) {
+                if (const core::ResourceError error = upload(
+                        base + chain_region + chain_offsets[local], matches[index].data(),
+                        matches[index].size() * sizeof(detail::LzChainMatch));
+                    error != core::ResourceError::kOk) {
+                    return error;
+                }
+            } else {
                 if (const core::ResourceError error = upload(
                         base + prev_region + prev_offsets[local], tables[index].prev.data(),
                         tables[index].prev.size() * sizeof(std::uint32_t));
@@ -214,8 +223,11 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
             detail::LzDecideBlock descriptor;
             descriptor.data = base + data_region + data_offsets[local];
             descriptor.size = static_cast<std::uint32_t>(block.data.size());
-            descriptor.chain = reinterpret_cast<const detail::LzChainMatch*>(
-                base + chain_region + chain_offsets[local]);
+            descriptor.chain =
+                cost_aware
+                    ? nullptr
+                    : reinterpret_cast<const detail::LzChainMatch*>(
+                          base + chain_region + chain_offsets[local]);
             descriptor.prev = reinterpret_cast<const std::uint32_t*>(
                 base + prev_region + prev_offsets[local]);
             descriptor.max_chain = block.params.max_chain;
@@ -294,19 +306,30 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
             cudaEventRecord(stop, stream.handle());
         }
         const core::Result<void, core::ResourceError> synchronized = stream.synchronize();
-        if (start != nullptr) {
-            float milliseconds = 0.0f;
-            if (cudaEventElapsedTime(&milliseconds, start, stop) == cudaSuccess) {
-                timing->decide_ms += static_cast<double>(milliseconds);
+        const auto destroy_timing = [&]() {
+            if (start != nullptr) {
+                cudaEventDestroy(start);
+                cudaEventDestroy(stop);
+                start = nullptr;
+                stop = nullptr;
             }
-            cudaEventDestroy(start);
-            cudaEventDestroy(stop);
-        }
+        };
         if (launched != cudaSuccess) {
+            destroy_timing();
             return detail::to_resource_error(launched);
         }
         if (!synchronized) {
+            destroy_timing();
             return synchronized.error();
+        }
+        if (start != nullptr) {
+            float milliseconds = 0.0f;
+            if (cudaEventElapsedTime(&milliseconds, start, stop) == cudaSuccess) {
+                // Sums every successful wave launch, including the retries of
+                // blocks whose token arena had to grow.
+                timing->decide_ms += static_cast<double>(milliseconds);
+            }
+            destroy_timing();
         }
 
         // --- Read back -----------------------------------------------------
@@ -339,50 +362,30 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
                 return copied.error();
             }
         }
-        return {};
+        return core::ResourceError::kOk;
     };
 
-    while (!pending.empty()) {
-        // Greedy wave packing under the token-arena budget. A single block
-        // larger than the budget still runs, alone in its wave.
-        std::vector<std::size_t> wave;
-        std::vector<std::size_t> rest;
-        wave.reserve(pending.size());
-        rest.reserve(pending.size());
-        std::size_t wave_token_bytes = 0;
-        for (const std::size_t index : pending) {
-            const std::size_t bytes = detail::token_arena_bytes(capacities[index]);
-            if (!wave.empty() && !detail::token_arena_wave_fits(wave_token_bytes, bytes)) {
-                rest.push_back(index);
-                continue;
-            }
-            wave.push_back(index);
-            wave_token_bytes += bytes;
-        }
-
-        std::vector<std::uint32_t> host_counts;
-        std::vector<std::uint32_t> host_errors;
-        const core::Result<void, core::ResourceError> ran =
-            run_wave(wave, host_counts, host_errors);
-        if (!ran) {
-            return ran.error();
-        }
-
-        pending = std::move(rest);
-        for (std::size_t local = 0; local < wave.size(); ++local) {
-            const std::size_t index = wave[local];
-            if (host_errors[local] != 0) {
-                const std::size_t size = blocks[index].data.size();
-                if (capacities[index] >= detail::max_token_capacity(size)) {
-                    // Even the worst-case arena overflowed: report as before.
-                    return core::ResourceError::kDeviceError;
-                }
-                capacities[index] = detail::grow_token_capacity(capacities[index], size);
-                pending.push_back(index);
-            } else if (host_counts[local] > capacities[index]) {
-                return core::ResourceError::kDeviceError;
-            }
-        }
+    // The wave budget counts the complete device staging of a wave, not only
+    // the token arenas.
+    const auto block_bytes = [&blocks](std::size_t index, std::uint32_t capacity) noexcept {
+        const ParseBlock& block = blocks[index];
+        const std::size_t size = block.data.size();
+        const std::size_t match_bytes =
+            block.params.search_all_reps != 0
+                ? align_up(size * sizeof(std::uint32_t))
+                : align_up(size * sizeof(detail::LzChainMatch));
+        return align_up(size) + match_bytes + detail::token_arena_bytes(capacity);
+    };
+    const auto wave_overhead = [](std::size_t count) noexcept {
+        return detail::token_arena_align(count * sizeof(std::uint32_t)) +
+               detail::token_arena_align(count * sizeof(std::uint32_t)) +
+               detail::token_arena_align(count * sizeof(detail::LzDecideBlock)) +
+               detail::token_arena_align(count * sizeof(detail::LzDecideBlock));
+    };
+    const core::ResourceError error = detail::run_token_arena_waves(
+        capacities, max_capacities, std::move(pending), block_bytes, wave_overhead, run_wave);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
     return result;
 }

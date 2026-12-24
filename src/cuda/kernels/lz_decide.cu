@@ -133,7 +133,7 @@ __device__ void decide_block(const LzDecideBlock& block) {
         }
 
         if (have_match) {
-            if (count + 2 > capacity) {
+            if (capacity < 2 || capacity - count < 2) {
                 failed = true;
                 break;
             }
@@ -152,7 +152,7 @@ __device__ void decide_block(const LzDecideBlock& block) {
         }
     }
     if (!failed && literal_start < total) {
-        if (count + 1 > capacity) {
+        if (capacity < 1 || capacity - count < 1) {
             failed = true;
         } else {
             tokens[count++] = LzParseToken{0, literal_start, total - literal_start, 0, -1};
