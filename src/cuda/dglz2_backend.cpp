@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -118,6 +119,9 @@ public:
 
     [[nodiscard]] DecodeOutcome decode(const DecodeJob& job,
                                        std::span<std::byte> out) override {
+        // Parallel extraction workers share this backend instance and its
+        // stream/workspace; serialize every public entry point.
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > kMaxLanes || out.size() != job.total_raw) {
             return {BackendError::kOk, codec::dglz2::Status::kInvalid};
@@ -280,6 +284,7 @@ public:
 
     [[nodiscard]] EncodeOutcome encode(const EncodeJob& job,
                                        std::span<std::byte> payload_out) override {
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > kMaxLanes ||
             job.written.size() != job.frames.size()) {
@@ -384,6 +389,7 @@ public:
         using codec::dglz2::BackendError;
         using codec::dglz2::ModelOutcome;
         using codec::dglz2::Status;
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.model_calls;
         if (job.streams.size() != kStreamCount || tables.size() != kStreamCount ||
             job.ctx_bits > 8) {
@@ -581,6 +587,7 @@ public:
     }
 
     [[nodiscard]] Metrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(mutex_);
         const Metrics result = metrics_;
         metrics_ = Metrics{};
         return result;
@@ -723,6 +730,7 @@ private:
     int device_ = -1;
     Stream stream_;          // null stream by default: a valid handle
     RansWorkspace workspace_;
+    mutable std::mutex mutex_;  // serializes all public methods on a shared instance
     Metrics metrics_{};
 };
 

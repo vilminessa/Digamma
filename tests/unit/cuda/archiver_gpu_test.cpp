@@ -150,6 +150,44 @@ TEST(cuda_archiver_default_codec_uses_dglz2_block_backend) {
     REQUIRE(gpu_report.value().vram_budget_bytes > 0);
 }
 
+TEST(cuda_archiver_parallel_extract_is_thread_safe) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    digamma::test::TempDir dir;
+    // More than 1 MiB of data and 256 KiB blocks: several DGLZ2 blocks are
+    // decoded concurrently through the one shared CUDA block backend instance.
+    const std::vector<std::byte> text = dglz2_test::text_bytes(2u << 20);
+    const std::vector<std::byte> noise = dglz2_test::random_bytes(512 * 1024, 11);
+    write_file(dir.path() / "text.txt", text);
+    write_file(dir.path() / "noise.bin", noise);
+    const std::array<std::filesystem::path, 2> items{dir.path() / "text.txt",
+                                                     dir.path() / "noise.bin"};
+    const std::filesystem::path archive = dir.path() / "parallel.v6";
+    digamma::core::AddOptions add;
+    add.block_size = 256u * 1024u;  // force several blocks
+    REQUIRE(digamma::core::create_archive(archive, items, add).ok());
+    const auto info = digamma::core::inspect_archive(archive);
+    REQUIRE(info.ok());
+    REQUIRE(info.value().block_count > 1);
+
+    ExtractOptions cpu;
+    cpu.out_dir = dir.path() / "cpu";
+    REQUIRE(digamma::core::extract_archive(archive, cpu).ok());
+
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        ExtractOptions gpu;
+        gpu.out_dir = dir.path() / ("gpu" + std::to_string(iteration));
+        gpu.threads = 4;
+        gpu.resources.device = 0;
+        REQUIRE(digamma::core::extract_archive(archive, gpu).ok());
+        REQUIRE(read_file(gpu.out_dir / "text.txt") == text);
+        REQUIRE(read_file(gpu.out_dir / "noise.bin") == noise);
+        REQUIRE(read_file(gpu.out_dir / "text.txt") == read_file(cpu.out_dir / "text.txt"));
+        REQUIRE(read_file(gpu.out_dir / "noise.bin") == read_file(cpu.out_dir / "noise.bin"));
+    }
+}
+
 TEST(cuda_archiver_rejects_missing_device) {
     if (!require_gpu(__func__)) {
         return;

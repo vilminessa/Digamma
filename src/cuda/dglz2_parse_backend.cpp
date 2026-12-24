@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -50,6 +51,9 @@ public:
 
     [[nodiscard]] ParseOutcome parse(const ParseJob& job,
                                      std::vector<Token>& tokens) override {
+        // The parse backend may be shared by parallel compression workers;
+        // serialize access to the shared stream and metrics.
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         const std::uint32_t hash_bits = codec::dglz2::hash_bits_for_size(job.data.size());
         if (job.data.empty() ||
@@ -114,6 +118,7 @@ public:
     }
 
     [[nodiscard]] ParseMetrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(mutex_);
         const ParseMetrics result = metrics_;
         metrics_ = ParseMetrics{};
         return result;
@@ -133,6 +138,7 @@ private:
     std::uint64_t vram_budget_ = kUnlimitedVramBytes;
     int device_ = -1;
     Stream stream_;  // null stream by default: a valid handle
+    mutable std::mutex mutex_;  // serializes parse/take_metrics on a shared instance
     ParseMetrics metrics_{};
 };
 
