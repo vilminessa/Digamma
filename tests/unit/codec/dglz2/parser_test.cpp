@@ -180,11 +180,11 @@ void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<T
     REQUIRE_EQ(cursor, data.size());
 }
 
-// The max preset is much slower, so it only runs on the 256 KiB set; the fast
-// preset keeps the full corpus (including the 4 MiB entries).
-void check_corpora(const ParseOptions& options, bool use_max) {
-    const std::vector<Corpus> corpora = use_max ? parse_corpora() : dglz2_test::corpora();
-    for (const Corpus& corpus : corpora) {
+// Every preset runs the full corpus set, including all 4 MiB entries: the
+// max preset is slower, but dropping the small and random corpora would hide
+// its cost-aware path on exactly those inputs.
+void check_corpora(const ParseOptions& options) {
+    for (const Corpus& corpus : dglz2_test::corpora()) {
         check_mtf_invariant(corpus.data, parse(corpus.data, options), options);
     }
 }
@@ -401,25 +401,25 @@ TEST(pareto_front_is_non_dominated) {
 }
 
 TEST(parser_mtf_invariant_fast) {
-    check_corpora(parse_options_for(Config{}), false);
+    check_corpora(parse_options_for(Config{}));
 }
 
 TEST(parser_mtf_invariant_max) {
     Config config;
     config.max = true;
-    check_corpora(parse_options_for(config), true);
+    check_corpora(parse_options_for(config));
 }
 
 TEST(parser_mtf_invariant_rep0_only) {
     ParseOptions options = parse_options_for(Config{});
     options.search_all_reps = false;
-    check_corpora(options, false);
+    check_corpora(options);
 }
 
 TEST(parser_mtf_invariant_without_rep) {
     ParseOptions options = parse_options_for(Config{});
     options.rep = false;
-    check_corpora(options, false);
+    check_corpora(options);
 }
 
 TEST(parser_mtf_invariant_max_rep0_only) {
@@ -427,7 +427,7 @@ TEST(parser_mtf_invariant_max_rep0_only) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.search_all_reps = false;
-    check_corpora(options, true);
+    check_corpora(options);
 }
 
 TEST(parser_mtf_invariant_max_without_rep) {
@@ -435,7 +435,7 @@ TEST(parser_mtf_invariant_max_without_rep) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.rep = false;
-    check_corpora(options, true);
+    check_corpora(options);
 }
 
 TEST(parser_rep_roundtrip) {
@@ -621,8 +621,11 @@ TEST(chain_match_classified_as_rep2_yields_to_an_equal_length_rep0) {
 }
 
 TEST(optimal_parse_mtf_invariant_corpora) {
-    // The optimal DP shares best_at's REP and short-match rules: replay every
-    // corpus with the DP enabled and check the canonical MTF invariants.
+    // Invariant coverage on the corpus set with the DP enabled. This is not a
+    // selective check of a DP rule: parse() returns the cheapest of the
+    // length-based, priced greedy and optimal candidates, so the returned
+    // sequence may come from another candidate. The crafted tests below
+    // compare kOptimal with kGreedy to pin the DP path.
     for (const Corpus& corpus : parse_corpora()) {
         ParseOptions options = max_options();
         options.cost_mode = CostMode::kOn;
@@ -633,24 +636,36 @@ TEST(optimal_parse_mtf_invariant_corpora) {
 }
 
 TEST(optimal_parse_classifies_a_chain_match_as_rep) {
-    // Same input as the fast/max chain_match test, but through the optimal DP
-    // with search_all_reps=false: the chain match at distance 1 (rep1) must
-    // still be emitted as REP with its canonical slot.
-    const std::vector<std::byte> data = dglz2_test::bytes_from("ABCDEFGHIABCDEFJXXXXXXK");
-    ParseOptions options = parse_options_for(Config{});
-    options.search_all_reps = false;
-    options.cost_mode = CostMode::kOn;
-    options.parse_mode = ParseMode::kOptimal;
-    const std::vector<Token> tokens = parse(data, options);
-    check_mtf_invariant(data, tokens, options);
-    expect_match(tokens, 9, 6, 9, -1);
-    expect_match(tokens, 17, 5, 1, 1);
+    // The crafted prefix plants a 5-byte match at distance 9, then a six-X run
+    // whose second X has a 5-byte chain match at distance 1 (rep1 after the
+    // first match). The prose tail makes the optimal DP strictly cheaper than
+    // the greedy priced walk, so the returned tokens really come from the DP;
+    // the planted tokens are checked on the optimal result.
+    std::vector<std::byte> data = dglz2_test::bytes_from("ABCDEFGHIABCDEFJXXXXXXK");
+    const std::vector<std::byte> prose = dglz2_test::prose_bytes(30000);
+    data.insert(data.end(), prose.begin(), prose.end());
+
+    ParseOptions base = parse_options_for(Config{});
+    base.search_all_reps = false;
+    base.cost_mode = CostMode::kOn;
+    ParseOptions greedy_options = base;
+    greedy_options.parse_mode = ParseMode::kGreedy;
+    ParseOptions optimal_options = base;
+    optimal_options.parse_mode = ParseMode::kOptimal;
+
+    const std::vector<Token> greedy = parse(data, greedy_options);
+    const std::vector<Token> optimal = parse(data, optimal_options);
+    REQUIRE(optimal != greedy);
+    check_mtf_invariant(data, optimal, optimal_options);
+    expect_match(optimal, 9, 6, 9, -1);
+    expect_match(optimal, 17, 5, 1, 1);
 }
 
 TEST(optimal_parse_reaches_later_mtf_slots) {
     // Same construction as chain_match_reaches_later_mtf_slots, through the
     // optimal DP with search_all_reps=false: the chain match still lands in
-    // rep slot 2 and the later distance-1 match in slot 3.
+    // rep slot 2 and the later distance-1 match in slot 3. The prose tail
+    // makes the optimal DP strictly cheaper than the greedy priced walk.
     std::vector<std::byte> data = increasing_filler(180);
     plant(data, 0, {200, 201, 202, 203, 204});
     plant(data, 40, {200, 201, 202, 203, 204});
@@ -662,37 +677,62 @@ TEST(optimal_parse_reaches_later_mtf_slots) {
     for (std::uint32_t position = 160; position < 166; ++position) {
         data[position] = std::byte{220};
     }
+    const std::vector<std::byte> prose = dglz2_test::prose_bytes(30000);
+    data.insert(data.end(), prose.begin(), prose.end());
 
-    ParseOptions options = parse_options_for(Config{});
-    options.search_all_reps = false;
-    options.cost_mode = CostMode::kOn;
-    options.parse_mode = ParseMode::kOptimal;
-    const std::vector<Token> tokens = parse(data, options);
-    check_mtf_invariant(data, tokens, options);
-    expect_match(tokens, 40, 5, 40, -1);
-    expect_match(tokens, 70, 5, 20, -1);
-    expect_match(tokens, 110, 5, 30, -1);
-    expect_match(tokens, 150, 5, 40, 2);
-    expect_match(tokens, 161, 5, 1, 3);
+    ParseOptions base = parse_options_for(Config{});
+    base.search_all_reps = false;
+    base.cost_mode = CostMode::kOn;
+    ParseOptions greedy_options = base;
+    greedy_options.parse_mode = ParseMode::kGreedy;
+    ParseOptions optimal_options = base;
+    optimal_options.parse_mode = ParseMode::kOptimal;
+
+    const std::vector<Token> greedy = parse(data, greedy_options);
+    const std::vector<Token> optimal = parse(data, optimal_options);
+    REQUIRE(optimal != greedy);
+    check_mtf_invariant(data, optimal, optimal_options);
+    expect_match(optimal, 40, 5, 40, -1);
+    expect_match(optimal, 70, 5, 20, -1);
+    expect_match(optimal, 110, 5, 30, -1);
+    expect_match(optimal, 150, 5, 40, 2);
+    expect_match(optimal, 161, 5, 1, 3);
 }
 
 TEST(optimal_parse_rejects_a_four_byte_new_distance) {
-    // The 4-byte new-distance rule also applies to DP chain transitions: the
-    // 4-byte repeat at 20 is rejected, the 5-byte repeat at 60 is kept.
-    std::vector<std::byte> data = increasing_filler(100);
-    plant(data, 0, {0xF1, 0xF2, 0xF3, 0xF4});
-    plant(data, 20, {0xF1, 0xF2, 0xF3, 0xF4});
-    plant(data, 40, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
-    plant(data, 60, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+    // Small-alphabet pseudo-random data (16 symbols) has many short repeats
+    // and cheap distance prices, so the DP differs from the greedy walk. With
+    // the 4-byte new-distance rule applied, the optimal result never contains
+    // a length-4 new-distance token (in particular no token at 18569), while
+    // the 5-byte match at 18136 stays. Verified selectively: temporarily
+    // disabling only the rule in parse_optimal makes the DP emit a 4-byte
+    // new-distance token at 18569 (distance 1331) and changes the optimal
+    // stream from 721 to 723 tokens.
+    std::vector<std::byte> data(30000);
+    std::uint32_t state = 0x12345678u;
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        state = state * 1664525u + 1013904223u;
+        data[i] = static_cast<std::byte>(
+            static_cast<std::uint8_t>(0x41u + (state >> 24) % 16u));
+    }
 
-    for (const bool rep : {false, true}) {
-        ParseOptions options = parse_options_for(Config{});
-        options.rep = rep;
-        options.cost_mode = CostMode::kOn;
-        options.parse_mode = ParseMode::kOptimal;
-        const std::vector<Token> tokens = parse(data, options);
-        check_mtf_invariant(data, tokens, options);
-        REQUIRE(match_at(tokens, 20) == nullptr);
-        expect_match(tokens, 60, 5, 20, -1);
+    ParseOptions base = parse_options_for(Config{});
+    base.search_all_reps = false;
+    base.cost_mode = CostMode::kOn;
+    ParseOptions greedy_options = base;
+    greedy_options.parse_mode = ParseMode::kGreedy;
+    ParseOptions optimal_options = base;
+    optimal_options.parse_mode = ParseMode::kOptimal;
+
+    const std::vector<Token> greedy = parse(data, greedy_options);
+    const std::vector<Token> optimal = parse(data, optimal_options);
+    REQUIRE(optimal != greedy);
+    check_mtf_invariant(data, optimal, optimal_options);
+    REQUIRE(match_at(optimal, 18569) == nullptr);
+    expect_match(optimal, 18136, 5, 12163, -1);
+    for (const Token& token : optimal) {
+        if (token.kind == Token::Kind::kMatch && token.rep_index < 0) {
+            REQUIRE(token.length > kMinMatchEnc);
+        }
     }
 }
