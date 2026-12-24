@@ -117,7 +117,8 @@ std::vector<std::byte> xor_reference_inverse(std::span<const std::byte> data, st
 
 TEST(roundtrip_every_length_up_to_64) {
     for (std::size_t length = 0; length <= 64; ++length) {
-        const std::vector<std::byte> data = random_bytes(length, static_cast<std::uint32_t>(length * 2654435761u + 17u));
+        const std::vector<std::byte> data =
+            random_bytes(length, static_cast<std::uint32_t>(length * 2654435761u + 17u));
         for (const std::size_t width : kWidths) {
             require_all_roundtrips(data, width);
         }

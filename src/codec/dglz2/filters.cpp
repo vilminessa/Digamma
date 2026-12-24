@@ -33,8 +33,8 @@ void shuffle_forward(std::span<const std::byte> in, std::span<std::byte> out, st
         return;
     }
     const std::size_t count = in.size() / width;
-    // count == 0 means every byte is tail: the plane loop is skipped so that
-    // in.data() + plane is never formed on an empty input.
+    // count == 0 means in.size() < width: every byte is tail, so the plane
+    // loop is skipped and in.data() + plane is never formed.
     if (count != 0) {
         for (std::size_t plane = 0; plane < width; ++plane) {
             std::byte* const dst = out.data() + plane * count;
@@ -107,13 +107,15 @@ void delta_shuffle_forward(std::span<const std::byte> in, std::span<std::byte> o
         return;
     }
     const std::size_t count = in.size() / width;
-    for (std::size_t plane = 0; plane < width; ++plane) {
-        std::byte* const dst = out.data() + plane * count;
-        Byte previous = 0;  // the byte before the first element is zero
-        for (std::size_t element = 0; element < count; ++element) {
-            const Byte current = to_byte(in[element * width + plane]);
-            dst[element] = from_byte(static_cast<Byte>(current - previous));
-            previous = current;
+    if (count != 0) {
+        for (std::size_t plane = 0; plane < width; ++plane) {
+            std::byte* const dst = out.data() + plane * count;
+            Byte previous = 0;  // the byte before the first element is zero
+            for (std::size_t element = 0; element < count; ++element) {
+                const Byte current = to_byte(in[element * width + plane]);
+                dst[element] = from_byte(static_cast<Byte>(current - previous));
+                previous = current;
+            }
         }
     }
     for (std::size_t index = count * width; index < in.size(); ++index) {
@@ -128,12 +130,14 @@ void delta_shuffle_inverse(std::span<const std::byte> in, std::span<std::byte> o
         return;
     }
     const std::size_t count = in.size() / width;
-    for (std::size_t plane = 0; plane < width; ++plane) {
-        const std::byte* const src = in.data() + plane * count;
-        Byte accumulator = 0;
-        for (std::size_t element = 0; element < count; ++element) {
-            accumulator = static_cast<Byte>(accumulator + to_byte(src[element]));
-            out[element * width + plane] = from_byte(accumulator);
+    if (count != 0) {
+        for (std::size_t plane = 0; plane < width; ++plane) {
+            const std::byte* const src = in.data() + plane * count;
+            Byte accumulator = 0;
+            for (std::size_t element = 0; element < count; ++element) {
+                accumulator = static_cast<Byte>(accumulator + to_byte(src[element]));
+                out[element * width + plane] = from_byte(accumulator);
+            }
         }
     }
     for (std::size_t index = count * width; index < in.size(); ++index) {
@@ -148,13 +152,15 @@ void xor_shuffle_forward(std::span<const std::byte> in, std::span<std::byte> out
         return;
     }
     const std::size_t count = in.size() / width;
-    for (std::size_t plane = 0; plane < width; ++plane) {
-        std::byte* const dst = out.data() + plane * count;
-        Byte previous = 0;
-        for (std::size_t element = 0; element < count; ++element) {
-            const Byte current = to_byte(in[element * width + plane]);
-            dst[element] = from_byte(static_cast<Byte>(current ^ previous));
-            previous = current;
+    if (count != 0) {
+        for (std::size_t plane = 0; plane < width; ++plane) {
+            std::byte* const dst = out.data() + plane * count;
+            Byte previous = 0;
+            for (std::size_t element = 0; element < count; ++element) {
+                const Byte current = to_byte(in[element * width + plane]);
+                dst[element] = from_byte(static_cast<Byte>(current ^ previous));
+                previous = current;
+            }
         }
     }
     for (std::size_t index = count * width; index < in.size(); ++index) {
@@ -169,12 +175,14 @@ void xor_shuffle_inverse(std::span<const std::byte> in, std::span<std::byte> out
         return;
     }
     const std::size_t count = in.size() / width;
-    for (std::size_t plane = 0; plane < width; ++plane) {
-        const std::byte* const src = in.data() + plane * count;
-        Byte accumulator = 0;
-        for (std::size_t element = 0; element < count; ++element) {
-            accumulator ^= to_byte(src[element]);
-            out[element * width + plane] = from_byte(accumulator);
+    if (count != 0) {
+        for (std::size_t plane = 0; plane < width; ++plane) {
+            const std::byte* const src = in.data() + plane * count;
+            Byte accumulator = 0;
+            for (std::size_t element = 0; element < count; ++element) {
+                accumulator ^= to_byte(src[element]);
+                out[element * width + plane] = from_byte(accumulator);
+            }
         }
     }
     for (std::size_t index = count * width; index < in.size(); ++index) {
