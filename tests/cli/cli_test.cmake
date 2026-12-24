@@ -186,10 +186,20 @@ elseif(CASE STREQUAL "codec_selection")
     string(REPEAT "0123456789abcdef" 4096 payload)
     file(WRITE "${work}/data.txt" "${payload}")
 
-    # Default: DGLZ v1, unchanged behaviour.
+    # Default: DGLZ2 (0x11).
     run_dgm(0 a default.v6 data.txt)
-    run_dgm(0 i default.v6)
-    expect_contains("${last_out}" "codec dglz (id 0x10")
+    run_dgm(0 i --json default.v6)
+    string(JSON default_id GET "${last_out}" codecs 0 id)
+    if(NOT default_id EQUAL 17)
+        fail("expected the default DGLZ2 codec (0x11) in the TOC, got id ${default_id}")
+    endif()
+    string(JSON default_version GET "${last_out}" codecs 0 version)
+    if(NOT default_version EQUAL 3)
+        fail("expected DGLZ2 params v3 by default, got version ${default_version}")
+    endif()
+    run_dgm(0 t default.v6)
+    run_dgm(0 x default.v6 -o out-default -y)
+    expect_content("${work}/out-default/data.txt" "${payload}")
 
     # STORE: no codec table entry (STORE is implicit) and no compression.
     run_dgm(0 a store.v6 data.txt --codec=store)

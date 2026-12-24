@@ -696,7 +696,7 @@ TEST(run_cli_info_shows_codecs) {
 
     const RunResult info = run({"dgm", "i", archive.c_str()});
     REQUIRE_EQ(info.code, ExitCode::kOk);
-    REQUIRE(contains(info.out, "codec dglz (id 0x10, params 24 B)"));
+    REQUIRE(contains(info.out, "codec dglz2 (id 0x11, params 24 B)"));
 }
 
 TEST(run_cli_add_codec_selection) {
@@ -727,11 +727,19 @@ TEST(run_cli_add_codec_selection) {
                ExitCode::kOk);
     REQUIRE_EQ(read_file(temp.path() / "out" / "data.txt"), data);
 
-    // No --codec keeps the DGLZ v1 default.
+    // Explicit DGLZ v1 stays available.
+    const std::string dglz_archive = temp.utf8() + "/dglz.v6";
+    REQUIRE_EQ(run({"dgm", "a", "--codec=dglz", dglz_archive.c_str(), file.c_str()}).code,
+               ExitCode::kOk);
+    const RunResult dglz_info = run({"dgm", "i", dglz_archive.c_str()});
+    REQUIRE_EQ(dglz_info.code, ExitCode::kOk);
+    REQUIRE(contains(dglz_info.out, "codec dglz (id 0x10, params 24 B)"));
+
+    // No --codec keeps the DGLZ2 default.
     const std::string default_archive = temp.utf8() + "/default.v6";
     REQUIRE_EQ(run({"dgm", "a", default_archive.c_str(), file.c_str()}).code, ExitCode::kOk);
     const RunResult default_info = run({"dgm", "i", default_archive.c_str()});
-    REQUIRE(contains(default_info.out, "codec dglz (id 0x10"));
+    REQUIRE(contains(default_info.out, "codec dglz2 (id 0x11"));
 }
 
 TEST(run_cli_unknown_codec) {

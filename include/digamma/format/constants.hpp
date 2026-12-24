@@ -144,6 +144,7 @@ inline constexpr uint64_t kTocfRequiredUnknownMask = 0xFFFF'FFC0ull;
 
 inline constexpr uint16_t kCodecStore = 0x00;
 inline constexpr uint16_t kCodecDglz = 0x10;
+inline constexpr uint16_t kCodecDglz2 = 0x11;
 // The container field is u16, but only 0x00..0xFF are assigned. Ids above 0xFF
 // are reserved until the codec API widens.
 inline constexpr uint16_t kCodecMaxAssigned = 0xFF;

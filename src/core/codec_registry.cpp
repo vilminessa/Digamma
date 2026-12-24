@@ -163,7 +163,7 @@ constexpr std::array<CodecEntry, 3> kCodecs{{
                nullptr, nullptr},
     CodecEntry{format::kCodecDglz, "dglz", &dglz_decompress, &dglz_validate_params, false,
                &dglz_compress, &dglz_encode_params},
-    CodecEntry{codec::dglz2::kCodecDglz2, "dglz2", &dglz2_decompress, &dglz2_validate_params,
+    CodecEntry{format::kCodecDglz2, "dglz2", &dglz2_decompress, &dglz2_validate_params,
                true, &dglz2_compress, &dglz2_encode_params},
 }};
 

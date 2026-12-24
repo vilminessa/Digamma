@@ -95,6 +95,9 @@ bitwise max mode under a separate id.
 0. Baseline first: the R11 benchmark on the Chorolith corpus (zstd-3 baseline,
    16 KiB-2 MiB blocks), registration of the media wrapper `0x12` in the
    container, and DGLZ2 as the write default once the gates pass.
+   - DGLZ2 as the write default: **done** (2026-12-24) — the ratio gate passed
+     (no corpus worse than DGLZ v1 `max`), so `0x11` is the default write
+     codec and DGLZ v1 `0x10` stays available with `--codec=dglz`.
 1. Ratio quick wins: the encoder-only items of track 1 (sparse tables
    landed with params v3 and are on by default).
 2. Speed: the parallel block pipeline; then the GPU LIT, M4b and decision

@@ -21,13 +21,14 @@ inline constexpr std::uint32_t default_block_size = 4u << 20;
 // Default alignment of block starts: 4 KiB, the .v6 default.
 inline constexpr std::uint32_t default_block_alignment = 4096;
 
-// How block payloads are compressed. DGLZ is always compared with the
-// uncompressed size: a block that would not get strictly smaller is stored.
+// How block payloads are compressed. The compressed payload is always compared
+// with the uncompressed size: a block that would not get strictly smaller is
+// stored.
 enum class Compression : std::uint8_t {
-    kStore,  // STORE only: DGLZ is never invoked
-    kAuto,   // try DGLZ "fast", keep it only when strictly smaller (default)
-    kFast,   // try DGLZ "fast", fall back to STORE when not smaller
-    kMax,    // try DGLZ "max", fall back to STORE when not smaller
+    kStore,  // STORE only: the block codec is never invoked
+    kAuto,   // try the codec "fast", keep it only when strictly smaller (default)
+    kFast,   // try the codec "fast", fall back to STORE when not smaller
+    kMax,    // try the codec "max", fall back to STORE when not smaller
 };
 
 struct AddOptions {
@@ -41,7 +42,7 @@ struct AddOptions {
     std::uint32_t block_alignment = default_block_alignment;
     Compression compression = Compression::kAuto;
     // Codec id for block payloads: 0x00 STORE, 0x10 DGLZ, 0x11 DGLZ2. Empty
-    // keeps the default (DGLZ v1). STORE never compresses, whatever the
+    // keeps the default (DGLZ2, 0x11). STORE never compresses, whatever the
     // compression policy says; another id must be registered in this build
     // with a compressor (create_archive rejects it with kUnsupportedEntry
     // otherwise). The codec table of the TOC describes every codec actually

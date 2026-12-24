@@ -448,9 +448,9 @@ private:
         done.uncompressed_size = static_cast<std::uint32_t>(job.raw.size());
         done.checksum = util::crc32c(job.raw);
 
-        // Empty keeps the historical default (DGLZ v1). STORE never invokes a
-        // compressor, whatever the compression policy says.
-        const std::uint16_t requested_codec = options_.codec.value_or(format::kCodecDglz);
+        // Empty keeps the default (DGLZ2). STORE never invokes a compressor,
+        // whatever the compression policy says.
+        const std::uint16_t requested_codec = options_.codec.value_or(format::kCodecDglz2);
         if (options_.compression == Compression::kStore ||
             requested_codec == format::kCodecStore) {
             done.payload = std::move(job.raw);
@@ -795,7 +795,7 @@ Result<void> create_archive(const std::filesystem::path& archive,
     // preset the compression policy asks for.
     const bool store_blocks =
         options.compression == Compression::kStore ||
-        options.codec.value_or(format::kCodecDglz) == format::kCodecStore;
+        options.codec.value_or(format::kCodecDglz2) == format::kCodecStore;
     meta.compression_mode = text_bytes(store_blocks ? "store"
                                                     : options.compression == Compression::kMax
                                                           ? "max"

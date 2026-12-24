@@ -114,8 +114,8 @@ argv (UTF-16 on Windows)
        fs::walk            enumerate items
        detail::stat_path    type, size, mtime, attributes
        fs::file_io         read file contents into the solid block buffer
-       codec registry      compress each full block (default codec DGLZ 0x10:
-                           lz parse -> rans encode)
+       codec registry      compress each full block (default codec DGLZ2 0x11:
+                           dglz2 parse -> rans encode)
        format::encode_block_header  frame the block (BLK header)
        format::BufferWriter         assemble the TOC / BLKX / META payloads
        format::Toc/BLKX             build the entry forest and the block index
@@ -181,7 +181,8 @@ with a one-block cache and verified as they are extracted.
    `--no-cpu-fallback` control the fallback, and `src/core/archive_extract.cpp`
    passes the backends to the codec registry through `CodecContext`.
    NVML/power limits are still not implemented; the writer's compress path is
-   not GPU-accelerated, and DGLZ v1 remains the default codec. The CPU build is
+   not GPU-accelerated, and DGLZ2 (`0x11`) is the default write codec (DGLZ v1
+   `0x10` remains available as an explicit choice). The CPU build is
    complete without CUDA.
 
 ## Platform notes

@@ -66,7 +66,7 @@ Canonical long names are used in JSON documents and progress events.
 treats `help` as an item name.
 
 `dgm i <archive>` prints the TOC codec table with hexadecimal codec ids and
-the parameter size, for example `codec dglz (id 0x10, params 24 B)`.
+the parameter size, for example `codec dglz2 (id 0x11, params 24 B)`.
 
 ---
 
@@ -96,7 +96,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
 | `--max-decode-memory=SIZE` | `--max-decode-memory=SIZE`, `-max-decode-memory=SIZE` | cap the estimated peak memory of decoding a block; K/M/G binary suffix, no suffix = MiB (§4.5) |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
-| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
+| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | `a`: block codec `store`, `dglz` or `dglz2` (default `dglz2`) (§4.4) |
 | `--block-alignment=SIZE` | `--block-alignment=SIZE`, `-block-alignment=SIZE` | `a`: alignment of block starts, `512`, `4096` (default) or `65536` bytes; K/M suffix accepted (§4.6) |
 | `--block-size=SIZE` | `--block-size=SIZE`, `-block-size=SIZE` | `a`: target size of one solid block, `256K`..`256M` bytes and a multiple of 4096 (default `4M` = 4 MiB); K/M/G suffix accepted, no suffix = bytes (§4.7) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
@@ -190,10 +190,13 @@ resolve.
 
 | `NAME` | Id | Meaning |
 |--------|----|---------|
-| absent | `0x10` | DGLZ v1 (default; behaviour unchanged) |
+| absent | `0x11` | DGLZ2 (default; parameter block version 3) |
 | `store` | `0x00` | store blocks uncompressed |
 | `dglz` | `0x10` | DGLZ v1 |
 | `dglz2` | `0x11` | DGLZ2 |
+
+Without `--codec` the writer uses DGLZ2 (`0x11`) with parameter block version 3
+(sparse tables). `--codec=dglz` selects DGLZ v1 (`0x10`) explicitly.
 
 `--codec=store` (like `-mx=0`) never compresses: every block is STORE and the
 TOC codec table stays empty, because STORE is implicit. With any other codec a
