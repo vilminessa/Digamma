@@ -217,8 +217,9 @@ DIGAMMA_PRICE_FN void price_candidate(Candidate& candidate, const Model& prices,
 }
 
 // The CPU's length rule: longer wins; on equal length a REP match beats a
-// chain match, rep0 is worth one byte against a chain match, and a REP
-// candidate never replaces another REP (the earlier index stays).
+// chain match, a lower REP index beats a higher one (rep0..rep3, with a new
+// distance after all of them), and rep0 is worth one byte against a chain
+// match.
 DIGAMMA_PRICE_FN bool better_by_length(const Candidate& candidate,
                                        const Candidate& current) {
     if (candidate.length != current.length) {
@@ -228,7 +229,10 @@ DIGAMMA_PRICE_FN bool better_by_length(const Candidate& candidate,
         }
         return candidate.length > current.length;
     }
-    return candidate.rep_index >= 0 && current.rep_index < 0;
+    const auto rank = [](int rep_index) {
+        return rep_index >= 0 ? static_cast<std::uint32_t>(rep_index) : 4u;
+    };
+    return rank(candidate.rep_index) < rank(current.rep_index);
 }
 
 // Deterministic price order: more gain first, then the longer match, then the

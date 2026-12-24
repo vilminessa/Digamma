@@ -175,11 +175,13 @@ std::optional<Candidate> best_at(const MatchFinder& finder, const RepState& reps
         if (duplicate) {
             continue;
         }
-        // Allow the comparison to reach the current best: a rep of equal
-        // length wins, and rep0 may give up one byte. With prices every
-        // candidate of the same length is worth measuring.
+        // Allow every rep candidate to reach the current best: an equal-length
+        // rep with a lower REP index wins, and rep0 may give up one byte. The
+        // chain search may already have classified `best` as a REP match in
+        // the non-priced path, so the comparison floor is lowered whenever a
+        // best exists, not only for a chain candidate.
         std::uint32_t best_length = best ? best->length : 0;
-        if (best_length > 0 && (prices != nullptr || best->rep_index < 0)) {
+        if (best_length > 0) {
             best_length -= 1;
         }
         const std::uint32_t length =

@@ -589,3 +589,110 @@ TEST(chain_match_skips_later_mtf_duplicates) {
     expect_match(tokens, 75, 5, 5, -1);
     expect_match(tokens, 101, 5, 1, 1);
 }
+
+TEST(chain_match_classified_as_rep2_yields_to_an_equal_length_rep0) {
+    // Setup on unique filler:
+    //   0/10, 20/35, 40/70: 5-byte patterns at distances 10, 15 and 30 leave
+    //   the MTF state {30, 15, 10, 1}: distance 10 is rep2, distance 30 is
+    //   rep0.
+    //   120, 140, 150: a 4-byte pattern S. At 140 the copy at 120 is at
+    //   distance 20 (not in rep) and is rejected by the 4-byte rule, so the
+    //   state stays unchanged. At 150 the chain finds S at 140 (distance 10,
+    //   rep2) and rep0 holds the equal-length S at 120 (distance 30). The
+    //   parser must measure rep0 and prefer it by its lower REP rank.
+    std::vector<std::byte> data = increasing_filler(200);
+    plant(data, 0, {0xC1, 0xC2, 0xC3, 0xC4, 0xC5});
+    plant(data, 10, {0xC1, 0xC2, 0xC3, 0xC4, 0xC5});  // insert 10
+    plant(data, 20, {0xD1, 0xD2, 0xD3, 0xD4, 0xD5});
+    plant(data, 35, {0xD1, 0xD2, 0xD3, 0xD4, 0xD5});  // insert 15
+    plant(data, 40, {0xE1, 0xE2, 0xE3, 0xE4, 0xE5});
+    plant(data, 70, {0xE1, 0xE2, 0xE3, 0xE4, 0xE5});  // insert 30
+    plant(data, 120, {0xFA, 0xFB, 0xFC, 0xFD});
+    plant(data, 140, {0xFA, 0xFB, 0xFC, 0xFD});
+    plant(data, 150, {0xFA, 0xFB, 0xFC, 0xFD});
+
+    ParseOptions options = parse_options_for(Config{});
+    const std::vector<Token> tokens = parse(data, options);
+    check_mtf_invariant(data, tokens, options);
+    expect_match(tokens, 10, 5, 10, -1);
+    expect_match(tokens, 35, 5, 15, -1);
+    expect_match(tokens, 70, 5, 30, -1);
+    expect_match(tokens, 150, 4, 30, 0);
+}
+
+TEST(optimal_parse_mtf_invariant_corpora) {
+    // The optimal DP shares best_at's REP and short-match rules: replay every
+    // corpus with the DP enabled and check the canonical MTF invariants.
+    for (const Corpus& corpus : parse_corpora()) {
+        ParseOptions options = max_options();
+        options.cost_mode = CostMode::kOn;
+        options.parse_mode = ParseMode::kOptimal;
+        const std::vector<Token> tokens = parse(corpus.data, options);
+        check_mtf_invariant(corpus.data, tokens, options);
+    }
+}
+
+TEST(optimal_parse_classifies_a_chain_match_as_rep) {
+    // Same input as the fast/max chain_match test, but through the optimal DP
+    // with search_all_reps=false: the chain match at distance 1 (rep1) must
+    // still be emitted as REP with its canonical slot.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("ABCDEFGHIABCDEFJXXXXXXK");
+    ParseOptions options = parse_options_for(Config{});
+    options.search_all_reps = false;
+    options.cost_mode = CostMode::kOn;
+    options.parse_mode = ParseMode::kOptimal;
+    const std::vector<Token> tokens = parse(data, options);
+    check_mtf_invariant(data, tokens, options);
+    expect_match(tokens, 9, 6, 9, -1);
+    expect_match(tokens, 17, 5, 1, 1);
+}
+
+TEST(optimal_parse_reaches_later_mtf_slots) {
+    // Same construction as chain_match_reaches_later_mtf_slots, through the
+    // optimal DP with search_all_reps=false: the chain match still lands in
+    // rep slot 2 and the later distance-1 match in slot 3.
+    std::vector<std::byte> data = increasing_filler(180);
+    plant(data, 0, {200, 201, 202, 203, 204});
+    plant(data, 40, {200, 201, 202, 203, 204});
+    plant(data, 50, {205, 206, 207, 208, 209});
+    plant(data, 70, {205, 206, 207, 208, 209});
+    plant(data, 80, {210, 211, 212, 213, 214});
+    plant(data, 110, {210, 211, 212, 213, 214});
+    plant(data, 150, {210, 211, 212, 213, 214});
+    for (std::uint32_t position = 160; position < 166; ++position) {
+        data[position] = std::byte{220};
+    }
+
+    ParseOptions options = parse_options_for(Config{});
+    options.search_all_reps = false;
+    options.cost_mode = CostMode::kOn;
+    options.parse_mode = ParseMode::kOptimal;
+    const std::vector<Token> tokens = parse(data, options);
+    check_mtf_invariant(data, tokens, options);
+    expect_match(tokens, 40, 5, 40, -1);
+    expect_match(tokens, 70, 5, 20, -1);
+    expect_match(tokens, 110, 5, 30, -1);
+    expect_match(tokens, 150, 5, 40, 2);
+    expect_match(tokens, 161, 5, 1, 3);
+}
+
+TEST(optimal_parse_rejects_a_four_byte_new_distance) {
+    // The 4-byte new-distance rule also applies to DP chain transitions: the
+    // 4-byte repeat at 20 is rejected, the 5-byte repeat at 60 is kept.
+    std::vector<std::byte> data = increasing_filler(100);
+    plant(data, 0, {0xF1, 0xF2, 0xF3, 0xF4});
+    plant(data, 20, {0xF1, 0xF2, 0xF3, 0xF4});
+    plant(data, 40, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+    plant(data, 60, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+
+    for (const bool rep : {false, true}) {
+        ParseOptions options = parse_options_for(Config{});
+        options.rep = rep;
+        options.cost_mode = CostMode::kOn;
+        options.parse_mode = ParseMode::kOptimal;
+        const std::vector<Token> tokens = parse(data, options);
+        check_mtf_invariant(data, tokens, options);
+        REQUIRE(match_at(tokens, 20) == nullptr);
+        expect_match(tokens, 60, 5, 20, -1);
+    }
+}
