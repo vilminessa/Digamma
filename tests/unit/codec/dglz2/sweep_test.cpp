@@ -5,7 +5,8 @@
 // timing. The [sweep] prefix is deliberately not [ratio]: bench/perf_gate.py
 // parses [ratio] lines and must not see these numbers.
 //
-// The sweep is slow (dozens of full encode/decode pairs), so it runs only when
+// The sweep is slow (144 segment/lanes configurations, a 245-row match-finder
+// grid and a 16-corpus fast/max/optimal preset trial), so it runs only when
 // DIGAMMA_SWEEP=1; the normal ctest run returns immediately.
 //
 // Corpora: a representative subset of the ratio_test report set instead of
@@ -25,6 +26,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -92,10 +94,10 @@ namespace digamma::codec::dglz2 {
 namespace digamma::codec::dglz2 {
 namespace {
 
-// Exact payload size for a token sequence, mirroring encode_phases_once in
+// Exact payload for a token sequence, mirroring encode_phases_once in
 // ratio_test.cpp (adaptive off, requested features forced).
-std::size_t packed_payload_size(std::span<const std::byte> data, const Config& config,
-                                 const std::vector<Token>& tokens) {
+std::vector<std::byte> packed_payload(std::span<const std::byte> data, const Config& config,
+                                       const std::vector<Token>& tokens) {
     BlockHeader base;
     base.version = kFormatVersion;
     base.flags = kHdrFlagWindowBlock;
@@ -116,7 +118,7 @@ std::size_t packed_payload_size(std::span<const std::byte> data, const Config& c
     PackScratch scratch;
     REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits,
                           config.lanes, config.sparse_tables, nullptr, scratch, packed)));
-    return packed.size();
+    return packed;
 }
 
 }  // namespace
@@ -230,7 +232,7 @@ std::vector<Corpus> match_finder_corpora() {
 
 struct MatchFinderSweepRow {
     MatchFinderPoint point;
-    std::size_t payload = 0;
+    std::vector<std::byte> payload;
     double parse_ms = 0;
 };
 
@@ -248,9 +250,58 @@ MatchFinderSweepRow measure_match_finder_point(const Corpus& corpus, const Confi
         const double elapsed = std::chrono::duration<double, std::milli>(stop - start).count();
         best = elapsed < best ? elapsed : best;
     }
-    const std::size_t payload =
-        digamma::codec::dglz2::packed_payload_size(corpus.data, config, tokens);
-    return MatchFinderSweepRow{point, payload, best};
+    std::vector<std::byte> payload =
+        digamma::codec::dglz2::packed_payload(corpus.data, config, tokens);
+    return MatchFinderSweepRow{point, std::move(payload), best};
+}
+
+Config match_finder_config(bool use_max) {
+    Config config;
+    config.max = use_max;
+    config.lanes = digamma::codec::rans::kDefaultLanes;
+    config.segment_shift = 0;
+    config.max_window = digamma::codec::lz::kMaxWindow;
+    config.max_block_size = digamma::codec::dglz2::kMaxBlockSize;
+    config.rep = true;
+    config.lit_ctx_bits = kV2MaxLitCtxBits;
+    config.adaptive = false;
+    config.parse_mode = digamma::codec::dglz2::ParseMode::kAuto;
+    config.optimal_window = 4096;
+    config.sparse_tables = true;
+    return config;
+}
+
+// The same 16 corpora the ratio report covers: corpora() plus the large
+// 256 KiB..4 MiB entries.
+std::vector<Corpus> preset_trial_corpora() {
+    std::vector<Corpus> report = dglz2_test::corpora();
+    report.push_back({"text_256k", dglz2_test::text_bytes(256 * 1024)});
+    report.push_back({"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)});
+    report.push_back({"prose_256k", dglz2_test::prose_bytes(256 * 1024)});
+    report.push_back({"prose_1m", dglz2_test::prose_bytes(1u << 20)});
+    report.push_back({"prose_4m", dglz2_test::prose_bytes(4u << 20)});
+    report.push_back({"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)});
+    report.push_back({"mixed_1m", dglz2_test::repeat_to(dglz2_test::mixed_bytes(), 1u << 20)});
+    return report;
+}
+
+struct TimedPayload {
+    std::vector<std::byte> bytes;
+    double ms = 0;
+};
+
+TimedPayload compress_best_of(const std::vector<std::byte>& data, const Config& config, int rounds) {
+    TimedPayload result;
+    double best = 1e18;
+    for (int round = 0; round < rounds; ++round) {
+        const auto start = std::chrono::steady_clock::now();
+        result.bytes = compress_ok(data, config);
+        const auto stop = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double, std::milli>(stop - start).count();
+        best = elapsed < best ? elapsed : best;
+    }
+    result.ms = best;
+    return result;
 }
 
 }  // namespace
@@ -298,10 +349,15 @@ TEST(match_finder_sweep_report) {
         return;
     }
     constexpr int kParseRounds = 5;
+    const Config feature_config = match_finder_config(false);
     std::cout << "\n[sweep] DGLZ2 match-finder parameter sweep (DIGAMMA_SWEEP=1), best of "
               << kParseRounds << " parses\n";
-    std::cout << "[sweep] features forced: adaptive=0 rep=1 lit_ctx=3 "
-                 "segment_shift=0 lanes=8 sparse=1\n";
+    std::cout << "[sweep] features forced: adaptive=" << (feature_config.adaptive ? 1 : 0)
+              << " rep=" << (feature_config.rep ? 1 : 0)
+              << " lit_ctx=" << static_cast<int>(feature_config.lit_ctx_bits)
+              << " segment_shift=" << static_cast<int>(feature_config.segment_shift)
+              << " lanes=" << feature_config.lanes
+              << " sparse=" << (feature_config.sparse_tables ? 1 : 0) << '\n';
     std::cout << "[sweep] " << std::left << std::setw(12) << "corpus" << std::setw(7) << "preset"
               << std::right << std::setw(7) << "chain" << std::setw(6) << "nice"
               << std::setw(6) << "lazy" << std::setw(11) << "payload"
@@ -309,11 +365,7 @@ TEST(match_finder_sweep_report) {
 
     for (const Corpus& corpus : match_finder_corpora()) {
         for (const bool use_max : {false, true}) {
-            Config config;
-            config.max = use_max;
-            config.adaptive = false;  // isolate the match-finder parameters
-            config.rep = true;
-            config.lit_ctx_bits = kV2MaxLitCtxBits;
+            const Config config = match_finder_config(use_max);
             const ParseOptions base_options = parse_options_for(config);
             const MatchFinderParams base = use_max ? kMaxParams : kFastParams;
             const std::vector<MatchFinderPoint> points = match_finder_points(base);
@@ -331,8 +383,8 @@ TEST(match_finder_sweep_report) {
                     return same_point(row.point, base_point);
                 });
             REQUIRE(base_it != rows.end());
-            const std::size_t base_payload = base_it->payload;
-            REQUIRE_EQ(base_payload, compress_ok(corpus.data, config).size());
+            const std::size_t base_payload = base_it->payload.size();
+            REQUIRE(base_it->payload == compress_ok(corpus.data, config));
 
             const MatchFinderSweepRow* best = &*base_it;
             for (const MatchFinderSweepRow& row : rows) {
@@ -340,17 +392,18 @@ TEST(match_finder_sweep_report) {
                                          ? 0.0
                                          : 100.0 *
                                                (static_cast<double>(base_payload) -
-                                                static_cast<double>(row.payload)) /
+                                                static_cast<double>(row.payload.size())) /
                                                static_cast<double>(base_payload);
                 std::cout << "[sweep] " << std::left << std::setw(12) << corpus.name
                           << std::setw(7) << (use_max ? "max" : "fast") << std::right
                           << std::setw(7) << row.point.max_chain << std::setw(6)
                           << row.point.nice_len << std::setw(6) << row.point.lazy
-                          << std::setw(11) << row.payload << std::setw(11) << std::fixed
+                          << std::setw(11) << row.payload.size() << std::setw(11) << std::fixed
                           << std::setprecision(3) << row.parse_ms << std::setw(8)
                           << std::setprecision(2) << gain << "%\n";
-                if (row.payload < best->payload ||
-                    (row.payload == best->payload && row.parse_ms < best->parse_ms)) {
+                if (row.payload.size() < best->payload.size() ||
+                    (row.payload.size() == best->payload.size() &&
+                     row.parse_ms < best->parse_ms)) {
                     best = &row;
                 }
             }
@@ -358,15 +411,96 @@ TEST(match_finder_sweep_report) {
                 base_payload == 0
                     ? 0.0
                     : 100.0 * (static_cast<double>(base_payload) -
-                               static_cast<double>(best->payload)) /
+                               static_cast<double>(best->payload.size())) /
                           static_cast<double>(base_payload);
             std::cout << "[sweep]   best " << std::left << std::setw(12) << corpus.name
                       << std::setw(5) << (use_max ? "max" : "fast") << std::right
                       << " chain=" << best->point.max_chain << " nice=" << best->point.nice_len
-                      << " lazy=" << best->point.lazy << " payload=" << best->payload
+                      << " lazy=" << best->point.lazy << " payload=" << best->payload.size()
                       << " parse_ms=" << std::fixed << std::setprecision(3) << best->parse_ms
                       << " gain=" << std::setprecision(2) << best_gain << "%"
                       << " base_parse_ms=" << std::setprecision(3) << base_it->parse_ms << '\n';
         }
     }
+}
+
+TEST(preset_trial_sweep_report) {
+    if (!sweep_enabled()) {
+        return;
+    }
+    constexpr int kCompressRounds = 3;
+    constexpr double kAggregateThreshold = 0.3;
+    const Config fast_config;
+    Config max_config;
+    max_config.max = true;
+    Config optimal_config;
+    optimal_config.max = true;
+    optimal_config.parse_mode = digamma::codec::dglz2::ParseMode::kOptimal;
+
+    std::cout << "\n[sweep] DGLZ2 fast-vs-max preset trial (DIGAMMA_SWEEP=1), best of "
+              << kCompressRounds << " compresses\n";
+    std::cout << "[sweep] fast: Config{} (adaptive=" << (fast_config.adaptive ? 1 : 0)
+              << " max=" << (fast_config.max ? 1 : 0)
+              << "); max: max=" << (max_config.max ? 1 : 0)
+              << " adaptive=" << (max_config.adaptive ? 1 : 0)
+              << "); optimal: max=" << (optimal_config.max ? 1 : 0)
+              << " parse_mode=Optimal\n";
+    std::cout << "[sweep] " << std::left << std::setw(12) << "corpus"
+              << std::right << std::setw(10) << "fast" << std::setw(10) << "max"
+              << std::setw(10) << "optimal" << std::setw(10) << "min_gain%"
+              << std::setw(10) << "fast_ms" << std::setw(10) << "max_ms\n";
+
+    std::size_t total_fast = 0;
+    std::size_t total_min = 0;
+    int fast_wins = 0;
+    int max_wins = 0;
+    int optimal_wins = 0;
+    for (const Corpus& corpus : preset_trial_corpora()) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        const TimedPayload fast = compress_best_of(corpus.data, fast_config, kCompressRounds);
+        const TimedPayload max = compress_best_of(corpus.data, max_config, kCompressRounds);
+        const std::vector<std::byte> optimal = compress_ok(corpus.data, optimal_config);
+
+        REQUIRE(decompress_ok(fast.bytes, size, params_of(fast_config)) == corpus.data);
+        REQUIRE(decompress_ok(max.bytes, size, params_of(max_config)) == corpus.data);
+        REQUIRE(decompress_ok(optimal, size, params_of(optimal_config)) == corpus.data);
+
+        const std::size_t fast_bytes = fast.bytes.size();
+        const std::size_t max_bytes = max.bytes.size();
+        const std::size_t optimal_bytes = optimal.size();
+        const std::size_t minimum = std::min({fast_bytes, max_bytes, optimal_bytes});
+        const double gain =
+            fast_bytes == 0
+                ? 0.0
+                : 100.0 * static_cast<double>(fast_bytes - minimum) /
+                      static_cast<double>(fast_bytes);
+        total_fast += fast_bytes;
+        total_min += minimum;
+        if (fast_bytes <= max_bytes && fast_bytes <= optimal_bytes) {
+            ++fast_wins;
+        } else if (max_bytes <= optimal_bytes) {
+            ++max_wins;
+        } else {
+            ++optimal_wins;
+        }
+        std::cout << "[sweep] " << std::left << std::setw(12) << corpus.name << std::right
+                  << std::setw(10) << fast_bytes << std::setw(10) << max_bytes
+                  << std::setw(10) << optimal_bytes << std::setw(10) << std::fixed
+                  << std::setprecision(2) << gain << "%" << std::setw(10)
+                  << std::setprecision(3) << fast.ms << std::setw(10) << max.ms << '\n';
+    }
+    const double aggregate_gain =
+        total_fast == 0
+            ? 0.0
+            : 100.0 * static_cast<double>(total_fast - total_min) /
+                  static_cast<double>(total_fast);
+    std::cout << "[sweep] preset trial aggregate: fast=" << total_fast
+              << " B min=" << total_min << " B gain=" << std::fixed << std::setprecision(2)
+              << aggregate_gain << "%\n";
+    std::cout << "[sweep] preset trial verdict: pays_off="
+              << (aggregate_gain >= kAggregateThreshold ? "YES" : "NO")
+              << " aggregate_threshold=" << std::setprecision(1) << kAggregateThreshold << "%"
+              << " no_corpus_worse_than_fast=YES (min includes fast)"
+              << " min_winners fast=" << fast_wins << " max=" << max_wins
+              << " optimal=" << optimal_wins << '\n';
 }
