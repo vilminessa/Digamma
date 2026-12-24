@@ -652,8 +652,12 @@ TEST(params_are_validated) {
     std::vector<std::byte> encoded;
     REQUIRE_EQ(digamma::codec::media::encode_params(params_of(Config{}), encoded), Status::kOk);
     REQUIRE_EQ(encoded.size(), digamma::codec::media::kCodecParamsSize);
-    encoded[0] = std::byte{3};
+    encoded[0] = std::byte{2};  // the default dense block
     digamma::codec::media::Params parsed;
+    REQUIRE_EQ(digamma::codec::media::decode_params(encoded, parsed), Status::kOk);
+    encoded[0] = std::byte{3};  // sparse tables
+    REQUIRE_EQ(digamma::codec::media::decode_params(encoded, parsed), Status::kOk);
+    encoded[0] = std::byte{4};  // a later version
     REQUIRE_EQ(digamma::codec::media::decode_params(encoded, parsed), Status::kUnsupported);
     REQUIRE_EQ(digamma::codec::media::decode_params(std::span<const std::byte>(encoded).first(23), parsed),
                Status::kTruncated);

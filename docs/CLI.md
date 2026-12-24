@@ -84,7 +84,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `-mx=N` | `-mx=N`, `-mxN` | compression level 0..9 (§4.2) |
 | `-x PAT` | `-x PAT`, `-x!PAT`, `-x=PAT`, `--exclude PAT`, `--exclude=PAT` | exclude pattern, repeatable |
 | `-i PAT` | `-i PAT`, `-i!PAT`, `-i=PAT`, `--include PAT`, `--include=PAT` | include pattern, repeatable |
-| `-mmt` | `-mmt`, `-mmt=N`, `--threads=N` | thread count for `add`; `-mmt 4` is **not** accepted |
+| `-mmt` | `-mmt`, `-mmt=N`, `--threads=N` | worker thread count for `a`, `x` and `e`; `-mmt 4` is **not** accepted |
 | `-y`, `--yes` | `-y`, `--yes`, `-yes` | same as `--overwrite=all` |
 | `--overwrite=MODE` | `--overwrite=MODE`, `-overwrite=MODE` | `all`, `skip`, `rename`, `rename-new`, `none`, `ask` |
 | `-q`, `--quiet` | `-q`, `--quiet`, `-quiet` | repeatable counter |
@@ -94,8 +94,11 @@ separators listed below. Long names may be written with **one or two dashes**
 | `-bd` | `-bd` | same as `--progress=none` |
 | `--no-auto-ext` | `--no-auto-ext`, `-no-auto-ext` | do not append `.v6` |
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
+| `--max-decode-memory=SIZE` | `--max-decode-memory=SIZE`, `-max-decode-memory=SIZE` | cap the estimated peak memory of decoding a block; K/M/G binary suffix, no suffix = MiB (§4.5) |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
 | `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
+| `--block-alignment=SIZE` | `--block-alignment=SIZE`, `-block-alignment=SIZE` | `a`: alignment of block starts, `512`, `4096` (default) or `65536` bytes; K/M suffix accepted (§4.6) |
+| `--block-size=SIZE` | `--block-size=SIZE`, `-block-size=SIZE` | `a`: target size of one solid block, `256K`..`256M` bytes and a multiple of 4096 (default `4M` = 4 MiB); K/M/G suffix accepted, no suffix = bytes (§4.7) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
 | `--cpu-fallback` | `--cpu-fallback`, `-cpu-fallback` | allow the CPU fallback (default) |
 | `--gpu-max-memory=SIZE` | `--gpu-max-memory=SIZE`, `-gpu-max-memory=SIZE` | GPU memory limit; K/M/G binary suffix, no suffix = MiB (§4.3) |
@@ -104,7 +107,8 @@ separators listed below. Long names may be written with **one or two dashes**
 Repetition rules:
 
 * Scalar options (`-o`, `-mx`, `--overwrite`, `--progress`, `--threads`,
-  `--device`, `--gpu-max-memory`, `--codec`, `-p`) keep the **last** value.
+  `--device`, `--gpu-max-memory`, `--max-decode-memory`, `--block-alignment`,
+  `--block-size`, `--codec`, `-p`) keep the **last** value.
 * `--cpu-fallback` and `--no-cpu-fallback` also follow the last-one-wins rule,
   including relative to `--device` forms that clear the fallback (§4.3).
 * `-q`/`-v` are counters. Both may be given; the effective verbosity is
@@ -134,12 +138,12 @@ and exit code 3 instead of silently ignoring them:
 full input walk and TOC read, and the commands do the real work atomically
 anyway. It will be added together with confirmation prompts.
 
-`-mmt[=N]` and `--threads=N` are parsed for every command, but only `add`
-uses them. A bare `-mmt` is accepted everywhere (outside `add` it has no
-effect); an explicit value (`-mmt=N`, `--threads=N`) is rejected outside `add`
-with `option '-mmt=N' is not supported by command '<name>'`. The v1 core packs
-single-threaded but validates the value (>= 1); `-mmt` without a number uses
-the hardware thread count.
+`-mmt[=N]` and `--threads=N` set the worker thread count for `a`, `x` and `e`
+(parallel block compression on add, parallel block decoding on extract). A bare
+`-mmt` is accepted everywhere (commands that do not use threads ignore it); an
+explicit value (`-mmt=N`, `--threads=N`) is rejected for commands that do not
+support it with `option '-mmt=N' is not supported by command '<name>'`. The
+value must be >= 1; `-mmt` without a number uses the hardware thread count.
 
 ### 4.2 Compression levels
 
@@ -207,6 +211,63 @@ The compression level wins over the codec: with `-mx=0` (or `--codec=store`)
 blocks are stored uncompressed whatever codec was named, and no warning is
 emitted. `--codec=dglz2 -mx=0` therefore writes a STORE archive with no DGLZ2
 blocks and no codec table entry.
+
+### 4.5 Decode memory limit
+
+`--max-decode-memory=SIZE` caps the **estimated peak memory of decoding one
+block**: the token streams, the entropy arena and the output block together.
+
+It exists for **untrusted archives**. The DGLZ2 decoder's documented budget is
+up to 4N raw symbols for an N-byte block plus the N-byte output (§12 of
+[DGLZ2.md](DGLZ2.md)), so a payload of a few kilobytes with one-symbol tables
+can make the decoder allocate roughly 9N bytes before it notices that the
+payload is bogus. With the option set, that estimate is checked against the
+directory *before* the buffers are allocated and the block fails with a codec
+error (exit 2) instead.
+
+`SIZE` uses the same binary suffixes as `--gpu-max-memory`: `K` = KiB,
+`M` = MiB, `G` = GiB (case-insensitive), no suffix means MiB. Zero, an empty
+value or trailing garbage is a usage error (exit 3). The option is accepted
+anywhere and affects every command that decodes (`x`, `e`, `t`); the cap
+applies to DGLZ2 blocks (the only codec that can estimate its peak). Without
+the option, or with a value above the estimate, decoding is unchanged: every
+archive that decoded before still decodes.
+
+### 4.6 Block alignment
+
+`--block-alignment=SIZE` sets the alignment of block starts in the archive
+written by `add`. `SIZE` is a byte count with an optional binary suffix
+(`K` = KiB, `M` = MiB, case-insensitive); only the alignments the format allows
+are valid: `512`, `4096` (the default) or `65536`. An empty value, any other
+number or trailing garbage is a usage error (exit 3).
+
+The alignment trades padding against I/O friendliness: every block starts on an
+alignment boundary, so the 4096 default wastes a few kilobytes of padding in a
+tiny archive, while `512` keeps it small. `4096` (or `65536`) is the better
+choice when large archives are mmap'ed or read with direct I/O, where the buffer
+alignment should match the device block size. The value is recorded in the file
+header (shown by `dgm i`), and readers accept all three, so a 512-aligned
+archive is read like any other.
+
+### 4.7 Block size
+
+`--block-size=SIZE` sets the target size of one solid block written by `add`
+(`AddOptions::block_size`). `SIZE` is a byte count with an optional binary
+suffix (`K` = KiB, `M` = MiB, `G` = GiB, case-insensitive); no suffix means
+bytes, so `--block-size=262144` equals `--block-size=256K`. The value must be
+a multiple of 4096 in `[256K, 256M]` (the `.v6` `default_block_size`
+limits). The default is `4M` (4 MiB). An empty value, zero, a value outside
+the range, a value not divisible by 4096, trailing garbage or a missing value
+is a usage error (exit 3).
+
+A larger block gives better compression on large inputs (more of the data is
+presented to the codec as one solid stream) at the cost of memory: one block
+is buffered and compressed at a time (times `--threads` with parallel
+compression). A smaller block limits peak memory and lets multithreaded `add`
+split the work into more parallel blocks. The value is recorded in the file
+header as `default_block_size` (shown by `dgm i`), and readers accept any
+valid block size, so archives written with a custom size are read like any
+other.
 
 ---
 

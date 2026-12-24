@@ -46,3 +46,9 @@ Two version fields with different jobs (`docs/FORMAT.md` §2.1):
   drift unnoticed.
 * A future incompatible redesign starts a new family (a new magic/version) and
   a new specification document instead of overloading these fields.
+
+## Errata
+
+- 2026-12-23: DGLZ2 parameter blocks are now version 3 (version 2 is still
+  accepted when decoding); the decision - codec versions evolve separately
+  from the container revision - is unchanged.

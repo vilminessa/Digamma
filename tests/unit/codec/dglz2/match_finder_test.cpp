@@ -1,6 +1,7 @@
 // Match finder: hash-table sizing by block size, the match_length contract
 // (cheap reject, word-at-a-time comparison, early out) and the chain search.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -13,6 +14,7 @@ namespace {
 
 using digamma::codec::dglz2::hash_bits_for_size;
 using digamma::codec::dglz2::Match;
+using digamma::codec::dglz2::MatchCandidate;
 using digamma::codec::dglz2::MatchFinder;
 using digamma::codec::dglz2::MatchFinderParams;
 
@@ -39,8 +41,8 @@ TEST(parse_options_follow_the_presets) {
     config.max = true;
     REQUIRE(parse_options_for(config).search_all_reps);
     config.max = false;
-    // fast searches every REP too: only the chain/lazy parameters differ.
-    REQUIRE(parse_options_for(config).search_all_reps);
+    // Only the max preset searches every REP candidate.
+    REQUIRE(!parse_options_for(config).search_all_reps);
 }
 
 TEST(match_length_returns_exact_length) {
@@ -159,4 +161,28 @@ TEST(find_best_four_byte_probe_respects_the_window) {
     MatchFinder out_of_window(data, MatchFinderParams{}, 8);
     out_of_window.insert_upto(9);
     REQUIRE(!out_of_window.find_best(9).has_value());
+}
+
+TEST(find_pareto_probes_the_four_byte_head) {
+    // The Pareto front starts with the same h4 candidate: a 4-byte match at a
+    // new distance is the shortest (and newest) entry, and a longer chain match
+    // is appended before the front is returned in decreasing length order.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("abcde---abcdX---abcde");
+    MatchFinder finder(data, MatchFinderParams{});
+    const std::optional<std::uint32_t> hash = finder.insert_upto_and_hash(16);
+    REQUIRE(hash.has_value());
+    std::array<MatchCandidate, 16> front{};
+    const std::size_t count = finder.find_pareto(16, *hash, 1u << 20, front);
+    REQUIRE_EQ(count, std::size_t{2});
+    REQUIRE_EQ(front[0].length, 5u);
+    REQUIRE_EQ(front[0].distance, 16u);
+    REQUIRE_EQ(front[1].length, 4u);
+    REQUIRE_EQ(front[1].distance, 8u);
+
+    // Window: with a window narrower than the 4-byte match (distance 8) the
+    // probe reports nothing.
+    MatchFinder narrow(data, MatchFinderParams{}, 7);
+    const std::optional<std::uint32_t> narrow_hash = narrow.insert_upto_and_hash(16);
+    REQUIRE(narrow_hash.has_value());
+    REQUIRE_EQ(narrow.find_pareto(16, *narrow_hash, 1u << 20, front), std::size_t{0});
 }

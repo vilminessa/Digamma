@@ -38,6 +38,56 @@ constexpr int kBlockSize = 256;  // threads per CTA of the reconstruction kernel
     return (value + kAlign - 1) & ~(kAlign - 1);
 }
 
+// RAII pair of CUDA events around the reconstruction launch. Timing is
+// diagnostic, so a failed creation or record only disables the measurement;
+// whatever was created is destroyed on every path, including the error
+// returns of the launch and the synchronize.
+class EventTimer {
+public:
+    explicit EventTimer(cudaStream_t stream) : stream_(stream) {
+        cudaEvent_t start = nullptr;
+        if (cudaEventCreate(&start) != cudaSuccess) {
+            return;
+        }
+        start_ = start;
+        cudaEvent_t stop = nullptr;
+        if (cudaEventCreate(&stop) != cudaSuccess) {
+            return;  // the destructor still destroys start
+        }
+        stop_ = stop;
+        recording_ = cudaEventRecord(start_, stream_) == cudaSuccess;
+    }
+    ~EventTimer() {
+        if (start_ != nullptr) {
+            cudaEventDestroy(start_);
+        }
+        if (stop_ != nullptr) {
+            cudaEventDestroy(stop_);
+        }
+    }
+    EventTimer(const EventTimer&) = delete;
+    EventTimer& operator=(const EventTimer&) = delete;
+
+    void stop() noexcept {
+        if (recording_) {
+            recording_ = cudaEventRecord(stop_, stream_) == cudaSuccess;
+        }
+    }
+    [[nodiscard]] std::uint64_t elapsed_ns() const noexcept {
+        float milliseconds = 0.0f;
+        if (!recording_ || cudaEventElapsedTime(&milliseconds, start_, stop_) != cudaSuccess) {
+            return 0;
+        }
+        return static_cast<std::uint64_t>(milliseconds * 1'000'000.0f);
+    }
+
+private:
+    cudaStream_t stream_ = nullptr;
+    cudaEvent_t start_ = nullptr;
+    cudaEvent_t stop_ = nullptr;
+    bool recording_ = false;
+};
+
 // One block that passed the entropy stage and goes on to reconstruction.
 struct StagedBlock {
     std::size_t job = 0;  // index in the caller's batch
@@ -193,14 +243,18 @@ public:
         args.block_count = static_cast<std::uint32_t>(descriptors.size());
         args.stream = stream_.handle();
         args.block_size = kBlockSize;
+        // Kernel-only timing for the report (best effort: events may fail).
+        EventTimer timer(stream_.handle());
         if (const cudaError_t status = detail::rans_reconstruct_launch(args);
             status != cudaSuccess) {
             return BackendError::kDeviceError;
         }
+        timer.stop();
         if (const core::Result<void, core::ResourceError> synchronized = stream_.synchronize();
             !synchronized) {
             return BackendError::kDeviceError;
         }
+        metrics_.reconstruct_ns += timer.elapsed_ns();
 
         // --- Read back -----------------------------------------------------
         std::vector<std::uint8_t> codes(staged.size(), 0);

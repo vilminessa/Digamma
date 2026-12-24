@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <span>
 #include <utility>
@@ -201,6 +202,11 @@ TEST(cuda_dglz2_block_backend_decodes_cpu_payloads) {
     // Every block went through the GPU entropy stage and the GPU
     // reconstruction: the count proves there was no silent CPU fallback.
     REQUIRE_EQ(metrics.accelerated_blocks, cases);
+    std::printf("[ INFO ] block decode: %llu block(s), %llu raw byte(s), reconstruction "
+                "%.3f ms\n",
+                static_cast<unsigned long long>(metrics.accelerated_blocks),
+                static_cast<unsigned long long>(metrics.raw_bytes),
+                static_cast<double>(metrics.reconstruct_ns) / 1e6);
 }
 
 TEST(cuda_dglz2_block_backend_batch) {

@@ -1,5 +1,7 @@
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -105,6 +107,138 @@ TEST(codec_option_requires_a_name) {
     const ParseResult missing = parse_args({"dgm", "a", "--codec", "archive.v6", "file.txt"});
     REQUIRE(!missing.ok());
     REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(max_decode_memory_option) {
+    const ParseResult plain = parse_args({"dgm", "x", "--max-decode-memory=64", "archive.v6"});
+    REQUIRE(plain.ok());
+    REQUIRE(plain.args.options.max_decode_memory.has_value());
+    REQUIRE_EQ(*plain.args.options.max_decode_memory, std::uint64_t{64} << 20);
+
+    const ParseResult suffixed = parse_args({"dgm", "t", "--max-decode-memory=1G", "archive.v6"});
+    REQUIRE(suffixed.ok());
+    REQUIRE_EQ(*suffixed.args.options.max_decode_memory, std::uint64_t{1} << 30);
+}
+
+TEST(max_decode_memory_option_rejects_bad_values) {
+    for (const char* value : {"", "0", "abc", "12X"}) {
+        const std::vector<std::string> argv = {"dgm", "x",
+                                              std::string("--max-decode-memory=") + value,
+                                              "archive.v6"};
+        const ParseResult result = digamma::cli::parse(argv);
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+    const ParseResult missing = parse_args({"dgm", "x", "--max-decode-memory", "archive.v6"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(help_lists_max_decode_memory) {
+    std::ostringstream out;
+    digamma::cli::print_help(out);
+    REQUIRE(out.str().find("--max-decode-memory") != std::string::npos);
+}
+
+TEST(block_alignment_option) {
+    const ParseResult plain = parse_args({"dgm", "a", "--block-alignment=512", "archive.v6", "f"});
+    REQUIRE(plain.ok());
+    REQUIRE_EQ(plain.args.options.block_alignment, std::uint32_t{512});
+
+    const ParseResult suffixed =
+        parse_args({"dgm", "a", "--block-alignment=64K", "archive.v6", "f"});
+    REQUIRE(suffixed.ok());
+    REQUIRE_EQ(suffixed.args.options.block_alignment, std::uint32_t{65536});
+
+    // The default stays the .v6 default.
+    const ParseResult untouched = parse_args({"dgm", "a", "archive.v6", "f"});
+    REQUIRE(untouched.ok());
+    REQUIRE_EQ(untouched.args.options.block_alignment, std::uint32_t{4096});
+
+    // Long names also work with a single dash.
+    const ParseResult alias =
+        parse_args({"dgm", "a", "-block-alignment=4096", "archive.v6", "f"});
+    REQUIRE(alias.ok());
+    REQUIRE_EQ(alias.args.options.block_alignment, std::uint32_t{4096});
+}
+
+TEST(block_alignment_option_rejects_bad_values) {
+    for (const char* value : {"", "0", "1024", "4M", "abc", "512X"}) {
+        const std::vector<std::string> argv = {"dgm", "a",
+                                              std::string("--block-alignment=") + value,
+                                              "archive.v6", "file.txt"};
+        const ParseResult result = digamma::cli::parse(argv);
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+    // The value is required and must be attached with '='.
+    const ParseResult missing =
+        parse_args({"dgm", "a", "--block-alignment", "archive.v6", "file.txt"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(help_lists_block_alignment) {
+    std::ostringstream out;
+    digamma::cli::print_help(out);
+    REQUIRE(out.str().find("--block-alignment") != std::string::npos);
+}
+
+TEST(block_size_option) {
+    // The default is the .v6 default (4 MiB).
+    const ParseResult untouched = parse_args({"dgm", "a", "archive.v6", "f"});
+    REQUIRE(untouched.ok());
+    REQUIRE_EQ(untouched.args.options.block_size, std::uint32_t{4u * 1024u * 1024u});
+
+    struct Case {
+        const char* text;
+        std::uint32_t expected;
+    };
+    constexpr Case cases[] = {
+        {"256K", 256u * 1024u},
+        {"4M", 4u * 1024u * 1024u},
+        {"16M", 16u * 1024u * 1024u},
+        {"256M", 256u * 1024u * 1024u},
+        {"262144", 256u * 1024u},
+        {"4194304", 4u * 1024u * 1024u},
+        {"1m", 1024u * 1024u},
+    };
+    for (const Case& item : cases) {
+        const std::vector<std::string> argv = {"dgm", "a",
+                                               std::string("--block-size=") + item.text,
+                                               "archive.v6", "f"};
+        const ParseResult result = digamma::cli::parse(argv);
+        REQUIRE(result.ok());
+        REQUIRE_EQ(result.args.options.block_size, item.expected);
+    }
+
+    // Long names also work with a single dash.
+    const ParseResult alias =
+        parse_args({"dgm", "a", "-block-size=512K", "archive.v6", "f"});
+    REQUIRE(alias.ok());
+    REQUIRE_EQ(alias.args.options.block_size, std::uint32_t{512u * 1024u});
+}
+
+TEST(block_size_option_rejects_bad_values) {
+    for (const char* value : {"", "0", "128K", "512M", "4097", "abc", "4X",
+                               "99999999999999999999"}) {
+        const std::vector<std::string> argv = {"dgm", "a",
+                                               std::string("--block-size=") + value,
+                                               "archive.v6", "file.txt"};
+        const ParseResult result = digamma::cli::parse(argv);
+        REQUIRE(!result.ok());
+        REQUIRE_EQ(result.error, ParseError::kInvalidValue);
+    }
+    // The value is required and must be attached with '='.
+    const ParseResult missing = parse_args({"dgm", "a", "--block-size", "archive.v6", "file.txt"});
+    REQUIRE(!missing.ok());
+    REQUIRE_EQ(missing.error, ParseError::kMissingValue);
+}
+
+TEST(help_lists_block_size) {
+    std::ostringstream out;
+    digamma::cli::print_help(out);
+    REQUIRE(out.str().find("--block-size") != std::string::npos);
 }
 
 TEST(operands_after_command) {

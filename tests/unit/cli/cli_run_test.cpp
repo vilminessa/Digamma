@@ -491,6 +491,139 @@ TEST(run_cli_extract) {
     REQUIRE_EQ(read_file(temp.path() / "out" / "a.txt"), std::string("alpha"));
 }
 
+TEST(run_cli_block_alignment) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const std::string archive512 = temp.utf8() + "/a512.v6";
+    const std::string archive4096 = temp.utf8() + "/a4096.v6";
+    REQUIRE_EQ(run({"dgm", "a", archive512.c_str(), file.c_str(), "--block-alignment=512"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(run({"dgm", "a", archive4096.c_str(), file.c_str(), "--block-alignment=4096"}).code,
+               ExitCode::kOk);
+
+    // A smaller alignment means less padding for a small archive.
+    REQUIRE(std::filesystem::file_size(temp.path() / "a512.v6") <
+            std::filesystem::file_size(temp.path() / "a4096.v6"));
+
+    const RunResult info = run({"dgm", "i", archive512.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "block alignment: 512\n"));
+
+    // A 512-aligned archive is an ordinary archive: test and extract read it.
+    REQUIRE_EQ(run({"dgm", "t", archive512.c_str()}).code, ExitCode::kOk);
+    const std::string out_dir = temp.utf8() + "/out";
+    REQUIRE_EQ(run({"dgm", "x", archive512.c_str(), "-o", out_dir.c_str(), "-y"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "out" / "a.txt"), std::string("alpha"));
+}
+
+TEST(run_cli_block_alignment_default_stays_4096) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+    const RunResult info = run({"dgm", "i", archive.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "block alignment: 4096\n"));
+}
+
+TEST(run_cli_block_alignment_invalid) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const RunResult result =
+        run({"dgm", "a", archive.c_str(), file.c_str(), "--block-alignment=1024"});
+    REQUIRE_EQ(result.code, ExitCode::kUsage);
+    REQUIRE(contains(result.err, "invalid block alignment"));
+    REQUIRE(!std::filesystem::exists(temp.path() / "archive.v6"));
+}
+
+TEST(run_cli_block_size) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    const RunResult added = run({"dgm", "a", archive.c_str(), file.c_str(), "--block-size=256K"});
+    REQUIRE_EQ(added.code, ExitCode::kOk);
+
+    const RunResult info = run({"dgm", "i", archive.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "blocks: 1\n"));
+    REQUIRE(contains(info.out, "default block size: 262144\n"));
+
+    const RunResult info_json = run({"dgm", "i", "--json", archive.c_str()});
+    REQUIRE_EQ(info_json.code, ExitCode::kOk);
+    REQUIRE(contains(info_json.out, "\"blocks\":1"));
+    REQUIRE(contains(info_json.out, "\"default_block_size\":262144"));
+
+    REQUIRE_EQ(run({"dgm", "t", archive.c_str()}).code, ExitCode::kOk);
+    const std::string out_dir = temp.utf8() + "/out";
+    REQUIRE_EQ(run({"dgm", "x", archive.c_str(), "-o", out_dir.c_str(), "-y"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "out" / "a.txt"), std::string("alpha"));
+}
+
+TEST(run_cli_block_size_splits_large_input) {
+    TempDir temp;
+    const std::string data(300 * 1024, 'a');
+    digamma::test::write_text_file(temp.path() / "big.txt", data);
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/big.txt";
+
+    const RunResult added = run({"dgm", "a", archive.c_str(), file.c_str(), "--block-size=256K"});
+    REQUIRE_EQ(added.code, ExitCode::kOk);
+
+    // 300 KiB with 256 KiB blocks: one full block and one tail block.
+    const RunResult info = run({"dgm", "i", archive.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "blocks: 2\n"));
+    REQUIRE(contains(info.out, "default block size: 262144\n"));
+
+    const RunResult info_json = run({"dgm", "i", "--json", archive.c_str()});
+    REQUIRE_EQ(info_json.code, ExitCode::kOk);
+    REQUIRE(contains(info_json.out, "\"blocks\":2"));
+    REQUIRE(contains(info_json.out, "\"default_block_size\":262144"));
+
+    REQUIRE_EQ(run({"dgm", "t", archive.c_str()}).code, ExitCode::kOk);
+    const std::string out_dir = temp.utf8() + "/out";
+    REQUIRE_EQ(run({"dgm", "x", archive.c_str(), "-o", out_dir.c_str(), "-y"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "out" / "big.txt"), data);
+}
+
+TEST(run_cli_block_size_default_stays_4m) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    REQUIRE_EQ(run({"dgm", "a", archive.c_str(), file.c_str()}).code, ExitCode::kOk);
+    const RunResult info = run({"dgm", "i", archive.c_str()});
+    REQUIRE_EQ(info.code, ExitCode::kOk);
+    REQUIRE(contains(info.out, "default block size: 4194304\n"));
+}
+
+TEST(run_cli_block_size_invalid) {
+    TempDir temp;
+    digamma::test::write_text_file(temp.path() / "a.txt", "alpha");
+    const std::string archive = temp.utf8() + "/archive.v6";
+    const std::string file = temp.utf8() + "/a.txt";
+
+    for (const char* option : {"--block-size=4097", "--block-size=128K", "--block-size=512M"}) {
+        const RunResult result = run({"dgm", "a", archive.c_str(), file.c_str(), option});
+        REQUIRE_EQ(result.code, ExitCode::kUsage);
+        REQUIRE(contains(result.err, "invalid block size"));
+        REQUIRE(!std::filesystem::exists(temp.path() / "archive.v6"));
+    }
+}
+
 TEST(run_cli_ask_without_terminal_is_a_usage_error) {
     TempDir temp;
     digamma::test::write_text_file(temp.path() / "a.txt", "alpha");

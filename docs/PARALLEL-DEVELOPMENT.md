@@ -22,6 +22,7 @@ normative format rules stay in [FORMAT.md](FORMAT.md), [DGLZ.md](DGLZ.md) and
 | `src/codec/{lz,rans,dglz,dglz2}/`, matching `include/digamma/codec/...` | B |
 | CPU adapters behind the seam; future (planned, not in the tree): HIP adapters, `src/hip/`, `cmake/DigammaHipSupport.cmake` | B |
 | `tests/unit/codec/`, `tests/roundtrip/`, `bench/`, algorithm sections of the codec docs | B |
+| `src/codec/media/`, `include/digamma/codec/media/`, `tests/unit/codec/media/`, `docs/MEDIA.md`, fuzz target `media_payload` | B |
 | Wire format, public API, root build files, `README.md`, `CHANGELOG.md`, `docs/EMBEDDING.md`, `tests/consumer/` | shared, frozen |
 
 ## 1. Principle
@@ -73,6 +74,9 @@ better ratio per data type.
 - `src/hip/**` (planned, not in the tree), `cmake/DigammaHipSupport.cmake`
   (planned), the `DIGAMMA_WITH_HIP` option (planned).
 - `tests/unit/codec/**`, `tests/roundtrip/**` (CPU test sets).
+- The media wrapper: `src/codec/media/**`, `include/digamma/codec/media/**`,
+  `tests/unit/codec/media/**`, `docs/MEDIA.md` and the `media_payload` fuzz
+  target.
 - `bench/**`, `docs/DATA-TYPES.md`, and the algorithmic sections of
   `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/LZ.md`, `docs/RANS.md`.
 - Ratio work driven by data type: model heuristics, the parser, the match

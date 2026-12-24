@@ -379,13 +379,18 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
 
     std::uint64_t total_raw = 0;
     std::uint64_t total_payload = 0;
-    for (const RansFrameView& frame : frames) {
+    // Views whose header raw_size disagrees with the descriptor: the CPU
+    // decoder rejects those frames as corrupt, so they are reported through
+    // the frame statuses instead of failing the whole call.
+    std::vector<std::uint8_t> header_mismatch(frames.size(), 0);
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const RansFrameView& frame = frames[index];
         if (frame.raw_size == 0 || frame.header.size() < header_stride ||
             frame.table_index >= table_count) {
             return core::ResourceError::kInvalidArgument;
         }
         if (load_u32_le(frame.header.data()) != frame.raw_size) {
-            return core::ResourceError::kInvalidArgument;  // descriptor and header disagree
+            header_mismatch[index] = 1;  // descriptor and header disagree
         }
         std::uint64_t lane_total = 0;
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
@@ -459,11 +464,13 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     for (std::size_t position = 0; position < plan.order.size(); ++position) {
         const std::uint32_t original = plan.order[position];
         const RansFrameView& frame = frames[original];
+        // A mismatched frame is not decoded (the CPU rejects it before its
+        // decoder runs) and gets its corrupt status on the host below.
         descriptors[position] = detail::RansFrameDesc{
             static_cast<std::uint32_t>(static_cast<std::size_t>(original) * header_stride),
             payload_offsets[original],
             frame.out_offset,
-            frame.raw_size,
+            header_mismatch[original] != 0 ? 0u : frame.raw_size,
             original,
         };
     }
@@ -601,7 +608,12 @@ core::Result<RansDecodeStats, core::ResourceError> rans_decode_frames(
     RansDecodeStats stats;
     stats.frames = frames.size();
     stats.symbols = total_raw;
-    const auto* codes = static_cast<const std::uint8_t*>(status_host);
+    auto* codes = static_cast<std::uint8_t*>(status_host);
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        if (header_mismatch[index] != 0) {
+            codes[index] = 2;  // corrupt, as the CPU decoder reports it
+        }
+    }
     for (std::size_t index = 0; index < frames.size(); ++index) {
         if (codes[index] == 0) {
             stats.bytes_out += frames[index].raw_size;

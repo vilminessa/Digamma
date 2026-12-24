@@ -148,7 +148,9 @@ template <std::uint32_t Lanes, std::uint32_t ScaleBits>
     std::byte* out_ptr = out.data();
     std::uint32_t index = 0;
     if constexpr (Lanes == kDefaultLanes) {
-        for (; index + Lanes <= raw_size; index += Lanes) {
+        // raw_size - index cannot overflow (index <= raw_size is the loop
+        // invariant); index + Lanes could wrap near 2^32.
+        for (; raw_size - index >= Lanes; index += Lanes) {
             if (!decode_group<Lanes, ScaleBits>(x, cursor, end, lut, scale_bits, scale_mask,
                                                 lower_bound, out_ptr,
                                                 std::make_index_sequence<Lanes>{})) {

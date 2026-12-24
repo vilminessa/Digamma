@@ -140,18 +140,49 @@ TEST(cuda_rans_decode_lit_negatives) {
         require_decode_parity(cpu.status, gpu_decode_lit(packed, bytes, raw_size, lanes, raw_size));
     }
 
-    // Balanced lane_len change (the sum stays the payload size): both decode
-    // and report the same data status.
+    // Balanced lane_len changes (the sum stays the payload size): both decoders
+    // report the same data status, and whenever either still reports kOk the
+    // reconstructed bytes must match. (A header-only rebalance of a valid frame
+    // normally fails on the lane that loses a byte, so the kOk branch is a
+    // guard rather than an expected outcome.)
+    {
+        const std::size_t lengths = 4 + 4 * static_cast<std::size_t>(lanes);
+        for (std::uint32_t give = 0; give < lanes; ++give) {
+            for (std::uint32_t take = 0; take < lanes; ++take) {
+                if (give == take) {
+                    continue;
+                }
+                std::vector<std::byte> bytes = frame.bytes;
+                const std::uint32_t from = load_u32_le(bytes.data() + lengths + 4 * give);
+                if (from == 0) {
+                    continue;
+                }
+                const std::uint32_t to = load_u32_le(bytes.data() + lengths + 4 * take);
+                store_u32_le(bytes.data() + lengths + 4 * give, from - 1);
+                store_u32_le(bytes.data() + lengths + 4 * take, to + 1);
+                const CpuDecode cpu = cpu_decode_raw(bytes, raw_size, lanes, model, raw_size);
+                const GpuLitDecode gpu = gpu_decode_lit(packed, bytes, raw_size, lanes, raw_size);
+                require_decode_parity(cpu.status, gpu);
+                if (gpu.error == digamma::core::ResourceError::kOk &&
+                    (cpu.status == Status::kOk ||
+                     gpu.stats.status == digamma::cuda::RansStatus::kOk)) {
+                    REQUIRE_EQ(cpu.status, Status::kOk);
+                    REQUIRE_EQ(gpu.stats.status, digamma::cuda::RansStatus::kOk);
+                    REQUIRE(gpu.output == cpu.output);
+                }
+            }
+        }
+    }
+
+    // Header raw_size disagrees with the job entry: the CPU decoder reports the
+    // frame as corrupt (not invalid), so the GPU path must too.
     {
         std::vector<std::byte> bytes = frame.bytes;
-        const std::size_t lengths = 4 + 4 * static_cast<std::size_t>(lanes);
-        const std::uint32_t first = load_u32_le(bytes.data() + lengths);
-        const std::uint32_t second = load_u32_le(bytes.data() + lengths + 4);
-        REQUIRE(first > 0);
-        store_u32_le(bytes.data() + lengths, first - 1);
-        store_u32_le(bytes.data() + lengths + 4, second + 1);
-        const CpuDecode cpu = cpu_decode_raw(bytes, raw_size, lanes, model, raw_size);
-        require_decode_parity(cpu.status, gpu_decode_lit(packed, bytes, raw_size, lanes, raw_size));
+        store_u32_le(bytes.data(), raw_size + 1);
+        const GpuLitDecode gpu = gpu_decode_lit(packed, bytes, raw_size, lanes, raw_size);
+        REQUIRE_EQ(gpu.error, digamma::core::ResourceError::kOk);
+        REQUIRE_EQ(gpu.stats.status, digamma::cuda::RansStatus::kCorrupt);
+        REQUIRE_EQ(gpu.stats.first_failed_frame, std::uint32_t{0});
     }
 
     // Unbalanced lane_len (the sum no longer matches the payload).

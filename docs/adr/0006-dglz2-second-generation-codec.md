@@ -92,3 +92,10 @@ normative bitstream is `docs/DGLZ2.md`.
 - 2026-12-22: `--codec=<store|dglz|dglz2>` is implemented, so the note that
   `--codec` is parsed but rejected is historical. DGLZ v1 is still the default
   writer codec.
+- 2026-12-23: Parameter block version 3 is accepted (the same 24 bytes): it
+  adds the `SPARSE_TABLES` flag and the sparse frequency-table form (a 32-byte
+  presence bitmap plus 2 bytes per present symbol) and widens `lit_ctx_bits` to
+  0..8. Sparse tables are now the encoder default (`Config::sparse_tables =
+  true`; `false` keeps the v2 dense layout), order-1 contexts (4..8) are
+  implemented as an opt-in (`Config::lit_ctx_bits`, compact cum+coarse model,
+  escape to context 0), and version 2 blocks stay readable.

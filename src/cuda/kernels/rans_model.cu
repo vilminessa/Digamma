@@ -24,7 +24,10 @@ __global__ void model_histogram_kernel(const RansModelLaunchArgs args) {
     // blockIdx.x < 8: histogram of that stream; otherwise one LIT segment.
     __shared__ std::uint32_t shared[kMaxContexts][kSymbols];
     const bool is_stream = blockIdx.x < kStreamCount;
-    const int context_count = is_stream ? 1 : (1 << args.ctx_bits);
+    // The host declines ctx_bits > 3 for LIT work, but the shifts below must not
+    // be undefined even if a caller slips through: clamp to the row count.
+    const std::uint32_t ctx_bits = args.ctx_bits > 3 ? 3u : args.ctx_bits;
+    const int context_count = is_stream ? 1 : (1 << ctx_bits);
 
     for (int entry = threadIdx.x; entry < context_count * kSymbols; entry += kThreads) {
         shared[entry >> 8][entry & 255] = 0;
@@ -63,7 +66,7 @@ __global__ void model_histogram_kernel(const RansModelLaunchArgs args) {
         const std::uint32_t symbol = literals[base + position];
         const std::uint32_t previous =
             position == 0 ? 0u : static_cast<std::uint32_t>(literals[base + position - 1]);
-        const std::uint32_t context = previous >> (8 - args.ctx_bits);
+        const std::uint32_t context = previous >> (8 - ctx_bits);
         atomicAdd(&shared[context][symbol], 1u);
     }
     __syncthreads();
@@ -168,7 +171,10 @@ __global__ void model_normalize_kernel(const RansModelLaunchArgs args) {
         return;
     }
     const int context = index - kStreamCount;
-    if (context >= (1 << args.ctx_bits)) {
+    // Clamped like the histogram kernel: the shift must stay defined even for
+    // a ctx_bits the host did not decline.
+    const std::uint32_t ctx_bits = args.ctx_bits > 3 ? 3u : args.ctx_bits;
+    if (context >= (1 << ctx_bits)) {
         return;
     }
     unsigned long long total = 0;

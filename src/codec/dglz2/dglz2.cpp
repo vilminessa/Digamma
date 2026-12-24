@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <optional>
@@ -13,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 #include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
@@ -27,6 +28,8 @@
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/codec.hpp"
 #include "rans_ctx.hpp"
+#include "tables.hpp"
+#include "workspace.hpp"
 
 namespace digamma::codec::dglz2 {
 namespace {
@@ -40,12 +43,6 @@ constexpr std::size_t kStreamCount = dglz2::kStreamCount;
 
 // 256 frequencies of two bytes each.
 constexpr std::size_t kTableBytes = rans::kSymbols * 2;
-
-// One directory record per (stream, segment).
-struct SegmentEntry {
-    std::uint32_t raw_size = 0;
-    std::uint32_t comp_size = 0;
-};
 
 [[nodiscard]] std::uint8_t stream_bit(std::size_t index) noexcept {
     return static_cast<std::uint8_t>(1u << index);
@@ -170,61 +167,55 @@ void append_distance(TokenStreams& streams, StreamIndex index, std::uint32_t seg
 
 // Visits every literal with its context: the high ctx_bits bits of the
 // previous literal, and the chain restarts (previous = 0) at every segment.
-// Shared by the presence scan and the model builder so both agree exactly.
-template <typename Function>
-void for_each_lit_context(std::span<const std::byte> literals, std::span<const std::uint32_t> segment_sizes,
-                          std::uint8_t ctx_bits, Function&& visit) {
-    std::size_t offset = 0;
-    for (const std::uint32_t raw : segment_sizes) {
-        std::uint8_t previous = 0;
-        for (std::uint32_t index = 0; index < raw; ++index) {
-            const std::uint8_t value = byte_value(literals[offset + index]);
-            const std::uint8_t context =
-                ctx_bits == 0 ? std::uint8_t{0} : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
-            visit(context, value);
-            previous = value;
-        }
-        offset += raw;
-    }
-}
+// Shared by the presence scan, the model builder and the entropy backend
+// (detail::for_each_lit_context in lit_tables.hpp) so they agree exactly.
 
-// Contexts that hold at least one literal.
-[[nodiscard]] std::uint8_t lit_presence(std::span<const std::byte> literals,
-                                       std::span<const std::uint32_t> segment_sizes,
-                                       std::uint8_t ctx_bits) noexcept {
+// Contexts that hold at least one literal, as the 32-byte presence bitmap.
+// Returns the number of present contexts.
+[[nodiscard]] std::size_t lit_presence(std::span<const std::byte> literals,
+                                      std::span<const std::uint32_t> segment_sizes,
+                                      std::uint8_t ctx_bits,
+                                      std::array<std::uint8_t, detail::kLitPresenceBytes>& presence) noexcept {
+    presence.fill(0);
     std::array<std::uint64_t, kMaxContexts> totals{};
-    for_each_lit_context(literals, segment_sizes, ctx_bits,
-                         [&totals](std::uint8_t context, std::uint8_t) { ++totals[context]; });
-    std::uint8_t presence = 0;
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
+    detail::for_each_lit_context(literals, segment_sizes, ctx_bits,
+                                 [&totals](std::uint8_t context, std::uint8_t) { ++totals[context]; });
+    std::size_t count = 0;
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+    for (std::size_t context = 0; context < context_count; ++context) {
         if (totals[context] != 0) {
-            presence = static_cast<std::uint8_t>(presence | (1u << context));
+            presence[context / 8] = static_cast<std::uint8_t>(presence[context / 8] | (1u << (context % 8)));
+            ++count;
         }
     }
-    return presence;
+    return count;
 }
 
 // Builds the per-context LIT models. Each segment restarts the context chain
-// (prev_literal = 0), exactly like the decoder.
+// (prev_literal = 0), exactly like the decoder. The histograms live on the heap:
+// 256 contexts of 256 counters would overflow the Windows stack.
 [[nodiscard]] Status build_lit_model(const TokenStreams& streams, std::uint8_t ctx_bits,
-                                     LitModel& out) noexcept {
+                                     bool sparse_tables, LitModel& out) {
     out = LitModel{};
     out.ctx_bits = ctx_bits;
-    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> histogram{};
-    std::array<std::uint64_t, kMaxContexts> totals{};
-
-    for_each_lit_context(streams.view(StreamIndex::kLit), streams.segments(StreamIndex::kLit), ctx_bits,
-                         [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
-                             ++histogram[context][value];
-                             ++totals[context];
-                         });
-
     const std::size_t context_count = std::size_t{1} << ctx_bits;
+    std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
+    std::vector<std::uint64_t> totals(context_count, 0);
+
+    detail::for_each_lit_context(streams.view(StreamIndex::kLit), streams.segments(StreamIndex::kLit), ctx_bits,
+                                 [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
+                                     ++histogram[context][value];
+                                     ++totals[context];
+                                 });
+
+    // Deterministic table selection (all contexts for ctx_bits <= 3, a
+    // benefit-based subset for order-1).
+    detail::lit_select_contexts(histogram, totals, ctx_bits, sparse_tables, out.presence);
+    out.tables.resize(context_count);
     for (std::size_t context = 0; context < context_count; ++context) {
-        if (totals[context] == 0) {
+        if (!out.has_table(context)) {
             continue;
         }
-        out.presence = static_cast<std::uint8_t>(out.presence | (1u << context));
         if (rans::normalize(histogram[context], totals[context], rans::kScale,
                             out.tables[context].freq) != rans::Status::kOk) {
             return Status::kInvalid;
@@ -232,34 +223,6 @@ void for_each_lit_context(std::span<const std::byte> literals, std::span<const s
         rans::build_cum(out.tables[context].freq, out.tables[context].cum);
     }
     return Status::kOk;
-}
-
-[[nodiscard]] Status read_table(std::span<const std::byte> payload, std::size_t& cursor,
-                                FrequencyTable& table, DecodeTable& lut) {
-    if (payload.size() - cursor < kTableBytes) {
-        return Status::kTruncated;
-    }
-    for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
-        table.freq[symbol] = detail::load_u16_le(payload.data() + cursor + 2 * symbol);
-    }
-    cursor += kTableBytes;
-    if (rans::total(table.freq) != rans::kScale) {
-        return Status::kInvalid;
-    }
-    rans::build_cum(table.freq, table.cum);
-    if (rans::build_lut(table, rans::kScale, lut) != rans::Status::kOk) {
-        return Status::kInvalid;
-    }
-    return Status::kOk;
-}
-
-void append_table(const FrequencyTable& table, std::vector<std::byte>& out) {
-    for (const std::uint16_t frequency : table.freq) {
-        std::byte encoded[2];
-        detail::store_u16_le(encoded, frequency);
-        out.push_back(encoded[0]);
-        out.push_back(encoded[1]);
-    }
 }
 
 // Feature combination actually used for one packed block.
@@ -325,10 +288,19 @@ void reset_streams(TokenStreams& streams, std::uint32_t segments, const BlockSta
 [[nodiscard]] Status build_streams(const std::vector<Token>& tokens, std::span<const std::byte> data,
                                    const Config& config, bool rep, TokenStreams& streams,
                                    const BlockStats& stats) {
-    reset_streams(streams, num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift),
-                  stats);
+    const std::uint32_t segments =
+        num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
+    reset_streams(streams, segments, stats);
     for (const Token& token : tokens) {
+        // Defensive: the callers validate backend tokens, the CPU parser is
+        // trusted, but an out-of-block token must never index a stream.
+        if (token.position >= data.size()) {
+            return Status::kInvalid;
+        }
         const std::uint32_t segment = segment_of(token.position, config.segment_shift);
+        if (segment >= segments) {
+            return Status::kInvalid;
+        }
         if (token.kind == Token::Kind::kLiteralRun) {
             std::vector<std::byte>& literals = streams.stream(StreamIndex::kLit);
             for (std::uint32_t offset = 0; offset < token.length; ++offset) {
@@ -363,9 +335,10 @@ void reset_streams(TokenStreams& streams, std::uint32_t segments, const BlockSta
 
 // Only the LIT stream and its per-segment sizes: the context heuristic needs
 // the literal order and the segment bounds, not the other seven streams.
-void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> data,
-                 std::uint8_t segment_shift, std::uint32_t segments, std::uint64_t literal_bytes,
-                 std::vector<std::byte>& literals, std::vector<std::uint32_t>& segment_sizes) {
+[[nodiscard]] bool collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> data,
+                               std::uint8_t segment_shift, std::uint32_t segments,
+                               std::uint64_t literal_bytes, std::vector<std::byte>& literals,
+                               std::vector<std::uint32_t>& segment_sizes) {
     literals.clear();
     literals.reserve(static_cast<std::size_t>(literal_bytes));
     segment_sizes.assign(segments, 0);
@@ -373,12 +346,19 @@ void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> da
         if (token.kind != Token::Kind::kLiteralRun) {
             continue;
         }
+        if (token.position >= data.size()) {
+            return false;
+        }
         const std::uint32_t segment = segment_of(token.position, segment_shift);
+        if (segment >= segments) {
+            return false;
+        }
         for (std::uint32_t offset = 0; offset < token.length; ++offset) {
             literals.push_back(data[token.position + offset]);
         }
         segment_sizes[segment] += token.length;
     }
+    return true;
 }
 
 // A repeated match may be as short as kMinMatch (3). If REP is not used in the
@@ -427,7 +407,7 @@ void collect_lit(const std::vector<Token>& tokens, std::span<const std::byte> da
 // context, and few enough contexts that each table stays well trained.
 inline constexpr std::uint32_t kRepAmortiseMatches = 256;
 
-[[nodiscard]] Features choose_features(const BlockStats& stats, std::uint8_t presence,
+[[nodiscard]] Features choose_features(const BlockStats& stats, std::size_t contexts,
                                        const Config& config) noexcept {
     Features features;
     const bool rep_worthwhile =
@@ -435,9 +415,9 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
         ((stats.rep_matches >= kRepAmortiseMatches && 2ull * stats.rep_matches >= stats.matches) ||
          stats.rep_matches == stats.matches);
     features.rep = config.rep && rep_worthwhile;
-    const std::size_t contexts = popcount(presence);
     // One context is exactly the unmodelled case (same table, plus a bitmap),
-    // so contexts are only worth it from two up to six.
+    // so contexts are only worth it from two up to six. Only used for
+    // lit_ctx_bits <= 3: order-1 always goes through the benefit estimate.
     features.lit_ctx = config.lit_ctx_bits > 0 && stats.size >= (1u << 20) &&
                        stats.literals >= (64u << 10) && contexts >= 2 && contexts <= 6;
     return features;
@@ -449,14 +429,15 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
 // fallback when the backend declines.
 [[nodiscard]] ModelOutcome build_block_models(Backend* backend, const TokenStreams& streams,
                                               std::uint8_t ctx_bits, bool lit_ctx,
-                                              std::uint8_t stream_mask,
+                                              bool sparse_tables, std::uint8_t stream_mask,
                                               std::array<FrequencyTable, kStreamCount>& tables,
                                               LitModel& lit) {
     if (backend != nullptr) {
         LitTables lit_tables;
-        const ModelJob job{std::span<const std::vector<std::byte>>(streams.data),
-                           std::span<const std::uint32_t>(streams.segment_sizes[0]), ctx_bits,
-                           lit_ctx};
+        ModelJob job{std::span<const std::vector<std::byte>>(streams.data),
+                     std::span<const std::uint32_t>(streams.segment_sizes[0]), ctx_bits,
+                     lit_ctx};
+        job.sparse_tables = sparse_tables;
         const ModelOutcome outcome = backend->build_models(job, tables, lit_tables);
         if (outcome.error == BackendError::kOk) {
             lit.ctx_bits = lit_tables.ctx_bits;
@@ -478,7 +459,7 @@ inline constexpr std::uint32_t kRepAmortiseMatches = 256;
     }
     if ((stream_mask & stream_bit(0)) != 0) {
         if (lit_ctx) {
-            const Status status = build_lit_model(streams, ctx_bits, lit);
+            const Status status = build_lit_model(streams, ctx_bits, sparse_tables, lit);
             if (!ok(status)) {
                 return {BackendError::kOk, status};
             }
@@ -513,8 +494,9 @@ struct StreamEstimate {
     std::array<std::array<std::uint64_t, rans::kSymbols>, kStreamCount> symbols{};
     std::array<std::uint32_t, kStreamCount> non_empty_segments{};
     std::array<std::uint32_t, kStreamCount> last_segment{};
-    std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> lit{};
-    std::array<std::uint64_t, kMaxContexts> lit_totals{};
+    // Heap: up to 256 contexts of 256 counters.
+    std::vector<std::array<std::uint64_t, rans::kSymbols>> lit;
+    std::vector<std::uint64_t> lit_totals;
     std::uint64_t lit_total = 0;
     std::uint32_t lit_non_empty_segments = 0;
     std::uint32_t lit_last_segment = kNoSegment;
@@ -552,12 +534,17 @@ void add_lz_stream(StreamEstimate& estimate, std::size_t stream, std::uint32_t s
 void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::byte> data,
                          bool rep, std::uint8_t segment_shift, std::uint8_t ctx_bits,
                          StreamEstimate& estimate) {
+    estimate.lit.assign(std::size_t{1} << ctx_bits, {});
+    estimate.lit_totals.assign(std::size_t{1} << ctx_bits, 0);
     std::uint8_t previous = 0;
     std::uint32_t lit_segment = kNoSegment;
     for (const Token& token : tokens) {
         const std::uint32_t segment = segment_of(token.position, segment_shift);
         if (token.kind == Token::Kind::kLiteralRun) {
-            if (segment != lit_segment) {
+            // An empty run carries no literal: it must not break the context
+            // chain, exactly like for_each_lit_context, which only restarts at
+            // a segment boundary between real literals.
+            if (token.length > 0 && segment != lit_segment) {
                 lit_segment = segment;
                 previous = 0;
             }
@@ -619,30 +606,73 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
 // Estimated payload of one variant, in bytes.
 [[nodiscard]] double estimate_payload(const StreamEstimate& estimate, bool lit_ctx,
                                       std::uint8_t ctx_bits, std::uint32_t lanes,
-                                      std::uint32_t segments) {
+                                      std::uint32_t segments, bool sparse_tables) {
+    // Table cost is aggregated over the block, exactly like pack_block decides
+    // it: min(sum of the sparse sizes, 512 per table) when sparse is allowed.
+    std::size_t sparse_total = 0;
+    std::size_t table_total = 0;
+    const auto add_table = [&](const std::array<std::uint64_t, rans::kSymbols>& histogram) {
+        if (histogram_empty(histogram)) {
+            return;
+        }
+        std::size_t present = 0;
+        for (const std::uint64_t count : histogram) {
+            if (count != 0) {
+                ++present;
+            }
+        }
+        sparse_total += kSymbolBitmapBytes + 2 * present;
+        ++table_total;
+    };
+
     const double frame = 4.0 + 8.0 * static_cast<double>(lanes);
     std::size_t present_streams = 0;
     double bytes = static_cast<double>(kHeaderSize);
 
     if (estimate.lit_total > 0) {
         ++present_streams;
+        const std::size_t context_count = std::size_t{1} << ctx_bits;
         if (lit_ctx) {
-            bytes += static_cast<double>((std::size_t{1} << ctx_bits) + 7) / 8.0;
-            for (std::size_t context = 0; context < kMaxContexts; ++context) {
-                if (estimate.lit_totals[context] == 0) {
+            bytes += static_cast<double>(detail::lit_presence_size(ctx_bits));
+            const std::uint64_t lit0 = estimate.lit_totals[0];  // before pooling
+            // The encoder's deterministic selection, on a copy of the estimate
+            // histograms (the selection may normalise context 0).
+            std::vector<std::array<std::uint64_t, rans::kSymbols>> histograms = estimate.lit;
+            std::vector<std::uint64_t> totals = estimate.lit_totals;
+            std::array<std::uint8_t, detail::kLitPresenceBytes> presence{};
+            detail::lit_select_contexts(histograms, totals, ctx_bits, sparse_tables, presence);
+
+            // Context 0 (possibly the pooled order-0 model) codes its own
+            // literals and every escaped one; a present context codes its own.
+            const double pooled = entropy_bytes(histograms[0], totals[0]);
+            double coded = 0.0;
+            if (totals[0] != 0) {
+                add_table(histograms[0]);
+                coded += static_cast<double>(lit0) * pooled / static_cast<double>(totals[0]);
+            }
+            for (std::size_t context = 1; context < context_count; ++context) {
+                if (totals[context] == 0) {
                     continue;
                 }
-                bytes += entropy_bytes(estimate.lit[context], estimate.lit_totals[context]) +
-                         static_cast<double>(kTableBytes);
+                if (detail::lit_present(presence.data(), context) != 0) {
+                    coded += entropy_bytes(histograms[context], totals[context]);
+                    add_table(histograms[context]);
+                } else {
+                    // Escape to context 0 (order-1); unreachable for k <= 3.
+                    coded += static_cast<double>(totals[context]) * pooled /
+                             static_cast<double>(totals[0]);
+                }
             }
+            bytes += coded;
         } else {
             std::array<std::uint64_t, rans::kSymbols> pooled{};
-            for (std::size_t context = 0; context < kMaxContexts; ++context) {
+            for (std::size_t context = 0; context < context_count; ++context) {
                 for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
                     pooled[symbol] += estimate.lit[context][symbol];
                 }
             }
-            bytes += entropy_bytes(pooled, estimate.lit_total) + static_cast<double>(kTableBytes);
+            add_table(pooled);
+            bytes += entropy_bytes(pooled, estimate.lit_total);
         }
         bytes += static_cast<double>(estimate.lit_non_empty_segments) * frame;
     }
@@ -657,9 +687,13 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
         for (const std::uint64_t count : histogram) {
             total += count;
         }
-        bytes += entropy_bytes(histogram, total) + static_cast<double>(kTableBytes) +
+        add_table(histogram);
+        bytes += entropy_bytes(histogram, total) +
                  static_cast<double>(estimate.non_empty_segments[stream]) * frame;
     }
+    bytes += sparse_tables
+                 ? static_cast<double>(std::min(sparse_total, kDenseTableBytes * table_total))
+                 : static_cast<double>(kDenseTableBytes * table_total);
     // Directory: one 8-byte record per (present stream, segment).
     bytes += static_cast<double>(present_streams * segments * 8);
     return bytes;
@@ -673,9 +707,7 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                                                  bool expansion_differs,
                                                  std::span<const std::byte> data,
                                                  const BlockStats& stats, const Config& config,
-                                                 std::uint8_t presence, std::uint32_t segments) {
-    const Features heuristic = choose_features(stats, presence, config);
-
+                                                 std::size_t presence, std::uint32_t segments) {
     StreamEstimate rep_estimate;
     accumulate_estimate(tokens, data, true, config.segment_shift, config.lit_ctx_bits, rep_estimate);
     StreamEstimate plain_estimate;
@@ -694,7 +726,8 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
                 continue;
             }
             const double cost = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
-                                                 config.lit_ctx_bits, config.lanes, segments);
+                                                 config.lit_ctx_bits, config.lanes, segments,
+                                                 config.sparse_tables);
             if (cost < best_cost) {
                 second_cost = best_cost;
                 best_cost = cost;
@@ -704,10 +737,15 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
             }
         }
     }
+    if (config.lit_ctx_bits >= 4) {
+        // Order-1: the heuristic is not calibrated for hundreds of contexts,
+        // the benefit estimate always wins here.
+        return best_features;
+    }
     if (best_cost * (1.0 + kEstimateMargin) <= second_cost) {
         return best_features;
     }
-    return heuristic;
+    return choose_features(stats, presence, config);
 }
 
 // Buffers reused across pack_block calls: the per-lane encoder regions and the
@@ -722,8 +760,9 @@ struct PackScratch {
 // frames. The feature choice only affects this stage; the token streams come
 // from the LZ parse.
 [[nodiscard]] Status pack_block(const TokenStreams& streams, const BlockHeader& base, bool lit_ctx,
-                                std::uint8_t ctx_bits, std::uint32_t lanes, Backend* entropy_backend,
-                                PackScratch& scratch, std::vector<std::byte>& out) {
+                                std::uint8_t ctx_bits, std::uint32_t lanes, bool allow_sparse,
+                                Backend* entropy_backend, PackScratch& scratch,
+                                std::vector<std::byte>& out) {
     BlockHeader header = base;
     header.stream_mask = stream_mask_of(streams);
     header.flags = base.flags;
@@ -739,9 +778,44 @@ struct PackScratch {
     std::array<FrequencyTable, kStreamCount> tables{};
     LitModel lit_model;
     const ModelOutcome model_outcome = build_block_models(
-        entropy_backend, streams, ctx_bits, lit_ctx, header.stream_mask, tables, lit_model);
+        entropy_backend, streams, ctx_bits, lit_ctx, allow_sparse, header.stream_mask, tables,
+        lit_model);
     if (!ok(model_outcome.status)) {
         return model_outcome.status;
+    }
+    const std::size_t context_count = std::size_t{1} << ctx_bits;
+
+    // One sparse/dense decision for the whole block (the flag is block-wide):
+    // the sparse layout wins when the bitmaps plus the present frequencies of
+    // every table are smaller than 512 bytes per table. Only a configuration
+    // that allows it may produce the flag, so the parameter block always
+    // carries it.
+    bool sparse = false;
+    if (allow_sparse) {
+        std::size_t sparse_total = 0;
+        std::size_t table_total = 0;
+        const auto add_table = [&sparse_total, &table_total](const rans::FrequencyTable& table) {
+            sparse_total += table_size(table, true);
+            ++table_total;
+        };
+        for (std::size_t index = 0; index < kStreamCount; ++index) {
+            if ((header.stream_mask & stream_bit(index)) == 0) {
+                continue;
+            }
+            if (index == 0 && lit_ctx) {
+                for (std::size_t context = 0; context < context_count; ++context) {
+                    if (lit_model.has_table(context)) {
+                        add_table(lit_model.tables[context]);
+                    }
+                }
+            } else {
+                add_table(tables[index]);
+            }
+        }
+        sparse = table_total != 0 && sparse_total < kDenseTableBytes * table_total;
+        if (sparse) {
+            header.flags = static_cast<std::uint8_t>(header.flags | kHdrFlagSparseTables);
+        }
     }
 
     // A backend encodes from the seam's models, so the CPU encoder models are
@@ -751,7 +825,7 @@ struct PackScratch {
     // of the frame loop.
     const bool use_backend = entropy_backend != nullptr;
     std::array<rans::EncodeModel, kStreamCount> encode_models{};
-    std::optional<std::array<rans::EncodeModel, kMaxContexts>> lit_encode_models;
+    std::optional<std::vector<rans::EncodeModel>> lit_encode_models;
     if (!use_backend) {
         for (std::size_t index = 0; index < kStreamCount; ++index) {
             if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -766,9 +840,9 @@ struct PackScratch {
             }
         }
         if (lit_ctx) {
-            lit_encode_models.emplace();
-            for (std::size_t context = 0; context < kMaxContexts; ++context) {
-                if ((lit_model.presence & (1u << context)) == 0) {
+            lit_encode_models.emplace(context_count);
+            for (std::size_t context = 0; context < context_count; ++context) {
+                if (!lit_model.has_table(context)) {
                     continue;
                 }
                 if (rans::build_encode_model(lit_model.tables[context], params,
@@ -789,17 +863,11 @@ struct PackScratch {
     out.reserve(header_bytes.size() + stream_count * kTableBytes + entry_count * 8);
     out.insert(out.end(), header_bytes.begin(), header_bytes.end());
 
-    const std::size_t context_count = std::size_t{1} << ctx_bits;
     if (lit_ctx) {
-        const std::size_t bitmap_bytes = (context_count + 7) / 8;
-        std::vector<std::byte> bitmap(bitmap_bytes, std::byte{0});
-        for (std::size_t context = 0; context < context_count; ++context) {
-            if ((lit_model.presence & (1u << context)) != 0) {
-                bitmap[context / 8] = static_cast<std::byte>(byte_value(bitmap[context / 8]) |
-                                                            (1u << (context % 8)));
-            }
+        const std::size_t bitmap_bytes = detail::lit_presence_size(ctx_bits);
+        for (std::size_t byte = 0; byte < bitmap_bytes; ++byte) {
+            out.push_back(static_cast<std::byte>(lit_model.presence[byte]));
         }
-        out.insert(out.end(), bitmap.begin(), bitmap.end());
     }
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
@@ -807,12 +875,12 @@ struct PackScratch {
         }
         if (index == 0 && lit_ctx) {
             for (std::size_t context = 0; context < context_count; ++context) {
-                if ((lit_model.presence & (1u << context)) != 0) {
-                    append_table(lit_model.tables[context], out);
+                if (lit_model.has_table(context)) {
+                    append_table(lit_model.tables[context], sparse, out);
                 }
             }
         } else {
-            append_table(tables[index], out);
+            append_table(tables[index], sparse, out);
         }
     }
     const std::size_t directory_offset = out.size();
@@ -828,7 +896,8 @@ struct PackScratch {
     ContextModel context_model;
     if (use_backend && lit_ctx) {
         context_model.ctx_bits = ctx_bits;
-        context_model.presence = lit_model.presence;
+        context_model.presence = std::span<const std::uint8_t>(
+            lit_model.presence.data(), detail::lit_presence_size(ctx_bits));
         context_model.tables =
             std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
     }
@@ -836,7 +905,8 @@ struct PackScratch {
     struct PendingEncode {
         std::uint32_t raw_size = 0;
         std::uint32_t slot = 0;
-        std::size_t entry = 0;  // index of the directory record
+        std::uint32_t slot_size = 0;  // worst-case frame size reserved at `slot`
+        std::size_t entry = 0;        // index of the directory record
     };
     std::vector<EncodeFrameJob> frame_jobs;
     std::vector<PendingEncode> pending;
@@ -867,16 +937,21 @@ struct PackScratch {
                     job.table_index = static_cast<std::uint32_t>(index);
                     job.context = (index == 0 && lit_ctx) ? &context_model : nullptr;
                     job.symbols = slice;
+                    // Worst case of the encoder: header plus two payload bytes per symbol.
+                    const std::uint64_t slot_size = 4 + 8ull * lanes + 2ull * raw_size;
+                    if (slot_size > std::numeric_limits<std::uint32_t>::max() - slot_total) {
+                        return Status::kInvalid;  // the seam addresses slots with u32
+                    }
                     job.out_offset = static_cast<std::uint32_t>(slot_total);
                     frame_jobs.push_back(job);
-                    pending.push_back(PendingEncode{raw_size, job.out_offset, entry_index});
-
-                    // Worst case of the encoder: header plus two payload bytes per symbol.
-                    slot_total += 4 + 8ull * lanes + 2ull * raw_size;
+                    pending.push_back(PendingEncode{raw_size, job.out_offset,
+                                                    static_cast<std::uint32_t>(slot_size),
+                                                    entry_index});
+                    slot_total += slot_size;
                     total_symbols += raw_size;
                 } else {
                     std::byte* record = out.data() + directory_offset + entry_index * 8;
-                    detail::store_u32_le(record, raw_size);
+                    store_u32_le(record, raw_size);
                     Status status = Status::kInvalid;
                     if (index == 0 && lit_ctx) {
                         status =
@@ -894,13 +969,13 @@ struct PackScratch {
                     if (frame.size() > std::numeric_limits<std::uint32_t>::max()) {
                         return Status::kInvalid;
                     }
-                    detail::store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
+                    store_u32_le(record + 4, static_cast<std::uint32_t>(frame.size()));
                     // `record` is dead after this insert may reallocate `out`.
                     out.insert(out.end(), frame.begin(), frame.end());
                 }
             } else if (!use_backend) {
                 std::byte* record = out.data() + directory_offset + entry_index * 8;
-                detail::store_u32_le(record, 0);
+                store_u32_le(record, 0);
             }
             ++entry_index;
             offset += raw_size;
@@ -932,12 +1007,13 @@ struct PackScratch {
         for (std::size_t index = 0; index < pending.size(); ++index) {
             const PendingEncode& item = pending[index];
             const std::uint32_t frame_size = written[index];
-            if (frame_size == 0) {
+            // A backend is untrusted: its frame must fit the slot reserved for it.
+            if (frame_size == 0 || frame_size > item.slot_size) {
                 return Status::kInvalid;
             }
             std::byte* record = out.data() + directory_offset + item.entry * 8;
-            detail::store_u32_le(record, item.raw_size);
-            detail::store_u32_le(record + 4, frame_size);
+            store_u32_le(record, item.raw_size);
+            store_u32_le(record + 4, frame_size);
             out.insert(out.end(), slot_buffer.begin() + item.slot,
                        slot_buffer.begin() + item.slot + frame_size);
         }
@@ -945,18 +1021,53 @@ struct PackScratch {
     return Status::kOk;
 }
 
+// Whether a match really reproduces the input: the decoder copies the source
+// forward, so an overlapping match is periodic with period `distance` and
+// every destination byte must equal the input byte `distance` back. memcmp is
+// exact only when the ranges do not overlap; overlapping matches compare byte
+// by byte (the source may reach into the region being written).
+[[nodiscard]] bool match_reproduces(std::span<const std::byte> data, const Token& token) noexcept {
+    const std::byte* const destination = data.data() + token.position;
+    const std::byte* const source = destination - token.distance;
+    if (token.distance >= token.length) {
+        return std::memcmp(destination, source, token.length) == 0;
+    }
+    for (std::uint32_t index = 0; index < token.length; ++index) {
+        if (destination[index] != source[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Cheap trust check of a backend-produced token sequence: positions are
-// monotone and gapless, the tokens cover the block exactly, every token stays
-// in bounds and every match is representable. The CPU parser guarantees all of
-// it; a backend is untrusted, and a garbage sequence would underflow stats_of
-// or index past the streams in build_streams.
-[[nodiscard]] bool tokens_are_consistent(const std::vector<Token>& tokens, std::uint32_t size,
-                                        std::uint8_t segment_shift) noexcept {
+// monotone and gapless, the tokens cover the block exactly, they spell the §5
+// grammar (a literal run opens the sequence and precedes every match, no two
+// runs in a row, no tail run at the block end), every token stays in bounds,
+// every match is representable and every match reproduces the input bytes.
+// The CPU parser guarantees all of it; a backend is untrusted, and a garbage
+// sequence would underflow stats_of, index past the streams in build_streams
+// or decode to different bytes than the ones it was parsed from.
+[[nodiscard]] bool tokens_are_consistent(const std::vector<Token>& tokens,
+                                        std::span<const std::byte> data,
+                                        std::uint8_t segment_shift,
+                                        std::uint32_t max_window) noexcept {
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
     const std::uint32_t segments = num_segments(size, segment_shift);
+    std::uint32_t reps[4] = {1, 1, 1, 1};  // the decoder's MTF state
     std::uint64_t cursor = 0;
+    bool expect_literal = true;
     for (const Token& token : tokens) {
-        if (token.position != cursor) {
-            return false;  // monotone and gapless
+        if (token.position != cursor || token.position >= size) {
+            // Monotone, gapless, and no token may start at or after the block
+            // end (a zero-length tail there would index past the streams).
+            return false;
+        }
+        // Token grammar of docs/DGLZ2.md §5: the decoder reads one LL value
+        // per match, so the sequence is exactly L M L M ... with the runs
+        // possibly empty and the trailing run optional.
+        if ((token.kind == Token::Kind::kLiteralRun) != expect_literal) {
+            return false;
         }
         const std::uint64_t end = static_cast<std::uint64_t>(token.position) + token.length;
         if (end > size) {
@@ -966,17 +1077,44 @@ struct PackScratch {
             return false;
         }
         if (token.kind == Token::Kind::kMatch) {
-            // A REP match writes no distance bytes and may be as short as
-            // kMinMatch; a new distance stays at kMinMatchEnc (docs/DGLZ2.md
-            // §5.1). The CPU parser emits exactly this.
+            // A REP match may be as short as kMinMatch (3): it spends no
+            // distance bytes. A new-distance match needs kMinMatchEnc (4).
             const std::uint32_t min_length =
                 token.rep_index >= 0 ? lz::kMinMatch : lz::kMinMatchEnc;
             if (token.length < min_length || token.distance == 0 ||
-                token.distance > token.position || token.rep_index < -1 ||
+                token.distance > token.position || token.distance > max_window ||
+                token.rep_index < -1 ||
                 token.rep_index >= static_cast<std::int8_t>(kRepCount)) {
                 return false;
             }
-        } else if (token.kind != Token::Kind::kLiteralRun) {
+            if (!match_reproduces(data, token)) {
+                return false;  // the decoder would write other bytes here
+            }
+            expect_literal = true;
+            if (token.rep_index >= 0) {
+                const std::size_t index = static_cast<std::size_t>(token.rep_index);
+                if (reps[index] != token.distance) {
+                    return false;  // the REP code must match the MTF state
+                }
+                for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                    if (reps[earlier] == token.distance) {
+                        return false;  // not the canonical (earliest) slot
+                    }
+                }
+                const std::uint32_t chosen = reps[index];
+                for (std::size_t slot = index; slot > 0; --slot) {
+                    reps[slot] = reps[slot - 1];
+                }
+                reps[0] = chosen;
+            } else {
+                for (std::size_t slot = 3; slot > 0; --slot) {
+                    reps[slot] = reps[slot - 1];
+                }
+                reps[0] = token.distance;
+            }
+        } else if (token.kind == Token::Kind::kLiteralRun) {
+            expect_literal = false;
+        } else {
             return false;
         }
         cursor = end;
@@ -1007,7 +1145,7 @@ struct PackScratch {
         }
         if (outcome.error == BackendError::kOk && ok(outcome.status) &&
             (!tokens.empty() || data.empty()) &&
-            tokens_are_consistent(tokens, static_cast<std::uint32_t>(data.size()), segment_shift)) {
+            tokens_are_consistent(tokens, data, segment_shift, options.max_window)) {
             // An empty or inconsistent sequence cannot be a real parse: a
             // buggy backend falls back instead of producing a corrupt payload.
             return tokens;
@@ -1072,14 +1210,19 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         // only, not a full token-stream build.
         std::vector<std::byte> literals;
         std::vector<std::uint32_t> lit_segments;
-        collect_lit(tokens, data, config.segment_shift, base.num_segments, stats.literals, literals,
-                    lit_segments);
-        const std::uint8_t presence =
-            config.lit_ctx_bits > 0 ? lit_presence(literals, lit_segments, config.lit_ctx_bits) : 0;
+        if (!collect_lit(tokens, data, config.segment_shift, base.num_segments, stats.literals,
+                         literals, lit_segments)) {
+            return {Status::kInvalid, {}};
+        }
+        std::array<std::uint8_t, detail::kLitPresenceBytes> presence{};
+        const std::size_t context_count_present =
+            config.lit_ctx_bits > 0
+                ? lit_presence(literals, lit_segments, config.lit_ctx_bits, presence)
+                : 0;
         const bool has_short = stats.short_matches > 0;
         candidates.push_back(choose_features_estimated(tokens, has_short ? expanded_view() : tokens,
-                                                       has_short, data, stats, config, presence,
-                                                       base.num_segments));
+                                                       has_short, data, stats, config,
+                                                       context_count_present, base.num_segments));
     }
 
     TokenStreams streams;
@@ -1100,8 +1243,9 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         if (!ok(stream_status)) {
             return {stream_status, {}};
         }
-        const Status pack_status = pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits,
-                                              config.lanes, entropy_backend, pack_scratch, packed);
+        const Status pack_status =
+            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes,
+                       config.sparse_tables, entropy_backend, pack_scratch, packed);
         if (!ok(pack_status)) {
             return {pack_status, {}};
         }
@@ -1182,8 +1326,16 @@ private:
 
 Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                                  const CodecParams& params, std::uint32_t max_block_size,
-                                 Backend* entropy_backend, TokenBlock& out) {
-    if (params.version != kCodecParamsVersion) {
+                                 Backend* entropy_backend, TokenBlock& out,
+                                 std::uint64_t max_memory_bytes = 0,
+                                 DecodeWorkspace* workspace = nullptr) {
+    // Every scratch buffer of the block lives in the workspace: an external
+    // one (batch decode) keeps its allocations across blocks, a local one
+    // behaves exactly like the previous stack locals.
+    DecodeWorkspace local;
+    DecodeWorkspace& ws = workspace != nullptr ? *workspace : local;
+
+    if (!is_supported_params_version(params.version)) {
         // Unknown version: a feature of a later format, not corruption (the
         // same domain as decode_params() and the DGLZ v1 decoder).
         return Status::kUnsupported;
@@ -1212,6 +1364,11 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
     const bool rep = (header.flags & kHdrFlagRep) != 0;
     const bool lit_ctx = (header.flags & kHdrFlagLitCtx) != 0;
+    const bool sparse_tables = (header.flags & kHdrFlagSparseTables) != 0;
+    if (sparse_tables && (params.flags & kFlagSparseTables) == 0) {
+        // The header may not enable what the parameter block forbids.
+        return Status::kInvalid;
+    }
     if (rep && (params.flags & kFlagRep) == 0) {
         return Status::kInvalid;
     }
@@ -1227,20 +1384,33 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
     std::size_t cursor = kHeaderSize;
 
+    // The token streams are filled in place: when the workspace keeps them
+    // from the previous block, their vectors keep their capacity.
+    TokenStreams& streams = out.streams;
+    for (std::vector<std::byte>& data : streams.data) {
+        data.clear();
+    }
+    for (std::vector<std::uint32_t>& sizes : streams.segment_sizes) {
+        sizes.clear();
+    }
+    streams.resize_segments(header.num_segments);
+
     // LIT context presence bitmap, then the context tables.
-    LitModel lit_model;
+    LitModel& lit_model = ws.lit_model;
+    lit_model.presence.fill(0);
     lit_model.ctx_bits = params.lit_ctx_bits;
     const std::size_t context_count = std::size_t{1} << params.lit_ctx_bits;
+    const bool compact_lit = params.lit_ctx_bits >= 4;
     if (lit_ctx) {
-        const std::size_t bitmap_bytes = (context_count + 7) / 8;
+        const std::size_t bitmap_bytes = detail::lit_presence_size(params.lit_ctx_bits);
         if (payload.size() - cursor < bitmap_bytes) {
             return Status::kTruncated;
         }
-        std::uint8_t presence = 0;
         for (std::size_t context = 0; context < context_count; ++context) {
             const std::uint8_t value = byte_value(payload[cursor + context / 8]);
             if ((value & (1u << (context % 8))) != 0) {
-                presence = static_cast<std::uint8_t>(presence | (1u << context));
+                lit_model.presence[context / 8] = static_cast<std::uint8_t>(
+                    lit_model.presence[context / 8] | (1u << (context % 8)));
             }
         }
         const std::uint8_t last = byte_value(payload[cursor + bitmap_bytes - 1]);
@@ -1248,28 +1418,80 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
             return Status::kInvalid;  // reserved bits of the bitmap
         }
         cursor += bitmap_bytes;
-        lit_model.presence = presence;
+
+        // Only what this block uses is (re)sized: the vectors keep their
+        // capacity across blocks and are overwritten, never cleared. Without
+        // LIT_CTX nothing is built at all.
+        lit_model.tables.resize(context_count);
+        if (compact_lit) {
+            // Compact model: 256 cum + 1024 coarse entries per context.
+            if (lit_model.cum.size() < context_count * detail::kLitSymbols) {
+                lit_model.cum.resize(context_count * detail::kLitSymbols);
+            }
+            if (lit_model.coarse.size() < context_count * detail::kLitCoarseBuckets) {
+                lit_model.coarse.resize(context_count * detail::kLitCoarseBuckets);
+            }
+        } else if (lit_model.luts.size() < context_count) {
+            lit_model.luts.resize(context_count);  // the v2 full-LUT behaviour
+        }
     }
 
+    // Reads one frequency table (dense or sparse, by the block flag) and
+    // derives either the decode LUT (ctx_bits <= 3) or the compact cum+coarse
+    // model (ctx_bits >= 4).
+    const auto read_lit_table = [&](std::size_t context) -> Status {
+        FrequencyTable& table = lit_model.tables[context];
+        const Status status = read_table(payload, cursor, sparse_tables, table);
+        if (!ok(status)) {
+            return status;
+        }
+        rans::build_cum(table.freq, table.cum);
+        if (!compact_lit) {
+            if (rans::build_lut(table, rans::kScale, lit_model.luts[context]) != rans::Status::kOk) {
+                return Status::kInvalid;
+            }
+            return Status::kOk;
+        }
+        std::uint16_t* const cum = lit_model.cum.data() + context * detail::kLitSymbols;
+        std::uint16_t* const coarse = lit_model.coarse.data() + context * detail::kLitCoarseBuckets;
+        if (detail::lit_build_cum(table.freq.data(), cum) != rans::kScale) {
+            return Status::kInvalid;
+        }
+        detail::lit_build_coarse(cum, coarse);
+        return Status::kOk;
+    };
+
+    // Reads one plain-stream table and derives its decode LUT.
+    const auto read_codec_table = [&](FrequencyTable& table, DecodeTable& lut) -> Status {
+        const Status status = read_table(payload, cursor, sparse_tables, table);
+        if (!ok(status)) {
+            return status;
+        }
+        rans::build_cum(table.freq, table.cum);
+        if (rans::build_lut(table, rans::kScale, lut) != rans::Status::kOk) {
+            return Status::kInvalid;
+        }
+        return Status::kOk;
+    };
+
     std::array<FrequencyTable, kStreamCount> tables{};
-    std::array<DecodeTable, kStreamCount> luts{};
+    std::array<DecodeTable, kStreamCount>& luts = ws.luts;
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) == 0) {
             continue;
         }
         if (index == to_index(StreamIndex::kLit) && lit_ctx) {
             for (std::size_t context = 0; context < context_count; ++context) {
-                if ((lit_model.presence & (1u << context)) == 0) {
+                if (!lit_model.has_table(context)) {
                     continue;
                 }
-                const Status status =
-                    read_table(payload, cursor, lit_model.tables[context], lit_model.luts[context]);
+                const Status status = read_lit_table(context);
                 if (!ok(status)) {
                     return status;
                 }
             }
         } else {
-            const Status status = read_table(payload, cursor, tables[index], luts[index]);
+            const Status status = read_codec_table(tables[index], luts[index]);
             if (!ok(status)) {
                 return status;
             }
@@ -1280,15 +1502,14 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     if (entry_count > (payload.size() - cursor) / 8) {
         return Status::kTruncated;
     }
-    std::vector<SegmentEntry> directory(entry_count);
+    ws.directory.clear();
+    ws.directory.resize(entry_count);
+    std::vector<SegmentEntry>& directory = ws.directory;
     for (SegmentEntry& entry : directory) {
-        entry.raw_size = detail::load_u32_le(payload.data() + cursor);
-        entry.comp_size = detail::load_u32_le(payload.data() + cursor + 4);
+        entry.raw_size = load_u32_le(payload.data() + cursor);
+        entry.comp_size = load_u32_le(payload.data() + cursor + 4);
         cursor += 8;
     }
-
-    TokenStreams streams;
-    streams.resize_segments(header.num_segments);
 
     // First pass over the directory: validate every record (raw sizes, the
     // global raw budget and each frame size) before anything is reserved. A
@@ -1338,6 +1559,19 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     if (frame_cursor != payload.size()) {
         return Status::kCorrupt;  // bytes after the last frame
     }
+    if (max_memory_bytes != 0) {
+        // Estimated peak of this block before anything large is allocated:
+        // the token streams (one byte per raw symbol), the entropy arena (the
+        // same symbols decoded once) and the output block. raw_budget already
+        // passed the 4N bound above, so 2 * raw_budget + expected_size cannot
+        // overflow.
+        const std::uint64_t peak = 2 * raw_budget + expected_size;
+        if (peak > max_memory_bytes) {
+            // Same status as every other StreamLimits violation: there is no
+            // separate "limit exceeded" status in the codec domain.
+            return Status::kInvalid;
+        }
+    }
     for (std::size_t index = 0; index < kStreamCount; ++index) {
         if ((header.stream_mask & stream_bit(index)) != 0) {
             streams.data[index].reserve(static_cast<std::size_t>(stream_sizes[index]));
@@ -1349,20 +1583,24 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     // into the streams afterwards, so a backend does one round trip per stage
     // instead of one per frame.
     ContextModel context_model;
-    context_model.ctx_bits = params.lit_ctx_bits;
-    context_model.presence = lit_model.presence;
-    context_model.tables =
-        std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
+    if (lit_ctx) {
+        // The backend indexes `tables` by the presence bitmap: both must be
+        // complete for this block.
+        if (lit_model.tables.size() < context_count) {
+            return Status::kInvalid;
+        }
+        context_model.ctx_bits = params.lit_ctx_bits;
+        context_model.presence = std::span<const std::uint8_t>(
+            lit_model.presence.data(), detail::lit_presence_size(params.lit_ctx_bits));
+        context_model.tables =
+            std::span<const rans::FrequencyTable>(lit_model.tables.data(), context_count);
+    }
 
-    struct PendingFrame {
-        std::size_t stream = 0;
-        std::uint32_t segment = 0;
-        std::uint32_t raw_size = 0;
-        std::uint32_t out_offset = 0;
-    };
     FrameView frame;
-    std::vector<DecodeFrameJob> frame_jobs;
-    std::vector<PendingFrame> pending;
+    std::vector<DecodeFrameJob>& frame_jobs = ws.frame_jobs;
+    std::vector<PendingFrame>& pending = ws.pending;
+    frame_jobs.clear();
+    pending.clear();
     frame_jobs.reserve(entry_count);
     pending.reserve(entry_count);
     std::uint64_t total_raw = 0;
@@ -1422,7 +1660,8 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
         return Status::kCorrupt;  // bytes after the last frame
     }
 
-    std::vector<std::byte> token_buffer(static_cast<std::size_t>(total_raw));
+    std::vector<std::byte>& token_buffer = ws.token_buffer;
+    token_buffer.resize(static_cast<std::size_t>(total_raw));
     if (!frame_jobs.empty()) {
         const DecodeJob job{lanes, std::span<const rans::FrequencyTable>(tables), frame_jobs,
                             total_raw};
@@ -1439,7 +1678,6 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
     }
 
     out.header = header;
-    out.streams = std::move(streams);
     return Status::kOk;
 }
 
@@ -1585,10 +1823,11 @@ Status decode_token_streams_impl(std::span<const std::byte> payload, std::uint32
 
 Status decode_impl(std::span<const std::byte> payload, std::uint32_t expected_size,
                    const CodecParams& params, std::uint32_t max_block_size,
-                   Backend* entropy_backend, std::vector<std::byte>& out) {
+                   Backend* entropy_backend, std::uint64_t max_memory_bytes,
+                   std::vector<std::byte>& out) {
     TokenBlock block;
     const Status status = decode_token_streams_impl(payload, expected_size, params, max_block_size,
-                                                    entropy_backend, block);
+                                                    entropy_backend, block, max_memory_bytes);
     if (!ok(status)) {
         return status;
     }
@@ -1623,7 +1862,13 @@ CodecParams params_of(const Config& config) noexcept {
         params.lanes = 0;
         return params;
     }
-    params.version = kCodecParamsVersion;
+    // Version 3 whenever a v3 feature is requested. v2 is written only for
+    // sparse_tables = false && lit_ctx_bits <= 3 (docs/DGLZ2.md §3); the
+    // default (sparse tables on) is v3, and a v2 decoder cannot read it.
+    // kCodecParamsVersion is the maximum; checks go through
+    // is_supported_params_version().
+    const bool v3_feature = config.sparse_tables || config.lit_ctx_bits > kV2MaxLitCtxBits;
+    params.version = v3_feature ? kCodecParamsVersion : kMinSupportedParamsVersion;
     params.lanes = static_cast<std::uint8_t>(config.lanes);  // validated 1..32
     params.flags = kFlagLz;
     if (config.rep) {
@@ -1631,6 +1876,10 @@ CodecParams params_of(const Config& config) noexcept {
     }
     if (config.lit_ctx_bits > 0) {
         params.flags = static_cast<std::uint8_t>(params.flags | kFlagLitCtx);
+    }
+    if (config.sparse_tables) {
+        // The permission, not the per-block decision: a block may still be dense.
+        params.flags = static_cast<std::uint8_t>(params.flags | kFlagSparseTables);
     }
     params.segment_shift = config.segment_shift;
     params.lit_ctx_bits = config.lit_ctx_bits;
@@ -1650,8 +1899,8 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
                   Backend* entropy_backend) {
     try {
         std::vector<std::byte> out;
-        const Status status =
-            decode_impl(payload, expected_size, params, max_block_size, entropy_backend, out);
+        const Status status = decode_impl(payload, expected_size, params, max_block_size,
+                                          entropy_backend, process_decode_memory_limit(), out);
         if (!ok(status)) {
             return {status, {}};
         }
@@ -1671,7 +1920,7 @@ Status decode_token_streams(std::span<const std::byte> payload, std::uint32_t ex
                             std::uint32_t max_block_size, Backend* entropy_backend) {
     try {
         return decode_token_streams_impl(payload, expected_size, params, max_block_size,
-                                         entropy_backend, out);
+                                         entropy_backend, out, process_decode_memory_limit());
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }
@@ -1746,11 +1995,60 @@ Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> 
         TokenBlock block;
         const Status status =
             decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
-                                      max_block_size, nullptr, block);
+                                      max_block_size, nullptr, block,
+                                      process_decode_memory_limit());
         if (!ok(status)) {
             return status;
         }
         return reconstruct_into_impl(block, params, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status decompress_into(std::span<const std::byte> payload, std::span<std::byte> out,
+                       const CodecParams& params, std::uint32_t max_block_size,
+                       DecodeWorkspace& workspace) noexcept {
+    if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;
+    }
+    try {
+        // Same sequence as the plain path, but every scratch buffer of the
+        // block (and of the entropy backend, which is per thread) survives
+        // into the next call.
+        const Status status =
+            decode_token_streams_impl(payload, static_cast<std::uint32_t>(out.size()), params,
+                                      max_block_size, nullptr, workspace.block,
+                                      process_decode_memory_limit(), &workspace);
+        if (!ok(status)) {
+            return status;
+        }
+        return reconstruct_into_impl(workspace.block, params, out);
+    } catch (const std::bad_alloc&) {
+        return Status::kOutOfMemory;
+    }
+}
+
+Status decompress_into_limited(std::span<const std::byte> payload, std::span<std::byte> out,
+                               const CodecParams& params, std::uint32_t max_block_size,
+                               std::uint64_t max_memory_bytes,
+                               DecodeWorkspace* workspace) noexcept {
+    if (out.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::kInvalid;
+    }
+    try {
+        // max_memory_bytes is passed as given: 0 disables the check, the
+        // caller (the stream layer) has already resolved StreamLimits and the
+        // process-wide default.
+        DecodeWorkspace local;
+        DecodeWorkspace& ws = workspace != nullptr ? *workspace : local;
+        const Status status = decode_token_streams_impl(
+            payload, static_cast<std::uint32_t>(out.size()), params, max_block_size, nullptr,
+            ws.block, max_memory_bytes, &ws);
+        if (!ok(status)) {
+            return status;
+        }
+        return reconstruct_into_impl(ws.block, params, out);
     } catch (const std::bad_alloc&) {
         return Status::kOutOfMemory;
     }

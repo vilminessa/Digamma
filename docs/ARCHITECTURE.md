@@ -4,7 +4,8 @@ How the source tree is organised, which layer may use which, and where the
 extension points are. The normative format and codec rules live in
 [FORMAT.md](FORMAT.md), [DGLZ.md](DGLZ.md), [DGLZ2.md](DGLZ2.md) and
 [CLI.md](CLI.md); the reasoning behind the big choices is recorded in
-[adr/](adr/). When several branches work on the tree at once,
+[adr/](adr/), and the planned work in [ROADMAP.md](ROADMAP.md). When several
+branches work on the tree at once,
 [PARALLEL-DEVELOPMENT.md](PARALLEL-DEVELOPMENT.md) defines which files each
 branch owns and how changes are merged.
 
@@ -42,8 +43,8 @@ branch owns and how changes are merged.
 | codec/lz | `src/codec/lz`, `include/digamma/codec/lz`, `include/digamma/codec/detail/lz` | LZ match finder, parser, encoder/decoder and the six token streams. `lz/common.hpp` is the public constants header; the machinery is in `detail/lz`. |
 | codec/rans | `src/codec/rans`, `include/digamma/codec/rans`, `include/digamma/codec/detail/rans` | rANS entropy coder: frequency normalisation, reciprocal, interleaved lanes, frame serialisation. `rans/common.hpp` and `rans/codec.hpp` are public; the model and serialisation live in `detail/rans`. |
 | codec/dglz | `src/codec/dglz`, `include/digamma/codec/dglz` | Assembles LZ + rANS into the DGLZ block payload (`docs/DGLZ.md`). Its `compress_with`/`decompress_with` is a local two-id switch (`0x00`, `0x10`) used by codec-level tests - not the container registry. |
-| codec/dglz2 | `src/codec/dglz2`, `include/digamma/codec/dglz2` | Second-generation codec (`docs/DGLZ2.md`): REP distances, LIT contexts, adaptive feature selection, params v2. |
-| codec/media | `src/codec/media`, `include/digamma/codec/media` | Media wrapper codec (`0x12`, `docs/MEDIA.md`): self-describing versioned payload, per-entry recipes, recipe 0 = one DGLZ2 stream or the raw stream (STORE fallback). Its `Params` is the inner DGLZ2 v2 parameter block. |
+| codec/dglz2 | `src/codec/dglz2`, `include/digamma/codec/dglz2` | Second-generation codec (`docs/DGLZ2.md`): REP distances, LIT contexts, adaptive feature selection, params v2/v3. |
+| codec/media | `src/codec/media`, `include/digamma/codec/media` | Media wrapper codec (`0x12`, `docs/MEDIA.md`): self-describing versioned payload, per-entry recipes, recipe 0 = one DGLZ2 stream or the raw stream (STORE fallback). Its `Params` is the inner DGLZ2 parameter block (v2/v3). |
 | codec/stream | `src/codec/stream`, `include/digamma/codec/stream.hpp`, `include/digamma/codec/detail/stream` | Streaming API over the block codecs (`CompressStream`, `DecompressStream`) and the batch decoder (`BatchDecoder`, `decode_batch`); the block-prefix scanner lives in `detail/stream`. |
 | format | `src/format`, `include/digamma/format` | `.v6` structures: FileHeader, Footer, chunks, TOC, BLKX, block headers, serialisation, reader/writer primitives, format errors. `format::ByteSource` (span and file sources) is the random-access input shared with the core reader. |
 | core | `src/core`, `include/digamma/core` | The archive pipeline: create, list, extract, test, inspect; the container codec registry (`codec_registry.cpp`); compression/overwrite policies; progress and cancellation; resource limits. |

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "digamma/codec/dglz.hpp"
+#include "digamma/codec/media/media.hpp"
 #include "digamma/version.hpp"
 
 // Supplied by the parent build from its project() version, so the header is
@@ -102,7 +103,26 @@ int main() {
         }
     }
 
-    // 4. A truncated payload is rejected instead of being decoded.
+    // 4. Media wrapper: compress -> params_of -> decompress.
+    {
+        const media::Config config;
+        const media::Result compressed = media::compress(input, config);
+        if (!compressed.ok()) {
+            const std::string_view status = to_string(compressed.status);
+            std::fprintf(stderr, "media::compress status: %.*s\n", static_cast<int>(status.size()),
+                         status.data());
+        }
+        ok = check(compressed.ok(), "media::compress") && ok;
+        if (compressed.ok()) {
+            const media::Params params = media::params_of(config);
+            const media::Result decompressed =
+                media::decompress(compressed.bytes, input_size, params);
+            ok = check(decompressed.ok(), "media::decompress") && ok;
+            ok = check(decompressed.bytes == input, "media round trip") && ok;
+        }
+    }
+
+    // 5. A truncated payload is rejected instead of being decoded.
     {
         const dglz::Result compressed = dglz::compress(input);
         ok = check(compressed.ok(), "compress for the truncation case") && ok;
@@ -113,7 +133,7 @@ int main() {
         }
     }
 
-    // 5. Streaming API: compress in 1 KiB blocks, then decode the stream back.
+    // 6. Streaming API: compress in 1 KiB blocks, then decode the stream back.
     {
         constexpr std::uint32_t kBlock = 1024;
         std::vector<std::byte> stream_bytes;
@@ -180,7 +200,7 @@ int main() {
         ok = check(restored == input, "stream round trip") && ok;
     }
 
-    // 6. Batch decoder: STORE and DGLZ in one call, straight into the outputs.
+    // 7. Batch decoder: STORE and DGLZ in one call, straight into the outputs.
     {
         const dglz::Result compressed = dglz::compress(input);
         ok = check(compressed.ok(), "compress for the batch") && ok;

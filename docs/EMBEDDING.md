@@ -59,7 +59,7 @@ metadata needed to decode it. For every block keep:
 | --- | --- | --- |
 | codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` media wrapper (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`); `0x12` is not in the umbrella dispatcher or the `.v6` registry yet |
 | uncompressed size | `std::uint32_t` | required by the block entry points, `push_block` and the batch decoder (the streaming `push` takes it from the payload prefix) |
-| codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 v2 block), serialised with `encode_params` |
+| codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 parameter block), serialised with `encode_params` |
 
 The 24-byte parameter block is **not** inside the payload. It belongs in your
 container's codec table (in `.v6` that is the codec table inside the TOC chunk;
@@ -121,12 +121,20 @@ in-place reconstruction.
 
 `Config` holds the tuning knobs (`max` preset, `lanes`, `segment_shift`,
 `max_window`, `max_block_size`, and for DGLZ2 `rep`, `lit_ctx_bits`,
-`adaptive`). `validate()` checks them; the entry points return `kInvalid` for
-an invalid configuration.
+`adaptive`, `parse_mode`, `optimal_window`, `sparse_tables`). `validate()`
+checks them; the entry points return `kInvalid` for an invalid configuration.
+The DGLZ2 defaults are `sparse_tables = true` (params v3, sparse tables allowed)
+and `lit_ctx_bits = 3` (order-1 contexts 4..8 are opt-in).
 
 `dglz2::params_of(config)` produces the parameter block that describes how to
 decode blocks written with that configuration; `dglz::encode_params` /
 `decode_params` and the `dglz2` equivalents serialise and validate it.
+
+DGLZ2 parameter blocks exist in versions 2 and 3: both are 24 bytes and both
+decode, v3 adds the `SPARSE_TABLES` flag and the order-1 context range. The
+encoder writes version 3 by default; version 2 is written only when no v3
+feature is requested (`sparse_tables = false` with `lit_ctx_bits <= 3`), and
+then the tables are dense.
 
 `digamma/version.hpp` is installed with the package and provides
 `DIGAMMA_VERSION_STRING`, `DIGAMMA_VERSION_MAJOR/MINOR/PATCH` and
@@ -409,8 +417,9 @@ Two versioning axes are independent:
   `find_package` requests accept the same minor version and a compatible patch
   (`SameMinorVersion`). `DIGAMMA_CODEC_API_VERSION` (in the umbrella header)
   is bumped on incompatible API changes.
-- **Payload formats**: DGLZ v1, DGLZ2 v2 and their parameter blocks have their
-  own format versions. A future library release that keeps the API can still
+- **Payload formats**: DGLZ v1, the DGLZ2 payload (header version 2) and its
+  parameter blocks (versions 2 and 3) have their own format versions. A future
+  library release that keeps the API can still
   add or change a codec version; always check the params version and the
   payload header when mixing writers and readers. The format specifications in
   `docs/` are normative and stable per format version.

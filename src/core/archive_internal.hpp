@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,6 +45,10 @@ struct OpenedArchive {
     // Per block: false when BLKF_CHECKSUM is set but checksum_alg is not
     // implemented in this build (algorithms 2..4 are reserved in v1).
     std::vector<bool> checksum_supported;
+    // format::ArchiveReader is not thread-safe (one seekable byte source).
+    // Every read through it must hold this mutex; decompression happens
+    // outside it, so parallel decoders only serialise the actual I/O.
+    std::shared_ptr<std::mutex> read_mutex = std::make_shared<std::mutex>();
 };
 
 // Validates the header, locates the footer, decodes the TOC (which carries the

@@ -13,12 +13,13 @@
 // size, so the same chain budget explores better candidates.
 //
 // A second, chainless head4[1 << (hash_bits - 2)] holds the newest position
-// with a given 4-byte hash. It is probed once before the chain walk: a 4-byte
-// match at a new distance never appears in the 5-byte chain (its 5th byte
-// differs), and every position of the h5 chain also shares the 4-byte prefix,
-// so the h4 head is never older than the h5 head for a true match. A quarter
-// of the size of head keeps the extra memory at 2^(bits-2) entries instead of
-// doubling the head table.
+// with a given 4-byte hash. Both find_best and find_pareto probe it once
+// before the chain walk: a 4-byte match at a new distance never appears in the
+// 5-byte chain (its 5th byte differs). Every inserted position with the same
+// 4 bytes updates the same head4 bucket, so for a true match the h4 head is
+// never older than an h5 candidate; hash collisions only make a candidate miss
+// the byte-wise match_length check. A quarter of the size of head keeps the
+// extra memory at 2^(bits-2) entries instead of doubling the head table.
 
 #include <algorithm>
 #include <bit>
@@ -56,6 +57,12 @@ struct Match {
     std::uint32_t distance = 0;
 };
 
+// One non-dominated (length, distance) pair of a position.
+struct MatchCandidate {
+    std::uint32_t length = 0;
+    std::uint32_t distance = 0;
+};
+
 class MatchFinder {
 public:
     MatchFinder(std::span<const std::byte> data, MatchFinderParams params,
@@ -80,6 +87,15 @@ public:
     // Same search with the hash bucket of `position` already known.
     [[nodiscard]] std::optional<Match> find_best(std::uint32_t position, std::uint32_t hash,
                                                 std::uint32_t max_len) const;
+
+    // Enumerates the Pareto front of matches at `position`: every candidate is
+    // non-dominated, i.e. a shorter one is always closer, so longer lengths
+    // trade against larger distances. Written to `out` ordered by decreasing
+    // length (at most out.size() of them), the walk stops at nice_len like
+    // find_best. Returns the number of candidates written. Used by the optimal
+    // parse only; find_best is unchanged.
+    std::size_t find_pareto(std::uint32_t position, std::uint32_t hash, std::uint32_t max_len,
+                            std::span<MatchCandidate> out) const;
 
     // Length of the match between candidate and position (overlap included),
     // capped at max_len. `best_len` is the length already found at position:

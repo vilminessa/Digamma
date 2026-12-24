@@ -63,7 +63,8 @@ gitignored too.
   (LF, 4-space indent, 2-space indent for YAML/JSON).
 - Language policy: English for the container and CLI specifications, the CLI
   output, `README.md` and ADRs; Russian for the codec specifications
-  (`docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`, `docs/LZ.md`).
+  (`docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`, `docs/LZ.md`,
+  `docs/MEDIA.md`).
 - Follow the surrounding code: `[[nodiscard]]` on fallible returns, `Result`
   / status types instead of exceptions across API boundaries, no raw owning
   pointers, explicit little-endian serialisation.
@@ -87,7 +88,8 @@ Normative format and codec rules belong in `docs/FORMAT.md`, `docs/DGLZ.md`
 
 If your change alters documented behaviour, update the matching document
 (`docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/RANS.md`,
-`docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`).
+`docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`, `docs/EMBEDDING.md`,
+`docs/MEDIA.md`, `docs/DATA-TYPES.md`, `docs/ROADMAP.md`).
 
 ## Changelog
 

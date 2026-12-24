@@ -1,6 +1,6 @@
 #pragma once
 
-// DGLZ2 block codec (codec id 0x11, params version 2).
+// DGLZ2 block codec (codec id 0x11, params versions 2 and 3).
 //
 // compress() parses the block with the DGLZ2 match finder/parser, splits the
 // tokens over eight streams, normalises one rANS model per stream (one per LIT
@@ -31,8 +31,14 @@ namespace digamma::codec::dglz2 {
 
 // Encoder settings. `max` selects the "max" preset (lazy2 parsing, all four
 // repeat candidates, longer chains); otherwise "fast". `rep` enables repeat
-// distances and `lit_ctx_bits` enables context-modelled literals (0 = off).
-// `segment_shift` is the segment size (16 => 64 KiB, 0 => one segment).
+// distances and `lit_ctx_bits` enables context-modelled literals (0 = off,
+// 1..3 = v2 context bits, 4..8 = order-1 contexts, opt-in and only in a v3
+// parameter block).
+// `segment_shift` is the segment size (16 => 64 KiB, 0 => one segment). The
+// default is 0: every frame repeats its 4 + 8*lanes byte header, so one frame
+// per stream is a large ratio win (sweep: never worse, +3-4% on text/json,
+// +14-17% on prose, +27-31% on test-data/text.txt); decode parallelism is kept
+// across the blocks of a batch. Set 16 to trade ratio for more frames.
 //
 // With `adaptive` (the default) the encoder may disable REP and LIT contexts
 // per block when they are not expected to pay off: a heuristic for blocks
@@ -42,12 +48,26 @@ namespace digamma::codec::dglz2 {
 struct Config {
     bool max = false;
     std::uint32_t lanes = rans::kDefaultLanes;
-    std::uint8_t segment_shift = 16;
+    std::uint8_t segment_shift = 0;
     std::uint32_t max_window = lz::kMaxWindow;
     std::uint32_t max_block_size = kMaxBlockSize;
     bool rep = true;
     std::uint8_t lit_ctx_bits = 3;
     bool adaptive = true;
+    // Parser selection (opt-in): kAuto keeps the greedy priced walk of the max
+    // preset, kOptimal runs the windowed optimal DP with `optimal_window`
+    // positions of look-ahead, kGreedy forces the walk. Informational in the
+    // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
+    ParseMode parse_mode = ParseMode::kAuto;
+    std::uint32_t optimal_window = 4096;
+    // Allow the sparse frequency-table layout (params v3). The block decides
+    // by the canonical rule once its models are built, so the payload may stay
+    // dense; the parameter block always records the permission.
+    //
+    // On by default: the ratio gate measured no corpus worse and large wins
+    // (text_256k -78.7%, test-data/text.txt -50.6%, prose_1m -27.8%,
+    // json_256k -71.9%). Set false to write the v2 dense layout (params v2).
+    bool sparse_tables = true;
 
     // Checks every field this version defines. compress(), decompress() and
     // params_of() reject an invalid configuration.
@@ -55,7 +75,7 @@ struct Config {
         if (lanes == 0 || lanes > rans::kMaxLanes) {
             return Status::kInvalid;
         }
-        if (segment_shift != 0 && segment_shift != kDefaultSegmentShift) {
+        if (segment_shift != 0 && segment_shift != kSegmentedShift) {
             return Status::kInvalid;
         }
         if (max_window == 0 || max_window > lz::kMaxWindow) {
@@ -64,7 +84,9 @@ struct Config {
         if (max_block_size == 0) {
             return Status::kInvalid;
         }
-        if (lit_ctx_bits > kMaxLitCtxBits) {
+        if (lit_ctx_bits > 8) {
+            // Order-1 contexts: up to one table per previous byte. Values 4..8
+            // require a v3 parameter block (params_of decides the version).
             return Status::kInvalid;
         }
         return Status::kOk;
@@ -74,6 +96,16 @@ struct Config {
 // Blocks up to this size are packed twice (all requested features and none)
 // and the smaller payload wins; larger blocks use the heuristic only.
 inline constexpr std::uint32_t kAutoTrialLimit = 512u * 1024u;
+
+// Order-1 LIT context width used by the ratio report (opt-in). k = 8 measured
+// a +4.5% micro gain over k = 3 in the gate (k = 4: +3.9%), but the 0.6 pp
+// margin over k = 4 sits inside the MDE (1.62% proxy) and the 1.5% MDE target
+// was not strictly met, so this is a recommendation, not a default:
+// Config::lit_ctx_bits stays 3 and default archives stay readable by a v2
+// decoder (only the dense sparse_tables=false layout is v2 anyway). The gate
+// numbers were measured with adaptive = false (or blocks <= 512 KiB) before
+// the LIT estimate was fixed.
+inline constexpr std::uint8_t kOrder1LitCtxBits = 8;
 
 // Common shape of a codec call that returns a byte buffer
 // (digamma/codec/status.hpp).

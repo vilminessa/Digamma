@@ -149,6 +149,7 @@ TEST(prefix_dglz2_matches_the_decoder) {
         Variant{true, 0, false, 4},                         // rep only
         Variant{false, 3, false, 4},                        // lit ctx only
         Variant{true, 1, false, 8},                         // fewer contexts
+        Variant{true, 8, false, 8},                         // order-1: 32-byte bitmap
     };
     for (const std::vector<std::byte>& data : corpora()) {
         for (const Variant& variant : variants) {
@@ -159,6 +160,14 @@ TEST(prefix_dglz2_matches_the_decoder) {
             config.lanes = variant.lanes;
             check_payload_v2(data, config);
         }
+        // Sparse frequency tables: the scanner parses them incrementally.
+        dglz2::Config sparse;
+        sparse.sparse_tables = true;
+        sparse.adaptive = false;
+        sparse.rep = true;
+        sparse.lit_ctx_bits = 1;
+        check_payload_v2(data, sparse);
+
         // Segment layouts and the max preset are encoded in the payload too.
         for (const std::uint8_t segment_shift : {std::uint8_t{0}, std::uint8_t{16}}) {
             dglz2::Config config;
@@ -178,7 +187,7 @@ TEST(prefix_rejects_bad_params) {
     REQUIRE_EQ(v1.status, Status::kOk);
     dglz2::Config forced;
     forced.adaptive = false;  // keep LIT contexts in the payload
-    forced.lit_ctx_bits = dglz2::kMaxLitCtxBits;
+    forced.lit_ctx_bits = dglz2::kV2MaxLitCtxBits;
     const dglz2::Result v2 = dglz2::compress(data, forced);
     REQUIRE_EQ(v2.status, Status::kOk);
 

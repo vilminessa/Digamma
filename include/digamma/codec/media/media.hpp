@@ -36,8 +36,8 @@ inline constexpr std::uint8_t kPayloadVersion = 1;
 // Recipe 0: one stream per entry over the whole entry, DGLZ2-coded or stored.
 inline constexpr std::uint8_t kRecipeDglz2 = 0;
 
-// The TOC parameter block is the 24-byte DGLZ2 v2 block (docs/DGLZ2.md §3):
-// recipe 0 hands it to its inner DGLZ2 stream.
+// The TOC parameter block is the 24-byte DGLZ2 parameter block, v2 or v3
+// (docs/DGLZ2.md §3): recipe 0 hands it to its inner DGLZ2 stream.
 inline constexpr std::size_t kCodecParamsSize = dglz2::kCodecParamsSize;
 
 using Status = codec::Status;

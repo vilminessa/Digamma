@@ -44,30 +44,53 @@ constexpr std::size_t kStreamCount = 8;
     }
 }
 
-// Expands the seam's context model into the CPU LitModel (tables, prefix sums
-// and the decode LUTs). The caller keeps it for the whole call: every LIT frame
-// of one block shares the model.
+// Expands the seam's context model into the CPU LitModel (tables plus the
+// decode LUTs for ctx_bits <= 3 or the compact cum+coarse model above). The
+// caller keeps it for the whole call: every LIT frame of one block shares the
+// model.
 [[nodiscard]] bool expand_context(const ContextModel& model, LitModel& lit) {
-    if (model.ctx_bits > 3) {
-        // LitModel holds at most 2^3 contexts; the public seam could hand us
-        // more, so reject it before indexing (and before the shift below).
+    if (model.ctx_bits > 8) {
+        return false;  // LitModel holds at most 2^8 contexts
+    }
+    const std::size_t presence_bytes = detail::lit_presence_size(model.ctx_bits);
+    const std::size_t context_count = detail::lit_context_count(model.ctx_bits);
+    if (model.presence.size() < presence_bytes || model.tables.size() < context_count) {
         return false;
     }
-    lit = LitModel{};
+    // The tables and LUTs may come from a previous block: overwrite them in
+    // place (build_lut keeps the capacity) instead of resetting the vectors.
     lit.ctx_bits = model.ctx_bits;
-    lit.presence = model.presence;
-    const std::size_t context_count = std::size_t{1} << model.ctx_bits;
-    if (model.tables.size() < context_count) {
-        return false;
+    lit.presence.fill(0);
+    for (std::size_t byte = 0; byte < presence_bytes; ++byte) {
+        lit.presence[byte] = model.presence[byte];
+    }
+    lit.tables.resize(context_count);
+    lit.luts.clear();
+    lit.cum.clear();
+    lit.coarse.clear();
+    const bool compact = model.ctx_bits >= 4;
+    if (compact) {
+        lit.cum.assign(context_count * detail::kLitSymbols, 0);
+        lit.coarse.assign(context_count * detail::kLitCoarseBuckets, 0);
+    } else {
+        lit.luts.resize(context_count);
     }
     for (std::size_t context = 0; context < context_count; ++context) {
-        if (((static_cast<unsigned>(model.presence) >> context) & 1u) == 0u) {
+        if (!lit.has_table(context)) {
             continue;
         }
         lit.tables[context] = model.tables[context];
         rans::build_cum(lit.tables[context].freq, lit.tables[context].cum);
-        if (rans::build_lut(lit.tables[context], rans::kScale, lit.luts[context]) !=
-            rans::Status::kOk) {
+        if (compact) {
+            std::uint16_t* const cum = lit.cum.data() + context * detail::kLitSymbols;
+            std::uint16_t* const coarse =
+                lit.coarse.data() + context * detail::kLitCoarseBuckets;
+            if (detail::lit_build_cum(lit.tables[context].freq.data(), cum) != rans::kScale) {
+                return false;
+            }
+            detail::lit_build_coarse(cum, coarse);
+        } else if (rans::build_lut(lit.tables[context], rans::kScale, lit.luts[context]) !=
+                   rans::Status::kOk) {
             return false;
         }
     }
@@ -90,26 +113,8 @@ constexpr std::size_t kStreamCount = 8;
     return true;
 }
 
-// Visits every literal with its LIT context: the high ctx_bits of the previous
-// literal, restarted at every segment (the reference rule of the codec).
-template <typename Visit>
-void for_each_lit_context(std::span<const std::byte> literals,
-                          std::span<const std::uint32_t> segments, std::uint8_t ctx_bits,
-                          Visit&& visit) {
-    std::size_t offset = 0;
-    for (const std::uint32_t raw : segments) {
-        std::uint8_t previous = 0;
-        for (std::uint32_t index = 0; index < raw; ++index) {
-            const std::uint8_t value = std::to_integer<std::uint8_t>(literals[offset + index]);
-            const std::uint8_t context =
-                ctx_bits == 0 ? std::uint8_t{0}
-                              : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
-            visit(context, value);
-            previous = value;
-        }
-        offset += raw;
-    }
-}
+// Visits every literal with its LIT context: the reference rule lives in
+// detail::for_each_lit_context (lit_tables.hpp), shared with the codec.
 
 class CpuEntropyBackend final : public Backend {
 public:
@@ -120,7 +125,7 @@ public:
                                            LitTables& lit) override {
         ++metrics_.model_calls;
         if (job.streams.size() != kStreamCount || tables.size() != kStreamCount ||
-            job.ctx_bits > 3) {
+            job.ctx_bits > 8) {
             return {BackendError::kOk, Status::kInvalid};
         }
         for (std::size_t index = 0; index < kStreamCount; ++index) {
@@ -138,20 +143,32 @@ public:
         if (!job.lit_ctx) {
             return {BackendError::kOk, Status::kOk};
         }
-        std::array<std::array<std::uint64_t, rans::kSymbols>, 8> histogram{};
-        std::array<std::uint64_t, 8> totals{};
-        for_each_lit_context(
+        // The per-segment literal counts must describe exactly the LIT stream.
+        std::uint64_t lit_segments_total = 0;
+        for (const std::uint32_t raw : job.lit_segments) {
+            lit_segments_total += raw;
+        }
+        if (lit_segments_total != job.streams[0].size()) {
+            return {BackendError::kOk, Status::kInvalid};
+        }
+        const std::size_t context_count = detail::lit_context_count(job.ctx_bits);
+        // Heap: up to 256 contexts of 256 counters.
+        std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
+        std::vector<std::uint64_t> totals(context_count, 0);
+        detail::for_each_lit_context(
             job.streams[0], job.lit_segments, job.ctx_bits,
             [&histogram, &totals](std::uint8_t context, std::uint8_t value) {
                 ++histogram[context][value];
                 ++totals[context];
             });
-        const std::size_t context_count = std::size_t{1} << job.ctx_bits;
+        // The same deterministic selection as the codec's direct path.
+        detail::lit_select_contexts(histogram, totals, job.ctx_bits, job.sparse_tables,
+                                    lit.presence);
+        lit.tables.resize(context_count);
         for (std::size_t context = 0; context < context_count; ++context) {
-            if (totals[context] == 0) {
+            if (detail::lit_present(lit.presence.data(), context) == 0) {
                 continue;
             }
-            lit.presence = static_cast<std::uint8_t>(lit.presence | (1u << context));
             if (rans::normalize(histogram[context], totals[context], rans::kScale,
                                 lit.tables[context].freq) != rans::Status::kOk) {
                 return {BackendError::kOk, Status::kInvalid};
@@ -179,7 +196,7 @@ public:
             return {BackendError::kOk, Status::kInvalid};
         }
         built_.fill(false);
-        LitModel lit_model;
+        LitModel& lit_model = lit_model_;
         bool lit_built = false;
         const rans::CoderParams params;
         for (const DecodeFrameJob& item : job.frames) {
@@ -210,7 +227,7 @@ public:
                     }
                     lit_built = true;
                 }
-                std::vector<std::byte> decoded;
+                std::vector<std::byte>& decoded = lit_decoded_;
                 const Status status =
                     decode_lit(frame.state, frame.lane_len, frame.payload, frame.raw_size,
                                max_output, lit_model, params, job.lanes, decoded);
@@ -265,7 +282,7 @@ public:
         }
         const rans::CoderParams params;
         LitModel lit_model;
-        std::array<rans::EncodeModel, kMaxContexts> lit_encode_models{};
+        std::vector<rans::EncodeModel> lit_encode_models;
         bool lit_built = false;
         rans::EncoderOutput encoded;
         std::vector<std::byte> frame;
@@ -281,9 +298,11 @@ public:
                     if (!expand_context(*item.context, lit_model)) {
                         return {BackendError::kOk, Status::kInvalid};
                     }
-                    const std::size_t context_count = std::size_t{1} << lit_model.ctx_bits;
+                    const std::size_t context_count =
+                        detail::lit_context_count(lit_model.ctx_bits);
+                    lit_encode_models.resize(context_count);
                     for (std::size_t context = 0; context < context_count; ++context) {
-                        if ((lit_model.presence & (1u << context)) == 0) {
+                        if (!lit_model.has_table(context)) {
                             continue;
                         }
                         if (rans::build_encode_model(lit_model.tables[context], params,
@@ -334,6 +353,10 @@ private:
     Metrics metrics_{};
     std::array<rans::DecodeTable, 8> luts_{};  // one per DGLZ2 stream
     std::array<bool, 8> built_{};
+    // Reused across calls: the LIT model and the decoded literal buffer keep
+    // their capacity instead of being rebuilt for every block.
+    LitModel lit_model_{};
+    std::vector<std::byte> lit_decoded_;
 };
 
 // Reference block backend: the same decode_token_streams + reconstruct_into
@@ -385,19 +408,24 @@ private:
 };
 
 // Reference parse backend: the codec's own CPU parser, exactly the direct path
-// compress() took before the seam. It never declines and never throws.
+// compress() took before the seam. It never declines and never throws: an
+// allocation failure of the parser is reported as kOutOfMemory.
 class CpuParseBackend final : public ParseBackend {
 public:
     [[nodiscard]] const char* name() const noexcept override { return "cpu"; }
 
     [[nodiscard]] ParseOutcome parse(const ParseJob& job,
                                      std::vector<Token>& tokens) override {
-        ++metrics_.calls;
-        tokens = codec::dglz2::parse(job.data, job.options);
-        metrics_.bytes += job.data.size();
-        metrics_.tokens += tokens.size();
-        ++metrics_.accelerated_calls;
-        return {BackendError::kOk, Status::kOk};
+        try {
+            ++metrics_.calls;
+            tokens = codec::dglz2::parse(job.data, job.options);
+            metrics_.bytes += job.data.size();
+            metrics_.tokens += tokens.size();
+            ++metrics_.accelerated_calls;
+            return {BackendError::kOk, Status::kOk};
+        } catch (const std::bad_alloc&) {
+            return {BackendError::kOk, Status::kOutOfMemory};
+        }
     }
 
     [[nodiscard]] ParseMetrics take_metrics() noexcept override {

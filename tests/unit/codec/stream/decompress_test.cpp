@@ -59,6 +59,21 @@ Attempt attempt_decode(std::span<const std::byte> bytes, DecompressStream& strea
     return attempt;
 }
 
+// Restores the process-wide decode memory cap after the test, also when a
+// REQUIRE throws.
+class ProcessLimitGuard {
+public:
+    ProcessLimitGuard() : previous_(decode_memory_limit()) {}
+    ~ProcessLimitGuard() {
+        set_decode_memory_limit(previous_);
+    }
+    ProcessLimitGuard(const ProcessLimitGuard&) = delete;
+    ProcessLimitGuard& operator=(const ProcessLimitGuard&) = delete;
+
+private:
+    std::uint64_t previous_;
+};
+
 }  // namespace
 
 TEST(decompress_empty_stream) {
@@ -255,6 +270,42 @@ TEST(decompress_limits) {
         DecompressStream decoder = make_decoder(kCodecDglz, limits);
         REQUIRE_EQ(attempt_decode(stream_bytes, decoder).status, Status::kInvalid);
     }
+}
+
+TEST(decompress_decode_memory_limit) {
+    constexpr std::uint32_t kBlock = 16 * 1024;
+    const std::vector<std::byte> data = text_bytes(kBlock);
+    const std::vector<std::byte> stream_bytes = encode_stream(data, kCodecDglz2, kBlock);
+
+    // A cap of one byte is below any block's estimated peak: the block is
+    // refused with the status of every other limit violation.
+    {
+        StreamLimits limits;
+        limits.max_decode_memory = 1;
+        DecompressStream decoder = make_decoder(kCodecDglz2, limits);
+        REQUIRE_EQ(attempt_decode(stream_bytes, decoder).status, Status::kInvalid);
+    }
+    // A generous cap changes nothing.
+    {
+        StreamLimits limits;
+        limits.max_decode_memory = 64u << 20;
+        DecompressStream decoder = make_decoder(kCodecDglz2, limits);
+        REQUIRE(attempt_decode(stream_bytes, decoder).output == data);
+    }
+    // kNoLimit (the default) takes the process-wide default...
+    {
+        const ProcessLimitGuard guard;
+        set_decode_memory_limit(1);
+        DecompressStream decoder = make_decoder(kCodecDglz2);
+        REQUIRE_EQ(attempt_decode(stream_bytes, decoder).status, Status::kInvalid);
+        // ... while an explicit 0 disables the check even then.
+        StreamLimits limits;
+        limits.max_decode_memory = 0;
+        DecompressStream unlimited = make_decoder(kCodecDglz2, limits);
+        REQUIRE(attempt_decode(stream_bytes, unlimited).output == data);
+    }
+    // The guard restored the default.
+    REQUIRE_EQ(decode_memory_limit(), std::uint64_t{0});
 }
 
 TEST(decompress_truncation_at_every_position) {
@@ -542,7 +593,8 @@ TEST(decompress_parameter_matrix) {
         }
     }
     for (const bool rep : {false, true}) {
-        for (const std::uint8_t lit_ctx_bits : {std::uint8_t{0}, std::uint8_t{3}}) {
+        for (const std::uint8_t lit_ctx_bits :
+             {std::uint8_t{0}, std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}}) {
             for (const std::uint8_t segment_shift : {std::uint8_t{0}, std::uint8_t{16}}) {
                 dglz2::Config config;
                 config.lanes = 4;

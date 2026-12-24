@@ -119,6 +119,11 @@ elseif(CASE STREQUAL "add_list_extract")
     run_dgm(0 e archive.v6 -o flat -y)
     expect_content("${work}/flat/a.txt" "alpha\n")
 
+    # Parallel block decoding (-mmt) produces the same files.
+    run_dgm(0 x archive.v6 -o extracted-mt -y -mmt=2)
+    expect_content("${work}/extracted-mt/a.txt" "alpha\n")
+    expect_content("${work}/extracted-mt/b.txt" "beta\n")
+
 elseif(CASE STREQUAL "extract_filters")
     file(WRITE "${work}/keep.txt" "keep\n")
     file(WRITE "${work}/drop.txt" "drop\n")

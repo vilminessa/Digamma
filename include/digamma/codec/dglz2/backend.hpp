@@ -25,10 +25,11 @@ namespace digamma::codec::dglz2 {
 
 // Frequency models of one LIT block: table c belongs to context c (absent
 // contexts keep a zero table), exactly like LitModel. `tables` has 2^ctx_bits
-// entries.
+// entries and `presence` is the ceil(2^ctx_bits / 8)-byte bitmap of context 0
+// first (32 bytes for ctx_bits = 8).
 struct ContextModel {
     std::uint8_t ctx_bits = 0;
-    std::uint8_t presence = 0;
+    std::span<const std::uint8_t> presence;
     std::span<const rans::FrequencyTable> tables;
 };
 
@@ -108,14 +109,18 @@ struct ModelJob {
     std::span<const std::uint32_t> lit_segments;
     std::uint8_t ctx_bits = 0;
     bool lit_ctx = false;
+    // Whether the block may use sparse tables (the selection heuristic then
+    // prices a table as min(512, 32 + 2K) instead of 512).
+    bool sparse_tables = false;
 };
 
 // The LIT tables of a block: table c belongs to context c (absent contexts
-// stay zero). Mirrors the codec's LitModel without its decoder LUTs.
+// stay zero). Mirrors the codec's LitModel without its decoder LUTs; presence
+// is the same 32-byte bitmap.
 struct LitTables {
     std::uint8_t ctx_bits = 0;
-    std::uint8_t presence = 0;
-    std::array<rans::FrequencyTable, 8> tables{};
+    std::array<std::uint8_t, 32> presence{};
+    std::vector<rans::FrequencyTable> tables;
 };
 
 // Result of one build_models() call.
@@ -227,6 +232,8 @@ struct BlockMetrics {
     std::uint64_t calls = 0;
     std::uint64_t accelerated_blocks = 0;
     std::uint64_t raw_bytes = 0;
+    // Kernel-only time of the LZ reconstruction launches (CUDA events).
+    std::uint64_t reconstruct_ns = 0;
 };
 
 class BlockBackend {

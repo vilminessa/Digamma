@@ -20,6 +20,7 @@
 #include "digamma/cuda/dglz2_backend.hpp"
 #include "digamma/cuda/lz_parse.hpp"
 #include "test.hpp"
+#include "token_arena.hpp"
 
 namespace {
 
@@ -116,10 +117,13 @@ std::vector<std::vector<std::byte>> adversarial_inputs() {
 
 void require_same_tokens(const std::vector<digamma::cuda::ParseToken>& gpu,
                          const std::vector<Token>& expected, const char* label,
-                         std::size_t size) {
+                         std::size_t size, const ParseOptions& options) {
     if (gpu.size() != expected.size()) {
-        std::printf("[ DBG ] %s size=%zu: %zu tokens, CPU has %zu\n", label, size, gpu.size(),
-                    expected.size());
+        std::printf("[ DBG ] %s size=%zu chain=%u lazy=%u rep=%d all=%d win=%u: %zu tokens, "
+                    "CPU has %zu\n",
+                    label, size, options.match_finder.max_chain, options.match_finder.lazy,
+                    options.rep ? 1 : 0, options.search_all_reps ? 1 : 0, options.max_window,
+                    gpu.size(), expected.size());
     }
     REQUIRE_EQ(gpu.size(), expected.size());
     for (std::size_t index = 0; index < expected.size(); ++index) {
@@ -129,11 +133,13 @@ void require_same_tokens(const std::vector<digamma::cuda::ParseToken>& gpu,
                           token.position == cpu.position && token.length == cpu.length &&
                           token.distance == cpu.distance && token.rep_index == cpu.rep_index;
         if (!same) {
-            std::printf("[ DBG ] %s size=%zu token %zu: GPU (%u,%u,%u,%u,%d) "
-                        "CPU (%u,%u,%u,%u,%d)\n",
-                        label, size, index, token.kind, token.position, token.length,
-                        token.distance, token.rep_index, static_cast<unsigned>(cpu.kind),
-                        cpu.position, cpu.length, cpu.distance, cpu.rep_index);
+            std::printf("[ DBG ] %s size=%zu chain=%u lazy=%u rep=%d all=%d win=%u token %zu: "
+                        "GPU (%u,%u,%u,%u,%d) CPU (%u,%u,%u,%u,%d)\n",
+                        label, size, options.match_finder.max_chain, options.match_finder.lazy,
+                        options.rep ? 1 : 0, options.search_all_reps ? 1 : 0, options.max_window,
+                        index, token.kind, token.position, token.length, token.distance,
+                        token.rep_index, static_cast<unsigned>(cpu.kind), cpu.position,
+                        cpu.length, cpu.distance, cpu.rep_index);
         }
         REQUIRE(same);
     }
@@ -141,6 +147,36 @@ void require_same_tokens(const std::vector<digamma::cuda::ParseToken>& gpu,
 
 std::uint32_t size32(std::span<const std::byte> data) {
     return static_cast<std::uint32_t>(data.size());
+}
+
+// Many short matches: a repeated 5-byte gram followed by a pseudo-random
+// separator byte forces short matches every few bytes - well above the initial
+// size/4 + 16 token guess. The pseudo-random separators keep long runs from
+// becoming one giant match.
+std::vector<std::byte> dense_match_bytes(std::size_t count) {
+    const char gram[] = {'a', 'b', 'c', 'd', 'e'};
+    std::vector<std::byte> out;
+    out.reserve(count);
+    std::uint32_t state = 0x9E3779B9u;
+    const auto next_separator = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return static_cast<std::byte>(state >> 24);
+    };
+    while (out.size() < count) {
+        for (const char character : gram) {
+            if (out.size() == count) {
+                break;
+            }
+            out.push_back(static_cast<std::byte>(character));
+        }
+        if (out.size() == count) {
+            break;
+        }
+        out.push_back(next_separator());
+    }
+    return out;
 }
 
 }  // namespace
@@ -183,7 +219,8 @@ TEST(cuda_dglz2_decide_matches_cpu) {
                                 static_cast<int>(actual.error()));
                 }
                 REQUIRE(actual.ok());
-                require_same_tokens(actual.value()[0], expected, corpus.name.c_str(), size);
+                require_same_tokens(actual.value()[0], expected, corpus.name.c_str(), size,
+                                    options);
                 ++cases;
             }
         }
@@ -222,7 +259,8 @@ TEST(cuda_dglz2_decide_adversarial) {
             auto actual = digamma::cuda::lz_decide_blocks(
                 std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
             REQUIRE(actual.ok());
-            require_same_tokens(actual.value()[0], expected, "adversarial", data.size());
+            require_same_tokens(actual.value()[0], expected, "adversarial", data.size(),
+                                options);
             ++cases;
         }
     }
@@ -266,7 +304,83 @@ TEST(cuda_dglz2_decide_batches_blocks) {
     REQUIRE(actual.ok());
     REQUIRE_EQ(actual.value().size(), expected.size());
     for (std::size_t index = 0; index < expected.size(); ++index) {
-        require_same_tokens(actual.value()[index], expected[index], "batch", datas[index].size());
+        require_same_tokens(actual.value()[index], expected[index], "batch", datas[index].size(),
+                            options[index]);
+    }
+}
+
+TEST(cuda_dglz2_decide_token_arena_peak) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    auto stream = digamma::cuda::Stream::create();
+    REQUIRE(stream.ok());
+
+    // Text compresses into long matches: the initial guess is enough, so the
+    // single wave allocates a token arena far below the size + 2 worst case.
+    const std::vector<std::byte> data = dglz2_test::text_bytes(256 * 1024);
+    const ParseOptions options;
+    const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
+    digamma::cuda::detail::reset_token_arena_stats();
+    auto decided = digamma::cuda::lz_decide_blocks(
+        std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
+    REQUIRE(decided.ok());
+
+    const std::uint32_t initial = digamma::cuda::detail::initial_token_capacity(data.size());
+    const std::size_t initial_bytes = digamma::cuda::detail::token_arena_bytes(initial);
+    const std::size_t worst_case = digamma::cuda::detail::token_arena_bytes(
+        digamma::cuda::detail::max_token_capacity(data.size()));
+    const auto& stats = digamma::cuda::detail::token_arena_stats();
+    REQUIRE_EQ(stats.allocations.load(), std::uint64_t{1});
+    REQUIRE_EQ(stats.peak_token_bytes.load(), initial_bytes);
+    REQUIRE(stats.peak_token_bytes.load() < worst_case);
+    REQUIRE(stats.peak_arena_bytes.load() < worst_case);
+    std::printf("[ INFO ] 256 KiB text: token arena peak %zu bytes, worst case %zu bytes\n",
+                stats.peak_token_bytes.load(), worst_case);
+}
+
+TEST(cuda_dglz2_decide_batch_with_growth_matches_cpu) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
+    auto stream = digamma::cuda::Stream::create();
+    REQUIRE(stream.ok());
+
+    std::vector<std::vector<std::byte>> datas;
+    datas.push_back(dense_match_bytes(64 * 1024));  // needs arena growth
+    datas.push_back(dglz2_test::text_bytes(32 * 1024));
+    datas.push_back(dglz2_test::random_bytes(32 * 1024, 5));
+
+    std::vector<ParseOptions> options_list;
+    {
+        ParseOptions options;
+        options_list.push_back(options);
+    }
+    {
+        ParseOptions options;
+        options.match_finder = kMaxParams;
+        options.search_all_reps = true;  // cost-aware path
+        options_list.push_back(options);
+    }
+    {
+        ParseOptions options;
+        options.rep = false;
+        options_list.push_back(options);
+    }
+
+    std::vector<digamma::cuda::ParseBlock> blocks;
+    std::vector<std::vector<Token>> expected;
+    for (std::size_t index = 0; index < datas.size(); ++index) {
+        const std::span<const std::byte> data(datas[index].data(), datas[index].size());
+        blocks.push_back(digamma::cuda::ParseBlock{data, to_params(options_list[index], data.size())});
+        expected.push_back(digamma::codec::dglz2::parse(data, options_list[index]));
+    }
+    auto actual = digamma::cuda::lz_decide_blocks(blocks, stream.value());
+    REQUIRE(actual.ok());
+    REQUIRE_EQ(actual.value().size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        require_same_tokens(actual.value()[index], expected[index], "batch growth",
+                            datas[index].size(), options_list[index]);
     }
 }
 
@@ -308,6 +422,10 @@ TEST(cuda_dglz2_parse_backend_payloads_match_cpu) {
             continue;  // the 4 MiB corpus is for throughput, not for every config
         }
         for (const Config& config : configs) {
+            // The max configs are cost-aware and the backend accepts them now
+            // (the priced decide kernel reproduces the greedy pass): the payload
+            // must be the CPU one whether the backend accelerated the parse or
+            // fell back to the CPU parser.
             const auto cpu = digamma::codec::dglz2::compress(corpus.data, config);
             REQUIRE_EQ(cpu.status, Status::kOk);
             const auto gpu = digamma::codec::dglz2::compress(corpus.data, config, nullptr,
@@ -322,8 +440,14 @@ TEST(cuda_dglz2_parse_backend_payloads_match_cpu) {
     const digamma::codec::dglz2::ParseMetrics metrics = parse_backend->take_metrics();
     REQUIRE(metrics.calls > 0);
     REQUIRE(metrics.accelerated_calls > 0);
-    std::printf("[ INFO ] DGLZ2 parse backend payload parity: %llu case(s)\n",
-                static_cast<unsigned long long>(cases));
+    // Every config here is reproducible by the kernel (CostMode::kAuto, no DP):
+    // nothing is declined and the payload parity above is the GPU's own.
+    REQUIRE_EQ(metrics.calls, metrics.accelerated_calls);
+    std::printf("[ INFO ] DGLZ2 parse backend payload parity: %llu case(s), %llu call(s), "
+                "%llu accelerated\n",
+                static_cast<unsigned long long>(cases),
+                static_cast<unsigned long long>(metrics.calls),
+                static_cast<unsigned long long>(metrics.accelerated_calls));
 }
 
 TEST(cuda_dglz2_parse_backend_zero_budget_falls_back) {
@@ -359,11 +483,12 @@ TEST(cuda_dglz2_decide_throughput) {
     options.search_all_reps = true;
 
     // `with_oracle` runs the phase-1 sequential parse on the same block and
-    // compares the tokens. The oracle is one thread over the whole block, so it
-    // is only run at 256 KiB (the largest agreed oracle size) or below. The
-    // periodic text stays at 64 KiB: find_best on periodic data extends to
-    // max_length on every position (an existing phase-2 cost, documented in the
-    // match finder test), which is quadratic and minutes at 4 MiB.
+    // checks it against the CPU reference. The oracle is one thread over the
+    // whole block, so it is only run at 256 KiB (the largest agreed oracle
+    // size) or below. The periodic text stays at 64 KiB: find_best on periodic
+    // data extends to max_length on every position (an existing phase-2 cost,
+    // documented in the match finder test), which is quadratic and minutes at
+    // 4 MiB.
     const auto measure = [&](const char* label, std::span<const std::byte> data,
                              bool with_oracle) {
         const digamma::cuda::ParseBlock block{data, to_params(options, data.size())};
@@ -390,12 +515,17 @@ TEST(cuda_dglz2_decide_throughput) {
         if (!with_oracle) {
             return;
         }
+        // These options are cost-aware: the decision kernel reproduces the
+        // greedy priced pass exactly (lz_pass.cuh rebuilds the Pareto front from
+        // the hash chain), so the oracle's tokens are compared field by field
+        // with the CPU reference, exactly like the decide output.
+        const std::vector<Token> reference = digamma::codec::dglz2::parse(data, options);
         const auto oracle_start = std::chrono::steady_clock::now();
         auto oracle = digamma::cuda::lz_parse_blocks(
             std::span<const digamma::cuda::ParseBlock>(&block, 1), stream.value());
         const auto oracle_stop = std::chrono::steady_clock::now();
         REQUIRE(oracle.ok());
-        REQUIRE(oracle.value()[0].size() == decided.value()[0].size());
+        require_same_tokens(oracle.value()[0], reference, label, data.size(), options);
         const double oracle_ms =
             std::chrono::duration<double, std::milli>(oracle_stop - oracle_start).count();
         std::printf("[ INFO ] oracle %s (%zu KiB): wall %.1f MB/s (%.2f ms)\n", label,

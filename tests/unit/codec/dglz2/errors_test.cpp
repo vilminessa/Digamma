@@ -1,10 +1,13 @@
 // DGLZ2 negative tests: every malformed payload must produce a status, never a
 // crash, an unbounded allocation or a partially decoded block.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <new>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -12,6 +15,7 @@
 #include "digamma/codec/dglz2/backend.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/detail/dglz2/streams.hpp"
+#include "workspace.hpp"  // src/codec/dglz2/workspace.hpp (internal)
 
 // --- failing allocator -------------------------------------------------------
 // Same approach as the DGLZ errors test: replace the global allocation
@@ -163,6 +167,146 @@ public:
     }
 };
 
+// A parse backend whose tokens cover the block and stay in bounds, but whose
+// REP code lies about the MTF state: rep_index 0 while rep[0] is still 1, the
+// distance being 2. Accepting it would make the payload decode to other bytes.
+class LyingRepParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "lying-rep";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, 10));
+        tokens.push_back(digamma::codec::dglz2::Token::match(10, 100, 2, 0));  // rep[0] is 1, not 2
+        tokens.push_back(digamma::codec::dglz2::Token::literal(110, size - 110));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
+// A parse backend that appends a zero-length literal run at the block end: the
+// coverage check alone would accept it, but a token at position == size would
+// index past the streams.
+class TailTokenParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "tail-token";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, size));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(size, 0));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
+// A parse backend that returns two literal runs in a row: the sequence covers
+// the block and stays in bounds, but the decoder reads LL, ML, LL and would
+// produce other bytes (or fail), so it is not a parse of the input.
+class DoubleLiteralParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "double-literal";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, 5));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(5, 5));
+        tokens.push_back(digamma::codec::dglz2::Token::match(10, 4, 1, -1));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(14, size - 14));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
+// A parse backend whose tokens spell the §5 grammar and pass every state
+// check, but whose match does not reproduce the input bytes: the decoder would
+// write the source region instead of the parsed one.
+class LyingMatchParseBackend final : public digamma::codec::dglz2::ParseBackend {
+public:
+    [[nodiscard]] const char* name() const noexcept override {
+        return "lying-match";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseOutcome parse(
+        const digamma::codec::dglz2::ParseJob& job,
+        std::vector<digamma::codec::dglz2::Token>& tokens) override {
+        const auto size = static_cast<std::uint32_t>(job.data.size());
+        tokens.push_back(digamma::codec::dglz2::Token::literal(0, 10));
+        // distance 10 from position 10 is in bounds, but data[10..14) is not
+        // data[0..4).
+        tokens.push_back(digamma::codec::dglz2::Token::match(10, 4, 10, -1));
+        tokens.push_back(digamma::codec::dglz2::Token::literal(14, size - 14));
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ParseMetrics take_metrics() noexcept override {
+        return {};
+    }
+};
+
+// An entropy backend that delegates the model stage to the CPU reference but
+// lies about the size of the encoded frames: zero or larger than the slot the
+// codec reserved for them.
+class LyingFrameSizeBackend final : public digamma::codec::dglz2::Backend {
+public:
+    explicit LyingFrameSizeBackend(std::uint32_t written)
+        : written_(written), cpu_(digamma::codec::dglz2::make_cpu_entropy_backend()) {}
+
+    [[nodiscard]] const char* name() const noexcept override {
+        return "lying-frame-size";
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::ModelOutcome build_models(
+        const digamma::codec::dglz2::ModelJob& job,
+        std::span<digamma::codec::rans::FrequencyTable> tables,
+        digamma::codec::dglz2::LitTables& lit) override {
+        return cpu_->build_models(job, tables, lit);
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::DecodeOutcome decode(
+        const digamma::codec::dglz2::DecodeJob& job, std::span<std::byte> out) override {
+        return cpu_->decode(job, out);
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::EncodeOutcome encode(
+        const digamma::codec::dglz2::EncodeJob& job, std::span<std::byte> payload_out) override {
+        (void)payload_out;
+        for (std::uint32_t& value : job.written) {
+            value = written_;
+        }
+        return {digamma::codec::dglz2::BackendError::kOk, Status::kOk};
+    }
+
+    [[nodiscard]] digamma::codec::dglz2::Metrics take_metrics() noexcept override {
+        return cpu_->take_metrics();
+    }
+
+private:
+    std::uint32_t written_;
+    std::unique_ptr<digamma::codec::dglz2::Backend> cpu_;
+};
+
 FrameSlot last_frame(const std::vector<std::byte>& payload, const Layout& layout) {
     FrameSlot slot;
     std::size_t offset = layout.frames_offset;
@@ -214,8 +358,12 @@ TEST(error_truncated_frames) {
 }
 
 TEST(error_frequency_sum) {
+    // Dense tables: the tables start with the raw frequencies (a sparse table
+    // starts with its 32-byte bitmap, which is a different test).
     const std::vector<std::byte> data = sample();
-    std::vector<std::byte> payload = sample_payload();
+    Config config;
+    config.sparse_tables = false;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     const std::uint16_t frequency = load_u16(payload, layout.tables_offset);
     const std::uint16_t patched = static_cast<std::uint16_t>(frequency + 1);
@@ -269,9 +417,11 @@ TEST(error_raw_size_disagrees_with_frame) {
 
 TEST(error_cumulative_raw_budget) {
     // Two segments of one stream: each raw_size is within N on its own, the
-    // sum is not.
+    // sum is not. Segments are requested explicitly (the default is one).
     const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
-    std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.segment_shift = 16;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     REQUIRE_EQ(layout.num_segments, 2u);
 
@@ -288,7 +438,9 @@ TEST(error_global_raw_budget) {
     // Every stream's first segment claims N symbols: each stream is within the
     // per-stream bound, but together they exceed the global 4N budget.
     const std::vector<std::byte> data = text_bytes(64 * 1024 + 10);
-    std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.segment_shift = 16;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     REQUIRE_EQ(layout.num_segments, 2u);
     std::size_t streams = 0;
@@ -306,6 +458,69 @@ TEST(error_global_raw_budget) {
     }
     REQUIRE(streams >= 5);
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(error_decode_memory_limit_before_allocation) {
+    // A tiny payload that declares a 16 MiB block and a 16 MiB stream: the
+    // decoder must refuse it from the directory alone, before reserving the
+    // stream buffers.
+    const std::vector<std::byte> data = sample();
+    const std::uint32_t declared = 16u << 20;
+    std::vector<std::byte> payload = sample_payload();
+    const Layout layout = layout_of(payload);
+    const std::size_t entry = first_frame_entry(payload, layout);
+    REQUIRE(entry < layout.entry_count);
+    store_u32(payload, 4, declared);                                    // header size
+    store_u32(payload, layout.directory_offset + entry * 8, declared);  // raw_size
+
+    const auto params = params_of(Config{});
+    std::vector<std::byte> out(declared);
+    using digamma::codec::dglz2::decompress_into_limited;
+    using digamma::codec::dglz2::kMaxBlockSize;
+
+    // Below the declared peak, even a failing allocator never sees the
+    // reserve: the answer is the limit status, not out-of-memory.
+    {
+        const FailWindow window(1u << 20);
+        REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 4u << 20),
+                   Status::kInvalid);
+    }
+    // Without the cap the same payload does reserve (and runs out of memory
+    // here) ...
+    {
+        const FailWindow window(1u << 20);
+        REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 0),
+                   Status::kOutOfMemory);
+    }
+    // ... and with real memory it reaches the frame/directory disagreement:
+    // the cap only ever cuts a decode short, it never changes a result.
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 0), Status::kCorrupt);
+}
+
+TEST(decode_memory_limit_boundary) {
+    // The estimate is exact for the three big buffers (streams + arena +
+    // output), so the peak itself passes and one byte less does not.
+    const std::vector<std::byte> data = sample();
+    const std::vector<std::byte> payload = sample_payload();
+    const Layout layout = layout_of(payload);
+    const auto totals = dglz2_test::stream_raw_totals(payload, layout);
+    std::uint64_t raw = 0;
+    for (const std::uint64_t total : totals) {
+        raw += total;
+    }
+    const std::uint64_t peak = 2 * raw + data.size();
+    const auto params = params_of(Config{});
+    std::vector<std::byte> out(data.size());
+    using digamma::codec::dglz2::decompress_into_limited;
+    using digamma::codec::dglz2::kMaxBlockSize;
+
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, peak), Status::kOk);
+    REQUIRE(out == data);
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, peak - 1),
+               Status::kInvalid);
+    // A generous limit decodes the same block.
+    REQUIRE_EQ(decompress_into_limited(payload, out, params, kMaxBlockSize, 1u << 30), Status::kOk);
+    REQUIRE(out == data);
 }
 
 TEST(error_flagged_stream_without_symbols) {
@@ -343,7 +558,7 @@ TEST(error_bad_payload_header) {
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
 
     payload = sample_payload();
-    payload[1] = static_cast<std::byte>(std::to_integer<std::uint8_t>(payload[1]) | 0x10u);  // unknown flag
+    payload[1] = static_cast<std::byte>(std::to_integer<std::uint8_t>(payload[1]) | 0x20u);  // unknown flag
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
 
     payload = sample_payload();
@@ -420,9 +635,12 @@ TEST(error_hostile_state) {
 }
 
 TEST(error_empty_entry_with_frame) {
-    // An entry with raw_size 0 must not claim a frame.
+    // An entry with raw_size 0 must not claim a frame. Two segments are
+    // requested explicitly (the default is one) so an empty entry exists.
     const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
-    std::vector<std::byte> payload = compress_ok(data, Config{});
+    Config config;
+    config.segment_shift = 16;
+    std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     std::size_t empty = layout.entry_count;
     for (std::size_t entry = 0; entry < layout.entry_count; ++entry) {
@@ -505,39 +723,158 @@ TEST(error_parse_backend_tokens_are_validated) {
     REQUIRE(decoded == data);
 }
 
-TEST(parse_backend_accepts_a_three_byte_rep_match) {
-    // The CPU parser may emit a REP match of length 3 (kMinMatch, no distance
-    // bytes): a backend that returns the same must be accepted, not silently
-    // replaced by the CPU parser. A 3-byte match with a NEW distance cannot be
-    // represented and is still rejected, as is an out-of-range REP index.
-    using digamma::codec::dglz2::Token;
-    const std::vector<std::byte> data = dglz2_test::bytes_from("AAAAAAAAAA");
-    const auto size = static_cast<std::uint32_t>(data.size());
-    const std::vector<std::byte> cpu_payload = compress_ok(data, Config{});
+TEST(error_sparse_header_without_params) {
+    // The payload header may not enable sparse tables when the parameter
+    // block does not carry the permission.
+    const std::vector<std::byte> data = text_bytes(5000);
+    Config config;
+    config.sparse_tables = true;
+    config.adaptive = false;
+    config.rep = true;
+    config.lit_ctx_bits = 1;
+    const std::vector<std::byte> payload = compress_ok(data, config);
+    REQUIRE((std::to_integer<std::uint8_t>(payload[1]) &
+             digamma::codec::dglz2::kHdrFlagSparseTables) != 0);
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
 
-    // L(0,1) M(1,3,rep0) L(4,6): a valid sequence the CPU parser would not
-    // produce (it takes one 9-byte match), so acceptance shows as a payload
-    // that differs from the CPU one.
-    FixedParseBackend rep_backend({Token::literal(0, 1), Token::match(1, 3, 1, 0), Token::literal(4, 6)});
-    const auto rep_result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &rep_backend);
-    REQUIRE_EQ(rep_result.status, Status::kOk);
-    REQUIRE(rep_result.bytes != cpu_payload);
-    REQUIRE(decompress_ok(rep_result.bytes, size, params_of(Config{})) == data);
+    digamma::codec::dglz2::CodecParams no_permission = params_of(config);
+    no_permission.flags = static_cast<std::uint8_t>(
+        no_permission.flags & ~digamma::codec::dglz2::kFlagSparseTables);
+    REQUIRE_EQ(decompress(payload, size, no_permission).status, Status::kInvalid);
 
-    // Same shape with a new distance at length 3: rejected, so the payload is
-    // exactly the CPU parse's.
-    FixedParseBackend new_backend({Token::literal(0, 1), Token::match(1, 3, 1, -1), Token::literal(4, 6)});
-    const auto new_result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &new_backend);
-    REQUIRE_EQ(new_result.status, Status::kOk);
-    REQUIRE(new_result.bytes == cpu_payload);
+    // With the permission the same payload decodes.
+    REQUIRE(decompress_ok(payload, size, params_of(config)) == data);
+}
 
-    // A REP index outside 0..3 stays invalid.
-    FixedParseBackend bad_rep_backend(
-        {Token::literal(0, 1), Token::match(1, 3, 1, 4), Token::literal(4, 6)});
-    const auto bad_rep_result =
-        digamma::codec::dglz2::compress(data, Config{}, nullptr, &bad_rep_backend);
-    REQUIRE_EQ(bad_rep_result.status, Status::kOk);
-    REQUIRE(bad_rep_result.bytes == cpu_payload);
+TEST(error_order1_truncated_presence_bitmap) {
+    // The order-1 bitmap is 32 bytes: a cut inside it is truncated, not invalid.
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    std::vector<std::byte> payload = compress_ok(data, config);
+    payload.resize(16 + 10);
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(config)).status,
+               Status::kTruncated);
+}
+
+TEST(error_order1_corrupt_context_table) {
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    config.sparse_tables = false;  // the first table's frequencies start at tables_offset
+    std::vector<std::byte> payload = compress_ok(data, config);
+    const Layout layout = layout_of(payload, 8);
+    const std::uint16_t frequency = load_u16(payload, layout.tables_offset);
+    const std::uint16_t patched = static_cast<std::uint16_t>(frequency + 1);
+    payload[layout.tables_offset] = static_cast<std::byte>(patched & 0xFFu);
+    payload[layout.tables_offset + 1] = static_cast<std::byte>((patched >> 8) & 0xFFu);
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(config)).status,
+               Status::kInvalid);
+}
+
+TEST(error_order1_missing_escape_table) {
+    // Context 0 is the fallback target: removing its table (and its presence
+    // bit, keeping the rest aligned) must be rejected as corrupt.
+    const std::vector<std::byte> data = text_bytes(20000);
+    Config config;
+    config.adaptive = false;
+    config.lit_ctx_bits = 8;
+    config.sparse_tables = false;
+    std::vector<std::byte> payload = compress_ok(data, config);
+    const Layout layout = layout_of(payload, 8);
+    REQUIRE((std::to_integer<std::uint8_t>(payload[layout.bitmap_offset]) & 0x01u) != 0);
+    payload.erase(payload.begin() + static_cast<std::ptrdiff_t>(layout.tables_offset),
+                  payload.begin() + static_cast<std::ptrdiff_t>(layout.tables_offset + 512));
+    payload[layout.bitmap_offset] = static_cast<std::byte>(
+        std::to_integer<std::uint8_t>(payload[layout.bitmap_offset]) & ~0x01u);
+    REQUIRE_EQ(decompress(payload, static_cast<std::uint32_t>(data.size()), params_of(config)).status,
+               Status::kCorrupt);
+}
+
+TEST(error_parse_backend_tail_token_is_validated) {
+    // A zero-length token at position == size is not trusted: the codec falls
+    // back to the CPU parser.
+    const std::vector<std::byte> data = text_bytes(1000);
+    TailTokenParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_parse_backend_rep_tokens_are_validated) {
+    // In-bounds tokens whose REP code contradicts the MTF state are rejected
+    // too: the payload must be the CPU one, not a stream that decodes to other
+    // bytes.
+    const std::vector<std::byte> data = text_bytes(1000);
+    LyingRepParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_parse_backend_grammar_is_validated) {
+    // Two literal runs in a row cover the block and stay in bounds, but the
+    // decoder reads LL, ML, LL: such a sequence decodes to different bytes.
+    // It must fall back to the CPU parse.
+    const std::vector<std::byte> data = text_bytes(1000);
+    DoubleLiteralParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_parse_backend_match_content_is_validated) {
+    // A grammar-valid sequence whose match does not reproduce the input is
+    // rejected as well: the decoder would write the source bytes.
+    const std::vector<std::byte> data = text_bytes(1000);
+    LyingMatchParseBackend backend;
+    const auto with_backend = digamma::codec::dglz2::compress(data, Config{}, nullptr, &backend);
+    REQUIRE_EQ(with_backend.status, Status::kOk);
+    const auto without_backend = digamma::codec::dglz2::compress(data, Config{});
+    REQUIRE_EQ(without_backend.status, Status::kOk);
+    REQUIRE(with_backend.bytes == without_backend.bytes);
+}
+
+TEST(error_entropy_backend_frame_sizes_are_validated) {
+    // A backend is untrusted: a frame size of zero or beyond the reserved slot
+    // is rejected instead of spliced into the payload.
+    const std::vector<std::byte> data = text_bytes(2000);
+    for (const std::uint32_t written : {0u, 0xFFFFFFFFu}) {
+        LyingFrameSizeBackend backend(written);
+        const auto result = digamma::codec::dglz2::compress(data, Config{}, &backend);
+        REQUIRE_EQ(result.status, Status::kInvalid);
+    }
+}
+
+TEST(error_cpu_backend_rejects_bad_frame_offsets) {
+    // The CPU entropy backend re-checks the frame slices of its job: a frame
+    // that starts past the output or claims more raw bytes than remain is
+    // rejected before anything is written.
+    const std::unique_ptr<digamma::codec::dglz2::Backend> backend =
+        digamma::codec::dglz2::make_cpu_entropy_backend();
+    REQUIRE(backend != nullptr);
+    const std::pair<std::uint32_t, std::uint32_t> cases[] = {{16u, 1u}, {17u, 0u}};
+    for (const auto& [out_offset, raw_size] : cases) {
+        std::vector<std::byte> out(16);
+        std::array<digamma::codec::dglz2::DecodeFrameJob, 1> frames{};
+        frames[0].out_offset = out_offset;
+        frames[0].raw_size = raw_size;
+        digamma::codec::dglz2::DecodeJob job;
+        job.lanes = 8;
+        job.frames = frames;
+        job.total_raw = out.size();
+        const digamma::codec::dglz2::DecodeOutcome outcome = backend->decode(job, out);
+        REQUIRE(outcome.error == digamma::codec::dglz2::BackendError::kOk);
+        REQUIRE_EQ(outcome.status, Status::kInvalid);
+    }
 }
 
 TEST(out_of_memory_is_reported) {
@@ -631,4 +968,39 @@ TEST(error_lane_len_mismatch) {
     const std::size_t lane_len_offset = frame_offset + 4 + 4 * 8;  // after raw_size and state[8]
     store_u32(payload, lane_len_offset, load_u32(payload, lane_len_offset) + 1);
     REQUIRE_EQ(decode_status(payload, static_cast<std::uint32_t>(data.size())), Status::kInvalid);
+}
+
+TEST(parse_backend_accepts_a_three_byte_rep_match) {
+    // The CPU parser may emit a REP match of length 3 (kMinMatch, no distance
+    // bytes): a backend that returns the same must be accepted, not silently
+    // replaced by the CPU parser. A 3-byte match with a NEW distance cannot be
+    // represented and is still rejected, as is an out-of-range REP index.
+    using digamma::codec::dglz2::Token;
+    const std::vector<std::byte> data = dglz2_test::bytes_from("AAAAAAAAAA");
+    const auto size = static_cast<std::uint32_t>(data.size());
+    const std::vector<std::byte> cpu_payload = compress_ok(data, Config{});
+
+    // L(0,1) M(1,3,rep0) L(4,6): a valid sequence the CPU parser would not
+    // produce (it takes one 9-byte match), so acceptance shows as a payload
+    // that differs from the CPU one.
+    FixedParseBackend rep_backend({Token::literal(0, 1), Token::match(1, 3, 1, 0), Token::literal(4, 6)});
+    const auto rep_result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &rep_backend);
+    REQUIRE_EQ(rep_result.status, Status::kOk);
+    REQUIRE(rep_result.bytes != cpu_payload);
+    REQUIRE(decompress_ok(rep_result.bytes, size, params_of(Config{})) == data);
+
+    // Same shape with a new distance at length 3: rejected, so the payload is
+    // exactly the CPU parse's.
+    FixedParseBackend new_backend({Token::literal(0, 1), Token::match(1, 3, 1, -1), Token::literal(4, 6)});
+    const auto new_result = digamma::codec::dglz2::compress(data, Config{}, nullptr, &new_backend);
+    REQUIRE_EQ(new_result.status, Status::kOk);
+    REQUIRE(new_result.bytes == cpu_payload);
+
+    // A REP index outside 0..3 stays invalid.
+    FixedParseBackend bad_rep_backend(
+        {Token::literal(0, 1), Token::match(1, 3, 1, 4), Token::literal(4, 6)});
+    const auto bad_rep_result =
+        digamma::codec::dglz2::compress(data, Config{}, nullptr, &bad_rep_backend);
+    REQUIRE_EQ(bad_rep_result.status, Status::kOk);
+    REQUIRE(bad_rep_result.bytes == cpu_payload);
 }

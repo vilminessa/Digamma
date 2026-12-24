@@ -327,7 +327,7 @@ Result decompress(std::span<const std::byte> payload, std::uint32_t expected_siz
         const dglz2::CodecParams& inner_params = params.dglz2_params;
         // The version is checked before valid(): an unknown version is a feature
         // of a later format (kUnsupported), not corruption.
-        if (inner_params.version != dglz2::kCodecParamsVersion) {
+        if (!dglz2::is_supported_params_version(inner_params.version)) {
             return {Status::kUnsupported, {}};
         }
         if (!inner_params.valid()) {

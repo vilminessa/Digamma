@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "digamma/codec/stream.hpp"
 #include "digamma/core/archive.hpp"
 #include "digamma/fs/path.hpp"
 #include "digamma/fs/walk.hpp"
@@ -65,8 +66,8 @@ struct CommandCapabilities {
 constexpr CommandCapabilities kCapabilities[] = {
     // kind                     name            arch  filt  pass  codec thr   in    out   ow    dry   strict res
     {CommandKind::kAdd, "add", true, false, false, true, true, false, false, false, false, false, true},
-    {CommandKind::kExtract, "extract", true, true, false, false, false, false, false, true, false, true, true},
-    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, false, false, false, true, false, true, true},
+    {CommandKind::kExtract, "extract", true, true, false, false, true, false, false, true, false, true, true},
+    {CommandKind::kExtractFlat, "extract-flat", true, true, false, false, true, false, false, true, false, true, true},
     {CommandKind::kList, "list", true, true, false, false, false, false, false, false, false, false, false},
     {CommandKind::kTest, "test", true, false, false, false, false, false, false, false, false, true, true},
     {CommandKind::kUpdate, "update", true, false, false, false, false, false, false, false, false, false, false},
@@ -595,6 +596,27 @@ std::vector<std::string> table_row(const core::EntryInfo& entry) {
 
 // --- session ----------------------------------------------------------------
 
+// Applies --max-decode-memory to the process-wide codec default for the
+// duration of one run_cli call (the tests call run_cli repeatedly in one
+// process, so the previous value is restored).
+class DecodeMemoryGuard {
+public:
+    explicit DecodeMemoryGuard(std::optional<std::uint64_t> limit)
+        : previous_(codec::decode_memory_limit()) {
+        if (limit.has_value()) {
+            codec::set_decode_memory_limit(*limit);
+        }
+    }
+    ~DecodeMemoryGuard() {
+        codec::set_decode_memory_limit(previous_);
+    }
+    DecodeMemoryGuard(const DecodeMemoryGuard&) = delete;
+    DecodeMemoryGuard& operator=(const DecodeMemoryGuard&) = delete;
+
+private:
+    std::uint64_t previous_;
+};
+
 struct Session {
     std::ostream& out;
     std::ostream& err;
@@ -638,6 +660,8 @@ ExitCode run_add(const ParsedArgs& args, Session& session) {
         // validate() resolved and checked the name already.
         options.codec = core::codec_id_by_name(*args.options.codec);
     }
+    options.block_alignment = args.options.block_alignment;
+    options.block_size = args.options.block_size;
     options.threads = thread_count(args.options);
 
     ProgressPrinter progress(session.progress, args.command, session.err);
@@ -681,6 +705,7 @@ ExitCode run_extract(const ParsedArgs& args, Session& session, bool strip_paths)
     options.includes = include_patterns(args);
     options.excludes = args.options.excludes;
     options.strict_checksums = args.options.strict_checksums;
+    options.threads = thread_count(args.options);
 
     ProgressPrinter progress(session.progress, args.command, session.err);
     options.progress = progress.callback();
@@ -1251,6 +1276,11 @@ ExitCode run_cli(std::span<const std::string> argv, std::istream& in, std::ostre
         const ProgressMode progress =
             resolve_progress_mode(parsed.args.options.progress, is_tty(2));
         progress_json = progress == ProgressMode::kJson;
+
+        // --max-decode-memory applies to every DGLZ2 decode of this process
+        // until the command returns (the core layer has no per-operation
+        // option for it yet).
+        const DecodeMemoryGuard decode_memory(parsed.args.options.max_decode_memory);
 
         Session session{out, err, in, json, parsed.args.options.quiet > parsed.args.options.verbose,
                         progress, nullptr};

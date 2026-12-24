@@ -169,6 +169,10 @@ core::Result<RansEncodeLitStats, core::ResourceError> rans_encode_lit_frames(
     if (lanes == 0 || lanes > kMaxLanes) {
         return core::ResourceError::kInvalidArgument;
     }
+    if (frames.size() > std::numeric_limits<std::uint32_t>::max() / lanes) {
+        // The kernel indexes states/lengths with frame_index * lanes + lane.
+        return core::ResourceError::kInvalidArgument;
+    }
 
     const std::uint32_t header_stride = 4u + 8u * lanes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> slots;
@@ -375,6 +379,10 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
     if (lanes == 0 || lanes > kMaxLanes) {
         return core::ResourceError::kInvalidArgument;
     }
+    if (output.size() > std::numeric_limits<std::uint32_t>::max()) {
+        // The kernel addresses the output with desc.out_offset + index in u32.
+        return core::ResourceError::kInvalidArgument;
+    }
 
     const std::uint32_t header_stride = 4u + 8u * lanes;
     std::uint64_t header_bytes = 0;
@@ -382,10 +390,17 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
     std::uint64_t total_raw = 0;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> slots;
     slots.reserve(frames.size());
-    for (const RansDecodeLitInput& frame : frames) {
-        if (frame.raw_size == 0 || frame.frame.size() < header_stride ||
-            load_u32_le(frame.frame.data()) != frame.raw_size) {
+    // Frames whose header raw_size disagrees with the job entry: the CPU
+    // decoder rejects those as corrupt, so they are reported through the frame
+    // statuses instead of failing the whole call.
+    std::vector<std::uint8_t> header_mismatch(frames.size(), 0);
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const RansDecodeLitInput& frame = frames[index];
+        if (frame.raw_size == 0 || frame.frame.size() < header_stride) {
             return core::ResourceError::kInvalidArgument;
+        }
+        if (load_u32_le(frame.frame.data()) != frame.raw_size) {
+            header_mismatch[index] = 1;
         }
         const std::size_t payload_size = frame.frame.size() - header_stride;
         if (payload_size > std::numeric_limits<std::uint32_t>::max()) {
@@ -448,9 +463,12 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
             std::memcpy(payload_arena.data() + payload_offset, frame.frame.data() + header_stride,
                         payload_size);
         }
-        descriptors[index] = detail::RansFrameDesc{header_offset, payload_offset,
-                                                   frame.out_offset, frame.raw_size,
-                                                   static_cast<std::uint32_t>(index)};
+        // A mismatched frame is not decoded (the CPU rejects it before its
+        // decoder runs) and gets its corrupt status on the host below.
+        descriptors[index] = detail::RansFrameDesc{
+            header_offset, payload_offset, frame.out_offset,
+            header_mismatch[index] != 0 ? 0u : frame.raw_size,
+            static_cast<std::uint32_t>(index)};
         header_offset += header_stride;
         payload_offset += static_cast<std::uint32_t>(payload_size);
         stats.symbols += frame.raw_size;
@@ -576,10 +594,35 @@ core::Result<RansDecodeLitStats, core::ResourceError> rans_decode_lit_frames(
         !copied) {
         return copied.error();
     }
-    if (const core::Result<void, core::ResourceError> copied =
-            copy_d2h(output_buffer.value().data(), output.data(), output.size());
-        !copied) {
-        return copied.error();
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        if (header_mismatch[index] != 0) {
+            statuses[index] = 2;  // corrupt, as the CPU decoder reports it
+        }
+    }
+    const bool all_decoded = std::all_of(statuses.begin(), statuses.end(),
+                                        [](std::uint8_t code) { return code == 0; });
+    if (all_decoded) {
+        if (const core::Result<void, core::ResourceError> copied =
+                copy_d2h(output_buffer.value().data(), output.data(), output.size());
+            !copied) {
+            return copied.error();
+        }
+    } else {
+        // Copy only the frames that decoded: the bytes of a failed frame are
+        // unspecified on the device and must not overwrite `output`.
+        for (std::size_t index = 0; index < frames.size(); ++index) {
+            const RansDecodeLitInput& frame = frames[index];
+            if (statuses[index] != 0 || frame.raw_size == 0) {
+                continue;
+            }
+            if (const core::Result<void, core::ResourceError> copied = copy_d2h(
+                    static_cast<const std::uint8_t*>(output_buffer.value().data()) +
+                        frame.out_offset,
+                    output.data() + frame.out_offset, frame.raw_size);
+                !copied) {
+                return copied.error();
+            }
+        }
     }
 
     for (std::size_t index = 0; index < frames.size(); ++index) {

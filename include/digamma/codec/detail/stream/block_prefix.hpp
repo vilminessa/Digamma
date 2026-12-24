@@ -23,6 +23,7 @@
 // kNeedMore is not an error in a stream: it just means the caller has to push
 // more bytes. Everything else is a fatal payload error.
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,10 @@ namespace prefix_detail {
 
 // 256 frequencies of two bytes each.
 inline constexpr std::size_t kRansTableBytes = 512;
+
+// Sparse table layout (src/codec/dglz2/tables.hpp): a 32-byte symbol bitmap
+// followed by one u16 per present symbol, ascending.
+inline constexpr std::size_t kSymbolBitmapBytes = rans::kSymbols / 8;
 
 [[nodiscard]] inline std::size_t popcount(std::uint8_t mask) noexcept {
     return static_cast<std::size_t>(std::popcount(mask));
@@ -229,7 +234,7 @@ inline constexpr std::size_t kRansTableBytes = 512;
                                            const dglz2::CodecParams& params,
                                            std::uint32_t max_block_size) noexcept {
     using namespace prefix_detail;
-    if (params.version != dglz2::kCodecParamsVersion) {
+    if (!dglz2::is_supported_params_version(params.version)) {
         // Version first, like decode_params() and scan_dglz().
         return failure(PrefixStatus::kUnsupported);
     }
@@ -256,6 +261,10 @@ inline constexpr std::size_t kRansTableBytes = 512;
     }
     const bool rep = (header.flags & dglz2::kHdrFlagRep) != 0;
     const bool lit_ctx = (header.flags & dglz2::kHdrFlagLitCtx) != 0;
+    const bool sparse = (header.flags & dglz2::kHdrFlagSparseTables) != 0;
+    if (sparse && (params.flags & dglz2::kFlagSparseTables) == 0) {
+        return failure(PrefixStatus::kInvalid);  // the header may not enable what params forbid
+    }
     if (rep && (params.flags & dglz2::kFlagRep) == 0) {
         return failure(PrefixStatus::kInvalid);
     }
@@ -271,21 +280,22 @@ inline constexpr std::size_t kRansTableBytes = 512;
 
     std::size_t cursor = dglz2::kHeaderSize;
 
-    // LIT context presence bitmap.
+    // LIT context presence bitmap. It is kept whole (up to 32 bytes for
+    // lit_ctx_bits = 8): truncating it to 8 bits loses the tables of the
+    // higher contexts and breaks streaming of order-1 blocks.
     const std::size_t context_count = std::size_t{1} << params.lit_ctx_bits;
-    std::uint8_t presence = 0;
+    std::array<std::uint8_t, 32> presence{};
+    std::size_t presence_count = 0;
     if (lit_ctx) {
         const std::size_t bitmap_bytes = (context_count + 7) / 8;
         if (data.size() - cursor < bitmap_bytes) {
             return need_more(cursor + bitmap_bytes);
         }
-        for (std::size_t context = 0; context < context_count; ++context) {
-            const std::uint8_t value = std::to_integer<std::uint8_t>(data[cursor + context / 8]);
-            if ((value & (1u << (context % 8))) != 0) {
-                presence = static_cast<std::uint8_t>(presence | (1u << context));
-            }
+        for (std::size_t byte = 0; byte < bitmap_bytes; ++byte) {
+            presence[byte] = std::to_integer<std::uint8_t>(data[cursor + byte]);
+            presence_count += popcount(presence[byte]);
         }
-        const std::uint8_t last = std::to_integer<std::uint8_t>(data[cursor + bitmap_bytes - 1]);
+        const std::uint8_t last = presence[bitmap_bytes - 1];
         if (context_count % 8 != 0 && (last >> (context_count % 8)) != 0) {
             return failure(PrefixStatus::kInvalid);  // reserved bits of the bitmap
         }
@@ -293,34 +303,60 @@ inline constexpr std::size_t kRansTableBytes = 512;
     }
 
     // Tables, in stream order: one per present LIT context when lit_ctx is on,
-    // one per flagged stream otherwise.
-    std::size_t table_count = 0;
-    for (std::size_t index = 0; index < dglz2::kStreamCount; ++index) {
-        if ((header.stream_mask & (1u << index)) == 0) {
-            continue;
-        }
-        if (index == dglz2::to_index(dglz2::StreamIndex::kLit) && lit_ctx) {
-            table_count += popcount(presence);
-        } else {
-            table_count += 1;
-        }
-    }
-    if (data.size() - cursor < table_count * kRansTableBytes) {
-        return need_more(cursor + table_count * kRansTableBytes);
-    }
+    // one per flagged stream otherwise. Sparse tables are parsed incrementally
+    // (bitmap, then the present frequencies) so streaming keeps working.
     for (std::size_t index = 0; index < dglz2::kStreamCount; ++index) {
         if ((header.stream_mask & (1u << index)) == 0) {
             continue;
         }
         std::size_t count = 1;
         if (index == dglz2::to_index(dglz2::StreamIndex::kLit) && lit_ctx) {
-            count = popcount(presence);
+            count = presence_count;
         }
         for (std::size_t table = 0; table < count; ++table) {
-            if (!table_is_valid(data, cursor)) {
+            if (!sparse) {
+                if (data.size() - cursor < kRansTableBytes) {
+                    return need_more(cursor + kRansTableBytes);
+                }
+                if (!table_is_valid(data, cursor)) {
+                    return failure(PrefixStatus::kInvalid);
+                }
+                cursor += kRansTableBytes;
+                continue;
+            }
+            if (data.size() - cursor < kSymbolBitmapBytes) {
+                return need_more(cursor + kSymbolBitmapBytes);
+            }
+            std::size_t present = 0;
+            for (std::size_t byte = 0; byte < kSymbolBitmapBytes; ++byte) {
+                present += popcount(std::to_integer<std::uint8_t>(data[cursor + byte]));
+            }
+            if (present == 0) {
+                return failure(PrefixStatus::kInvalid);  // K >= 1
+            }
+            if (data.size() - cursor < kSymbolBitmapBytes + present * 2) {
+                return need_more(cursor + kSymbolBitmapBytes + present * 2);
+            }
+            std::uint32_t sum = 0;
+            std::size_t written = 0;
+            for (std::size_t symbol = 0; symbol < rans::kSymbols; ++symbol) {
+                const std::uint8_t bits =
+                    std::to_integer<std::uint8_t>(data[cursor + symbol / 8]);
+                if ((bits & (1u << (symbol % 8))) == 0) {
+                    continue;
+                }
+                const std::uint16_t frequency =
+                    load_u16_le(data.data() + cursor + kSymbolBitmapBytes + 2 * written);
+                if (frequency == 0) {
+                    return failure(PrefixStatus::kInvalid);  // present symbol with no weight
+                }
+                sum += frequency;
+                ++written;
+            }
+            if (sum != rans::kScale) {
                 return failure(PrefixStatus::kInvalid);
             }
-            cursor += kRansTableBytes;
+            cursor += kSymbolBitmapBytes + present * 2;
         }
     }
 

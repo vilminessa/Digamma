@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "digamma/codec/detail/stream/block_prefix.hpp"
+#include "workspace.hpp"
 
 namespace digamma::codec {
 namespace {
@@ -35,7 +36,23 @@ inline constexpr std::uint8_t kDglz2Id = dglz2::kCodecDglz2;
     return Status::kInvalid;
 }
 
+// Peak-memory cap of one decoded block, resolved from the stream limits: an
+// explicit field value wins, kNoLimit falls back to the process-wide default
+// and 0 disables the check.
+[[nodiscard]] std::uint64_t decode_memory_cap(const StreamLimits& limits) noexcept {
+    return limits.max_decode_memory == kNoLimit ? decode_memory_limit()
+                                                : limits.max_decode_memory;
+}
+
 }  // namespace
+
+void set_decode_memory_limit(std::uint64_t bytes) noexcept {
+    dglz2::set_process_decode_memory_limit(bytes);
+}
+
+std::uint64_t decode_memory_limit() noexcept {
+    return dglz2::process_decode_memory_limit();
+}
 
 // --- CompressStream ---------------------------------------------------------
 
@@ -283,7 +300,7 @@ DecompressStream::DecompressStream(const dglz::CodecParams& params, StreamLimits
 
 DecompressStream::DecompressStream(const dglz2::CodecParams& params, StreamLimits limits) noexcept
     : codec_id_(kDglz2Id), limits_(limits), v2_params_(params) {
-    if (params.version != dglz2::kCodecParamsVersion) {
+    if (!dglz2::is_supported_params_version(params.version)) {
         status_ = Status::kUnsupported;
     } else if (!params.valid()) {
         status_ = Status::kInvalid;
@@ -518,8 +535,9 @@ Status DecompressStream::next(std::span<std::byte> out, std::size_t& written) no
             result = dglz::decompress_into(in_, out.first(pending_size_), v1_config());
             break;
         case kDglz2Id:
-            result = dglz2::decompress_into(in_, out.first(pending_size_), v2_params_,
-                                            limits_.max_block_size);
+            result = dglz2::decompress_into_limited(in_, out.first(pending_size_), v2_params_,
+                                                   limits_.max_block_size,
+                                                   decode_memory_cap(limits_));
             break;
         default:
             result = Status::kUnsupported;
@@ -560,7 +578,8 @@ Status DecompressStream::finish() noexcept {
 
 BatchDecoder::BatchDecoder(StreamLimits limits) noexcept : limits_(limits) {}
 
-BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std::byte> out) noexcept {
+BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std::byte> out,
+                                         dglz2::DecodeWorkspace* workspace) noexcept {
     const std::uint32_t expected = block.expected_size;
     if (expected > limits_.max_block_size) {
         return {Status::kInvalid, 0};
@@ -608,8 +627,9 @@ BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std:
                     return {parsed, 0};
                 }
             }
-            const Status decoded = dglz2::decompress_into(block.payload, out.first(expected), params,
-                                                          limits_.max_block_size);
+            const Status decoded = dglz2::decompress_into_limited(
+                block.payload, out.first(expected), params, limits_.max_block_size,
+                decode_memory_cap(limits_), workspace);
             return {decoded, ok(decoded) ? std::size_t{expected} : std::size_t{0}};
         }
         default:
@@ -620,13 +640,30 @@ BatchItemResult BatchDecoder::decode_one(const BatchBlock& block, std::span<std:
 Status BatchDecoder::decode(std::span<const BatchBlock> blocks,
                             std::span<std::span<std::byte>> outputs,
                             std::span<BatchItemResult> results) noexcept {
+    // One workspace for the whole call: even without an external one the
+    // blocks of this batch reuse each other's buffers.
+    dglz2::DecodeWorkspace workspace;
+    return decode_blocks(blocks, outputs, results, &workspace);
+}
+
+Status BatchDecoder::decode(std::span<const BatchBlock> blocks,
+                            std::span<std::span<std::byte>> outputs,
+                            std::span<BatchItemResult> results,
+                            dglz2::DecodeWorkspace& workspace) noexcept {
+    return decode_blocks(blocks, outputs, results, &workspace);
+}
+
+Status BatchDecoder::decode_blocks(std::span<const BatchBlock> blocks,
+                                   std::span<std::span<std::byte>> outputs,
+                                   std::span<BatchItemResult> results,
+                                   dglz2::DecodeWorkspace* workspace) noexcept {
     if (results.size() < blocks.size()) {
         return Status::kInvalid;  // nowhere to report the per-block outcome
     }
     Status overall = Status::kOk;
     for (std::size_t index = 0; index < blocks.size(); ++index) {
         const BatchItemResult item =
-            index < outputs.size() ? decode_one(blocks[index], outputs[index])
+            index < outputs.size() ? decode_one(blocks[index], outputs[index], workspace)
                                    : BatchItemResult{Status::kInvalid, 0};
         results[index] = item;
         if (overall == Status::kOk && item.status != Status::kOk) {

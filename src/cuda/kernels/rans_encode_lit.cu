@@ -57,8 +57,11 @@ __global__ __launch_bounds__(Threads) void rans_encode_lit_kernel(
             frequency = tables[row * 256 + symbol];
         }
         shared_freq[context][symbol] = frequency;
-        // magic = floor(2^32 / freq), as the CPU encoder caches it. freq 1 has
-        // no 32-bit magic (2^32) and is special-cased in the step below.
+        // magic = floor(2^32 / freq) here, one less than the CPU encoder's
+        // reciprocal (it caches floor + 1 and corrects the estimate downward).
+        // With the truncated magic the estimate is at most one too small, so
+        // the step below corrects it upward. freq 1 has no 32-bit magic (2^32)
+        // and is special-cased there.
         shared_magic[context][symbol] =
             frequency > 1 ? static_cast<std::uint32_t>((1ull << 32) / frequency) : 0u;
     }

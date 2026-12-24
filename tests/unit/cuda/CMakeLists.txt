@@ -80,7 +80,8 @@ add_test(NAME unit.cuda.dglz2_match COMMAND digamma_cuda_dglz2_match_test)
 # Token-level parity of the GPU DGLZ2 parser with the CPU reference.
 add_executable(digamma_cuda_dglz2_parse_test dglz2_parse_test.cpp)
 target_include_directories(digamma_cuda_dglz2_parse_test PRIVATE
-    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2"
+    "${PROJECT_SOURCE_DIR}/src/cuda")
 target_link_libraries(digamma_cuda_dglz2_parse_test PRIVATE
     digamma_core
     digamma_codec_dglz2
@@ -93,7 +94,8 @@ add_test(NAME unit.cuda.dglz2_parse COMMAND digamma_cuda_dglz2_parse_test)
 # the batch call, the kDeclined fallback and kernel-only throughput.
 add_executable(digamma_cuda_dglz2_decide_test dglz2_parse_decision_test.cpp)
 target_include_directories(digamma_cuda_dglz2_decide_test PRIVATE
-    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2")
+    "${PROJECT_SOURCE_DIR}/tests/unit/codec/dglz2"
+    "${PROJECT_SOURCE_DIR}/src/cuda")
 target_link_libraries(digamma_cuda_dglz2_decide_test PRIVATE
     digamma_core
     digamma_codec_dglz2

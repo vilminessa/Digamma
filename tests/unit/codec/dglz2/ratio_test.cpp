@@ -4,13 +4,17 @@
 // probe reproduces compress() byte for byte.
 //
 // Timing runs are configurable through DIGAMMA_TIMING_RUNS (default 5).
+// DIGAMMA_ORDER1_GATE=1 enables the strict MDE gate (see order1_ratio_report).
+// DIGAMMA_ORDER1_JSON=<path> writes the order-1 gain/MDE summary as JSON.
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -34,7 +38,7 @@
 //
 // Every header dglz2.cpp includes is pre-included first, so the rename macros
 // only rewrite names inside that file's own body.
-#include "byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 #include "digamma/codec/detail/dglz2/encode_options.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/codec/detail/dglz2/parser.hpp"
@@ -83,6 +87,7 @@ namespace digamma::codec::dglz2 {
 #define decode_token_streams dglz2_probe_decode_token_streams
 #define decompress dglz2_probe_decompress
 #define decompress_into dglz2_probe_decompress_into
+#define decompress_into_limited dglz2_probe_decompress_into_limited
 #define params_of dglz2_probe_params_of
 #define reconstruct dglz2_probe_reconstruct
 #include "dglz2.cpp"
@@ -91,6 +96,7 @@ namespace digamma::codec::dglz2 {
 #undef decode_token_streams
 #undef decompress
 #undef decompress_into
+#undef decompress_into_limited
 #undef params_of
 #undef reconstruct
 
@@ -155,7 +161,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     }
     if ((mask & stream_bit(0)) != 0) {
         if (config.lit_ctx_bits > 0) {
-            REQUIRE(ok(build_lit_model(streams, config.lit_ctx_bits, lit_model)));
+            REQUIRE(ok(build_lit_model(streams, config.lit_ctx_bits, config.sparse_tables, lit_model)));
         } else {
             REQUIRE(ok(build_table(streams.data[0], tables[0])));
         }
@@ -166,7 +172,7 @@ EncodePhases encode_phases_once(std::span<const std::byte> data, const Config& c
     PackScratch pack_scratch;
     start = Clock::now();
     REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits, config.lanes,
-                          nullptr, pack_scratch, packed)));
+                          config.sparse_tables, nullptr, pack_scratch, packed)));
     phases.pack_ms = ms_since(start);
 
     start = Clock::now();
@@ -216,7 +222,7 @@ using dglz2_test::Config;
 using dglz2_test::Corpus;
 using dglz2_test::decompress_ok;
 using dglz2_test::params_of;
-using digamma::codec::dglz2::kMaxLitCtxBits;
+using digamma::codec::dglz2::kV2MaxLitCtxBits;
 using digamma::codec::dglz2::kStreamCount;
 
 std::string fixed(double value, int precision) {
@@ -320,6 +326,66 @@ void stream_distribution(const std::string& name, const std::vector<std::byte>& 
     }
 }
 
+bool env_flag(const char* name) {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    const bool set = _dupenv_s(&value, &length, name) == 0 && value != nullptr &&
+                     std::strtol(value, nullptr, 10) != 0;
+    std::free(value);
+    return set;
+#else
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strtol(value, nullptr, 10) != 0;
+#endif
+}
+
+std::string env_string(const char* name) {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    std::string out;
+    if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+        out = value;
+    }
+    std::free(value);
+    return out;
+#else
+    const char* value = std::getenv(name);
+    return value == nullptr ? std::string{} : std::string{value};
+#endif
+}
+
+std::vector<std::byte> read_file(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    REQUIRE(input.good());
+    std::vector<std::byte> data;
+    char buffer[1 << 16];
+    while (input.read(buffer, sizeof(buffer)) || input.gcount() > 0) {
+        const std::streamsize count = input.gcount();
+        const auto* begin = reinterpret_cast<const std::byte*>(buffer);
+        data.insert(data.end(), begin, begin + count);
+    }
+    return data;
+}
+
+// The sweep is slow in a Debug build, so it only runs when asked for:
+// DIGAMMA_RATIO_SWEEP=1 enables it, DIGAMMA_RATIO_CORPUS=<path> appends one
+// real file (for example test-data/text.txt).
+std::vector<Corpus> sweep_corpora() {
+    std::vector<Corpus> corpora;
+    corpora.push_back({"text_256k", dglz2_test::text_bytes(256 * 1024)});
+    corpora.push_back({"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)});
+    corpora.push_back({"prose_256k", dglz2_test::prose_bytes(256 * 1024)});
+    corpora.push_back({"mixed_200k", dglz2_test::mixed_bytes()});
+    corpora.push_back({"rep_records", dglz2_test::rep_bytes(64 * 1024)});
+    const std::string extra = env_string("DIGAMMA_RATIO_CORPUS");
+    if (!extra.empty()) {
+        corpora.push_back({"real_file", read_file(extra)});
+    }
+    return corpora;
+}
+
 std::vector<Corpus> report_corpora() {
     // The small corpora show the fixed overhead; the large ones are the block
     // sizes the container actually uses (>= 256 KiB).
@@ -337,25 +403,99 @@ std::vector<Corpus> report_corpora() {
 }  // namespace
 
 TEST(ratio_report) {
-    std::cout << "\n[ratio] corpus        v1 max    v2 max   v2 auto  auto gain\n";
+    // v2 max / v2 auto use the defaults (sparse tables on since the flip); the
+    // two dense columns are the explicit sparse_tables = false comparison.
+    std::cout << "\n[ratio] corpus        v1 max    v2 max   v2 auto  auto gain | max dense auto dense\n";
     for (const Corpus& corpus : report_corpora()) {
         Config forced;
         forced.max = true;
         forced.adaptive = false;
         Config automatic;
         automatic.max = true;  // adaptive is the default
+        Config forced_dense = forced;
+        forced_dense.sparse_tables = false;
+        Config auto_dense = automatic;
+        auto_dense.sparse_tables = false;
         const std::size_t v1 = v1_max_size(corpus.data);
         const std::size_t v2_forced = compress_ok(corpus.data, forced).size();
         const std::size_t v2_auto = compress_ok(corpus.data, automatic).size();
+        const std::size_t v2_forced_dense = compress_ok(corpus.data, forced_dense).size();
+        const std::size_t v2_auto_dense = compress_ok(corpus.data, auto_dense).size();
         std::cout << "[ratio] " << std::left << std::setw(14) << corpus.name << std::right << std::setw(9)
                   << v1 << std::setw(9) << v2_forced << std::setw(10) << v2_auto << std::setw(9)
-                  << fixed(gain(v1, v2_auto), 1) << "%\n";
+                  << fixed(gain(v1, v2_auto), 1) << "%" << std::setw(10) << v2_forced_dense
+                  << std::setw(11) << v2_auto_dense << "\n";
 
         // The codec's own rule: auto is never worse than v1 max by more than 2%.
         REQUIRE(v2_auto * 100 <= v1 * 102);
         // The 1 MiB prose corpus must actually win by at least 5%.
         if (corpus.name == "prose_1m") {
             REQUIRE(v2_auto * 100 <= v1 * 95);
+        }
+    }
+}
+
+// segment_shift x lanes sweep (see sweep_corpora): the structural parameter
+// choice trades ratio against decode parallelism, so the numbers are printed
+// rather than asserted. Features are forced so the comparison isolates the
+// structure. Gain is relative to the default segment_shift 16 / lanes 8.
+TEST(config_sweep_report) {
+    if (!env_flag("DIGAMMA_RATIO_SWEEP")) {
+        std::cout << "\n[sweep] skipped (set DIGAMMA_RATIO_SWEEP=1 to run)\n";
+        return;
+    }
+    constexpr std::uint32_t kSegments[] = {16, 0};
+    constexpr std::uint32_t kLanes[] = {1, 2, 4, 8, 16, 32};
+
+    std::cout << "\n[sweep] payload bytes and gain vs segment_shift=16, lanes=8\n";
+    std::cout << "[sweep] corpus        preset  seg  lanes    payload     gain\n";
+    for (const Corpus& corpus : sweep_corpora()) {
+        for (const bool use_max : {false, true}) {
+            const auto make_config = [use_max](std::uint32_t segment, std::uint32_t lanes) {
+                Config config;
+                config.max = use_max;
+                config.adaptive = false;  // isolate the structural parameters
+                config.rep = true;
+                config.lit_ctx_bits = kV2MaxLitCtxBits;
+                config.segment_shift = static_cast<std::uint8_t>(segment);
+                config.lanes = lanes;
+                return config;
+            };
+            const std::size_t baseline = compress_ok(corpus.data, make_config(16, 8)).size();
+            std::size_t best_size = baseline;
+            std::uint32_t best_segment = 16;
+            std::uint32_t best_lanes = 8;
+            for (const std::uint32_t segment : kSegments) {
+                for (const std::uint32_t lanes : kLanes) {
+                    const std::size_t size = compress_ok(corpus.data, make_config(segment, lanes)).size();
+                    if (size < best_size) {
+                        best_size = size;
+                        best_segment = segment;
+                        best_lanes = lanes;
+                    }
+                    std::cout << "[sweep] " << std::left << std::setw(13) << corpus.name
+                              << std::setw(7) << (use_max ? "max" : "fast") << std::right
+                              << std::setw(3) << segment << std::setw(7) << lanes << std::setw(10)
+                              << size << std::setw(8) << fixed(gain(baseline, size), 1) << "%\n";
+                }
+            }
+            std::cout << "[sweep]   best: seg=" << best_segment << " lanes=" << best_lanes << " ("
+                      << best_size << " B, " << fixed(gain(baseline, best_size), 1) << "% vs default)\n";
+
+            // The real default configuration (adaptive feature choice, lanes 8):
+            // the structural decision must hold there too, not only with the
+            // features forced above.
+            const auto adaptive_size = [&corpus, use_max](std::uint32_t segment) {
+                Config config;
+                config.max = use_max;
+                config.segment_shift = static_cast<std::uint8_t>(segment);
+                return compress_ok(corpus.data, config).size();
+            };
+            const std::size_t adaptive_default = adaptive_size(16);
+            const std::size_t adaptive_single = adaptive_size(0);
+            std::cout << "[sweep]   adaptive (lanes 8): seg16=" << adaptive_default
+                      << " seg0=" << adaptive_single << " gain="
+                      << fixed(gain(adaptive_default, adaptive_single), 1) << "%\n";
         }
     }
 }
@@ -373,6 +513,8 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
         {"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)},
     };
     for (const Corpus& corpus : corpora) {
+      for (const std::uint8_t lit_ctx_bits : {std::uint8_t{3}, std::uint8_t{8}}) {
+        config.lit_ctx_bits = lit_ctx_bits;
         const ParseOptions options = parse_options_for(config);
         const std::vector<Token> tokens = parse(corpus.data, options);
         const auto size = static_cast<std::uint32_t>(corpus.data.size());
@@ -401,7 +543,7 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
             for (const bool lit_ctx : {false, true}) {
                 estimated[index] = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
                                                     config.lit_ctx_bits, config.lanes,
-                                                    base.num_segments);
+                                                    base.num_segments, config.sparse_tables);
                 const bool use_expanded = !rep && expansion_differs;
                 TokenStreams streams;
                 REQUIRE(ok(build_streams(use_expanded ? expanded : tokens, corpus.data, config, rep,
@@ -410,7 +552,7 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
                 PackScratch scratch;
                 std::vector<std::byte> out;
                 REQUIRE(ok(pack_block(streams, base, lit_ctx, config.lit_ctx_bits, config.lanes,
-                                      nullptr, scratch, out)));
+                                      config.sparse_tables, nullptr, scratch, out)));
                 packed[index] = out.size();
                 ++index;
             }
@@ -426,6 +568,208 @@ TEST(estimate_ranks_the_variants_like_the_packer) {
             }
         }
         REQUIRE_EQ(estimated_best, packed_best);
+      }
+    }
+}
+
+// The cost-aware parse is an optimisation: on every corpus its packed payload
+// must not be larger than the length-based one (the acceptance rule of the
+// feature). Both parses are packed with the same feature variants and the best
+// variant of each is compared.
+TEST(cost_aware_parse_never_packs_larger) {
+    using namespace digamma::codec::dglz2;
+    std::vector<Corpus> corpora = dglz2_test::corpora();
+    corpora.push_back({"text_256k", dglz2_test::text_bytes(256 * 1024)});
+    corpora.push_back({"prose_256k", dglz2_test::prose_bytes(256 * 1024)});
+    corpora.push_back({"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)});
+
+    Config config;
+    config.max = true;
+    config.adaptive = false;
+    config.rep = true;
+    config.lit_ctx_bits = kV2MaxLitCtxBits;
+    ParseOptions options = parse_options_for(config);
+
+    for (const Corpus& corpus : corpora) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        BlockHeader base;
+        base.version = kFormatVersion;
+        base.flags = kHdrFlagWindowBlock;
+        base.uncompressed_size = size;
+        base.segment_shift = config.segment_shift;
+        base.num_segments = num_segments(size, config.segment_shift);
+
+        options.cost_mode = CostMode::kOff;
+        const std::vector<Token> plain = parse(corpus.data, options);
+        options.cost_mode = CostMode::kOn;
+        const std::vector<Token> priced = parse(corpus.data, options);
+
+        const auto packed_size = [&](const std::vector<Token>& tokens) {
+            std::vector<Token> expanded;
+            const bool differs = expand_short_matches(tokens, expanded);
+            std::size_t best = static_cast<std::size_t>(-1);
+            for (const bool rep : {false, true}) {
+                const bool use_expanded = !rep && differs;
+                const std::vector<Token>& list = use_expanded ? expanded : tokens;
+                TokenStreams streams;
+                REQUIRE(ok(build_streams(list, corpus.data, config, rep, streams,
+                                         stats_of(list, size))));
+                PackScratch scratch;
+                std::vector<std::byte> out;
+                REQUIRE(ok(pack_block(streams, base, config.lit_ctx_bits > 0, config.lit_ctx_bits,
+                                      config.lanes, config.sparse_tables, nullptr, scratch, out)));
+                best = std::min(best, out.size());
+            }
+            return best;
+        };
+        REQUIRE(packed_size(priced) <= packed_size(plain));
+    }
+}
+
+// Order-1 LIT contexts: k = 4 and k = 8 against the current k = 3 block, all
+// with sparse tables on. The micro gain is the mean over the corpora; the
+// spread is reported as the MDE proxy (2 sigma / sqrt(n), 95%).
+TEST(order1_ratio_report) {
+    const std::vector<Corpus> corpora{
+        {"text_256k", dglz2_test::text_bytes(256 * 1024)},
+        {"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)},
+        {"prose_256k", dglz2_test::prose_bytes(256 * 1024)},
+        {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
+        {"mixed_200k", dglz2_test::mixed_bytes()},
+        {"rep_records", dglz2_test::rep_bytes(64 * 1024)},
+    };
+    Config config;
+    config.sparse_tables = true;
+    config.adaptive = false;
+    config.rep = true;
+    std::vector<double> gains4;
+    std::vector<double> gains8;
+    std::cout << "\n[order1] corpus        k=3      k=4      k=8   gain4   gain8\n";
+    for (const Corpus& corpus : corpora) {
+        std::array<std::size_t, 3> sizes{};
+        std::size_t index = 0;
+        for (const std::uint8_t bits :
+             {std::uint8_t{3}, std::uint8_t{4}, digamma::codec::dglz2::kOrder1LitCtxBits}) {
+            config.lit_ctx_bits = bits;
+            sizes[index++] = compress_ok(corpus.data, config).size();
+        }
+        gains4.push_back(gain(sizes[0], sizes[1]));
+        gains8.push_back(gain(sizes[0], sizes[2]));
+        // The gate: order-1 must never be worse on a corpus.
+        REQUIRE(gains8.back() >= 0.0);
+        std::cout << "[order1] " << std::left << std::setw(13) << corpus.name << std::right
+                  << std::setw(8) << sizes[0] << std::setw(9) << sizes[1] << std::setw(9) << sizes[2]
+                  << std::setw(8) << fixed(gains4.back(), 1) << "%" << std::setw(7)
+                  << fixed(gains8.back(), 1) << "%\n";
+    }
+    const auto summarize = [](const std::vector<double>& gains) {
+        double mean = 0.0;
+        for (const double value : gains) {
+            mean += value;
+        }
+        mean /= static_cast<double>(gains.size());
+        double variance = 0.0;
+        for (const double value : gains) {
+            variance += (value - mean) * (value - mean);
+        }
+        variance /= static_cast<double>(gains.size() - 1);
+        const double mde = 2.0 * std::sqrt(variance / static_cast<double>(gains.size()));
+        return std::array<double, 2>{mean, mde};
+    };
+    const auto [micro4, mde4] = summarize(gains4);
+    const auto [micro8, mde8] = summarize(gains8);
+    std::cout << "[order1] micro gain k=4: " << fixed(micro4, 2) << "% (MDE " << fixed(mde4, 2)
+              << "%), k=8: " << fixed(micro8, 2) << "% (MDE " << fixed(mde8, 2) << "%)\n";
+    // Machine-readable summary for bench/perf_gate.py (MICRO profile:
+    // min_gain 0.03, max_mde 0.015). Gains are fractions, not percents.
+    const std::string order1_json = env_string("DIGAMMA_ORDER1_JSON");
+    if (!order1_json.empty()) {
+        std::ofstream file(order1_json, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            std::cout << "[order1] cannot write " << order1_json << "\n";
+        } else {
+            file << std::fixed << std::setprecision(4);
+            file << "{\n  \"schema\": 1,\n  \"order1\": {\n";
+            file << "    \"k\": " << static_cast<int>(digamma::codec::dglz2::kOrder1LitCtxBits) << ",\n";
+            file << "    \"micro_gain\": " << micro8 / 100.0 << ",\n";
+            file << "    \"mde\": " << mde8 / 100.0 << ",\n";
+            file << "    \"micro_gain_k4\": " << micro4 / 100.0 << ",\n";
+            file << "    \"mde_k4\": " << mde4 / 100.0 << ",\n";
+            file << "    \"corpora\": [";
+            for (std::size_t index = 0; index < corpora.size(); ++index) {
+                file << (index == 0 ? "\n" : ",\n");
+                file << "      {\"name\": \"" << corpora[index].name
+                     << "\", \"gain\": " << gains8[index] / 100.0 << "}";
+            }
+            file << "\n    ]\n  }\n}\n";
+        }
+    }
+    // The gate: at least 3% micro gain for the recommended order-1 width, and
+    // the gain must clear its own noise floor (a regression hidden under the
+    // MDE still fails).
+    REQUIRE(micro8 >= 3.0);
+    REQUIRE(micro8 - mde8 > 0.0);
+    // The 1.5% MDE budget is the decision gate, not a unit-test gate while the
+    // clean measurement is above it: enable it explicitly (DIGAMMA_ORDER1_GATE=1).
+    if (env_flag("DIGAMMA_ORDER1_GATE")) {
+        REQUIRE(mde8 <= 1.5);
+    }
+
+    // Speed on 256 KiB of prose: compress + decompress, best of 3.
+    std::cout << "[order1] speed prose_256k (compress+decompress, best of 3)\n";
+    const std::vector<std::byte> speed_data = dglz2_test::prose_bytes(256 * 1024);
+    const std::uint32_t speed_size = static_cast<std::uint32_t>(speed_data.size());
+    for (const std::uint8_t bits : {std::uint8_t{3}, std::uint8_t{4}, std::uint8_t{8}}) {
+        config.lit_ctx_bits = bits;
+        double best = 1e18;
+        for (int run = 0; run < 3; ++run) {
+            const auto start = std::chrono::steady_clock::now();
+            const std::vector<std::byte> payload = compress_ok(speed_data, config);
+            const std::vector<std::byte> restored = decompress_ok(payload, speed_size, params_of(config));
+            REQUIRE(restored == speed_data);
+            const auto stop = std::chrono::steady_clock::now();
+            best = std::min(best, std::chrono::duration<double, std::milli>(stop - start).count());
+        }
+        std::cout << "[order1]   k=" << static_cast<int>(bits) << ": " << fixed(best, 1) << " ms\n";
+    }
+}
+
+// Sparse frequency tables (params v3): the layout must never grow a payload
+// and must win at least 15% on the real text file (DIGAMMA_RATIO_CORPUS).
+TEST(sparse_tables_gate) {
+    const std::vector<Corpus> corpora{
+        {"text_256k", dglz2_test::text_bytes(256 * 1024)},
+        {"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)},
+        {"prose_256k", dglz2_test::prose_bytes(256 * 1024)},
+        {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
+        {"mixed_200k", dglz2_test::mixed_bytes()},
+        {"rep_records", dglz2_test::rep_bytes(64 * 1024)},
+        {"random_64k", dglz2_test::random_bytes(64 * 1024, 5)},
+    };
+    std::cout << "\n[sparse] corpus          dense   sparse     gain\n";
+    for (const Corpus& corpus : corpora) {
+        Config dense;
+        dense.sparse_tables = false;
+        Config sparse;
+        const std::size_t dense_size = compress_ok(corpus.data, dense).size();
+        const std::size_t sparse_size = compress_ok(corpus.data, sparse).size();
+        std::cout << "[sparse] " << std::left << std::setw(14) << corpus.name << std::right
+                  << std::setw(7) << dense_size << std::setw(9) << sparse_size << std::setw(8)
+                  << fixed(gain(dense_size, sparse_size), 1) << "%\n";
+        REQUIRE(sparse_size <= dense_size);
+    }
+
+    const std::string path = env_string("DIGAMMA_RATIO_CORPUS");
+    if (!path.empty()) {
+        const std::vector<std::byte> data = read_file(path);
+        Config dense;
+        dense.sparse_tables = false;
+        Config sparse;
+        const std::size_t dense_size = compress_ok(data, dense).size();
+        const std::size_t sparse_size = compress_ok(data, sparse).size();
+        std::cout << "\n[sparse] " << path << ": dense " << dense_size << " B, sparse "
+                  << sparse_size << " B, gain " << fixed(gain(dense_size, sparse_size), 1) << "%\n";
+        REQUIRE(sparse_size * 100 <= dense_size * 85);
     }
 }
 
@@ -504,7 +848,7 @@ TEST(phase_timing_report) {
     config.max = true;
     config.adaptive = false;
     config.rep = true;
-    config.lit_ctx_bits = kMaxLitCtxBits;
+    config.lit_ctx_bits = kV2MaxLitCtxBits;
 
     const std::vector<Corpus> corpora{
         {"prose_1m", dglz2_test::prose_bytes(1u << 20)},

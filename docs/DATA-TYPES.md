@@ -68,7 +68,7 @@ and, when present, the harness output under `bench/results/`.
 | Mixed blocks | yes | per block (design expectation); DGLZ2 adapts features per block (from spec §10.1) | one model per stream per block; heterogeneity costs | group similar files/sections in one block |
 | Already-compressed data (png, zip, zstd/gzip streams) | yes, round-trips | ~1.0 (design expectation; `precompressed-2m` exists for this) | no matches to find, entropy near uniform | rely on the STORE fallback; do not expect gain |
 | Encrypted data, random bytes | yes, round-trips | ~1.0; `random_4m`: 4,224,601 B (v1 max) -> 4,196,504 B (v2 auto), +0.7% (measured in internal runs, not reproduced in-tree) | incompressible | STORE |
-| Small blocks (16 KiB - 2 MiB) | yes | overhead-dominated (from spec); 256 KiB of text: no DGLZ2 gain over v1 (measured in internal runs, not reproduced in-tree) | framing per block, per stream and per segment; short match history | use blocks of several MiB; STORE for tiny inputs |
+| Small blocks (16 KiB - 2 MiB) | yes | overhead-dominated (from spec); 256 KiB of text: no DGLZ2 gain over v1 before sparse tables (measured in internal runs, not reproduced in-tree; sparse tables cut the table cost, so this needs re-measuring) | framing per block, per stream and per segment; short match history | use blocks of several MiB; STORE for tiny inputs |
 
 The bench manifest ([bench/corpora.json](../bench/corpora.json)) has a corpus
 for most rows: `zeros-8m` (redundant), `rand-8m` (random), `text-repo`,
@@ -84,17 +84,26 @@ ratio/speed report uses its own deterministic corpora (`prose_1m`, `prose_4m`,
 ### 3.1 Small blocks
 
 DGLZ framing is per block, not per file (from spec, DGLZ.md §11): a 16-byte
-header, one 512-byte frequency table per non-empty stream (in DGLZ2 also per LIT
-context), an 8-byte catalog entry per (stream, segment), and a frame header of
+header, one frequency table per non-empty stream (in DGLZ2 also per LIT
+context) - 512 bytes in dense form, or a 32-byte bitmap plus 2 bytes per
+present symbol in the sparse form of DGLZ2 params v3 - an 8-byte catalog entry
+per (stream, segment), and a frame header of
 `4 + 8 x lanes` bytes (68 with the default 8 lanes) per non-empty
 (stream, segment). Concretely: a 1-byte block produces a 1192-byte DGLZ payload
 (from spec; the `single_byte` test matches it), and a 4 MiB block with all six
 streams busy in every 64 KiB segment spends 32,272 bytes, about 0.77%, on
 framing (from spec, DGLZ.md §11).
 
-Below a few MiB the fixed cost and the shorter match history eat the gain. The
-measured point: on 256 KiB of text DGLZ2 gave no gain over v1 `max` (measured in
-internal runs, not reproduced in-tree).
+Sparse tables are the DGLZ2 default since params v3
+(`Config::sparse_tables = true`): on `text.txt` (345 KiB) the archive dropped
+from 10768 to 6656 B (-38.2%) and the payload from 6381 to 2266 B (-64.5%); the
+sparse gate asserts that no corpus gets worse.
+
+Below a few MiB the fixed cost and the shorter match history eat the gain.
+Before sparse tables, on 256 KiB of text DGLZ2 gave no gain over v1 `max`
+(measured in internal runs, not reproduced in-tree); sparse tables cut the
+table cost a lot (`text_256k` payload 3566 -> 758 B), so that 256 KiB point
+needs re-measuring against v1 `max`.
 The 16 KiB - 2 MiB range is largely unmeasured; treat the matrix as the shape,
 not the number.
 
@@ -103,15 +112,19 @@ encoded twice - once with all requested features, once without - and the
 strictly smaller payload wins (a tie prefers fewer features). Larger blocks do
 not guess: the encoder estimates the payload size of every allowed REP × LIT_CTX
 combination from the token histograms (Shannon entropy per stream, per context
-for LIT, plus the framing cost it always pays - 512 bytes per present table, a
-`4 + 8·lanes` frame header and an 8-byte directory record per non-empty
-(stream, segment) pair, and the LIT bitmap). The estimate replaces the heuristic
+for LIT, plus the framing cost it always pays - the table cost (512 bytes dense,
+or a 32-byte bitmap plus 2 bytes per present symbol when sparse is allowed), an
+8-byte directory record for every (present stream, segment) pair (empty
+segments included), a `4 + 8·lanes` frame header only for a non-empty pair,
+and the LIT bitmap). The estimate replaces the heuristic
 only when it beats the second-best combination by **at least 0.3%**; otherwise
 the heuristic decides: REP only when every match is a repeat, or when there are
 at least 256 repeat matches and they are at least half of all matches; LIT
 contexts only when `N >= 1 MiB`, there are at least 64 KiB of literals and the
 number of present contexts `C` is `2 <= C <= 6` (one context is equivalent to no
-contexts, and above six the 512-byte-per-context tables do not amortize). The
+contexts, and above six the per-context tables (512 B each in dense form) do
+not amortize). For order-1 (`k >= 4`) the heuristic is skipped: the estimate
+always decides. The
 chosen combination is packed exactly once
 (`src/codec/dglz2/dglz2.cpp`, `docs/DGLZ2.md` §10.1).
 
@@ -255,7 +268,7 @@ scope for v1"), [EMBEDDING.md](EMBEDDING.md) ("Limitations"),
 | No sparse-file representation | holes are not encoded as holes ([FORMAT.md](FORMAT.md) §15) |
 | No precompressed or executable transforms | no gzip/PNG recompression, no BCJ/x86 filter (§3.2) |
 | 16 MiB distance window, 1 MiB match limit | no long-range references inside huge blocks; encoder matches are capped |
-| No optimal parse | lazy parser only ([DGLZ2.md](DGLZ2.md) §15) |
+| Optimal parse not on by default | the production configuration uses the lazy parser; the windowed DP is opt-in (`ParseMode::kOptimal`) ([DGLZ2.md](DGLZ2.md) §15) |
 | No C ABI | API-level, not data-type-level: the public interface is C++20 only |
 
 FORMAT.md §15 additionally lists encryption, multi-volume archives, recovery
@@ -296,7 +309,9 @@ with no bearing on how well a given byte stream compresses.
 `tests/unit/codec/dglz2/ratio_test.cpp` prints a v1/v2 table and decode timings;
 its hard assertions are on compressed sizes (a 2% non-regression bound and a
 >=5% win on `prose_1m`), plus the requirement that every payload compresses
-successfully - it does not compare decoded bytes with the input. Across the
+successfully - it does not compare decoded bytes with the input. It also prints
+the sparse/dense gate (sparse must never be larger) and the order-1 report for
+`k = 3/4/8`. Across the
 measured set, adaptive DGLZ2 was never worse than v1 `max` by more than 0.1%
 (measured in internal runs, not reproduced in-tree). The real harness is
 [bench/](../bench) (`run_bench.py`), which gates every trial on compress ->

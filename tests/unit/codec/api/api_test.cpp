@@ -284,14 +284,26 @@ TEST(golden_encode_params) {
         std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
     REQUIRE(v1 == expected_v1);
 
-    std::vector<std::byte> v2;
-    REQUIRE_EQ(dglz2::encode_params(dglz2::CodecParams{}, v2), Status::kOk);
-    REQUIRE_EQ(v2.size(), std::size_t{24});
+    // v2 is decode-only now: the previous build's vector must keep parsing.
     const std::vector<std::byte> expected_v2{
         std::byte{0x02}, std::byte{0x08}, std::byte{0x0C}, std::byte{0x07}, std::byte{0x10},
         std::byte{0x03}, std::byte{0x03}, std::byte{0x04}, std::byte{0x00}, std::byte{0x00},
         std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10},
         std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
         std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
-    REQUIRE(v2 == expected_v2);
+    dglz2::CodecParams legacy;
+    REQUIRE_EQ(dglz2::decode_params(expected_v2, legacy), Status::kOk);
+    REQUIRE_EQ(legacy.version, std::uint8_t{2});
+
+    // v3 is what encode_params writes now.
+    std::vector<std::byte> v3;
+    REQUIRE_EQ(dglz2::encode_params(dglz2::CodecParams{}, v3), Status::kOk);
+    REQUIRE_EQ(v3.size(), std::size_t{24});
+    const std::vector<std::byte> expected_v3{
+        std::byte{0x03}, std::byte{0x08}, std::byte{0x0C}, std::byte{0x0F}, std::byte{0x10},
+        std::byte{0x03}, std::byte{0x03}, std::byte{0x04}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x10},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}};
+    REQUIRE(v3 == expected_v3);
 }

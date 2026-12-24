@@ -72,9 +72,10 @@ std::optional<std::uint32_t> MatchFinder::insert_upto_and_hash(std::uint32_t pos
         }
         // Both tables are filled from one 32-bit load: the 4-byte head keeps
         // the newest position per bucket (no chain), the 5-byte chain adds the
-        // 5th byte and links through prev_. Every position of the 5-byte chain
-        // is also in the 4-byte head, so the h4 head is never older than an h5
-        // candidate for the same match.
+        // 5th byte and links through prev_. Every inserted position with the
+        // same 4 bytes updates the same head4 bucket, so for a true match the
+        // h4 head is never older than an h5 candidate. Hash collisions only
+        // make a candidate miss the byte-wise match_length check.
         const std::uint32_t low = lz::load_u32_le(data_.data() + current);
         head4_[(low * lz::kHashMul) >> (32 - hash4_bits_)] = current;
         if (static_cast<std::size_t>(current) + 5 > data_.size()) {
@@ -152,9 +153,11 @@ std::optional<Match> MatchFinder::find_best(std::uint32_t position, std::uint32_
     // Probe the chainless 4-byte head first: it holds the newest position of
     // the 4-byte bucket, so a 4-byte match at a new distance (whose 5th byte
     // differs, invisible to the 5-byte chain) is found here. Seeding
-    // best_length with its length is safe: every position of the 5-byte chain
-    // shares the 4-byte prefix and is no newer than the h4 head, so an equal
-    // length from the chain cannot have a shorter distance.
+    // best_length with its length is safe: every true match in the 5-byte
+    // chain has the same 4-byte prefix and was written to the same head4
+    // bucket, so it is no newer than the h4 head and an equal length from the
+    // chain cannot have a shorter distance. Hash collisions are rejected by
+    // match_length's byte comparison.
     const std::uint32_t h4_candidate = head4_[hash4(position)];
     if (h4_candidate != lz::kNil && h4_candidate < position &&
         position - h4_candidate <= max_window_) {
@@ -200,6 +203,69 @@ std::optional<Match> MatchFinder::find_best(std::uint32_t position, std::uint32_
         return std::nullopt;
     }
     return Match{best_length, best_distance};
+}
+
+std::size_t MatchFinder::find_pareto(std::uint32_t position, std::uint32_t hash,
+                                     std::uint32_t max_len,
+                                     std::span<MatchCandidate> out) const {
+    if (out.empty() || static_cast<std::size_t>(position) + 5 > data_.size()) {
+        return 0;
+    }
+    const std::uint32_t max_length =
+        static_cast<std::uint32_t>(std::min<std::size_t>(data_.size() - position, max_len));
+    std::uint32_t best_length = lz::kMinMatchEnc - 1;
+    std::uint32_t depth = 0;
+    std::size_t count = 0;
+
+    // Same 4-byte head probe as find_best, placed before the chain walk: the
+    // shortest candidate is also the newest one (the h4 head), so it goes
+    // first in the shortest-first collection below.
+    const std::uint32_t h4_candidate = head4_[hash4(position)];
+    if (h4_candidate != lz::kNil && h4_candidate < position &&
+        position - h4_candidate <= max_window_) {
+        const std::uint32_t length =
+            match_length(h4_candidate, position, max_length, best_length);
+        if (length > best_length) {
+            best_length = length;
+            out[count++] = MatchCandidate{length, position - h4_candidate};
+        }
+    }
+    if (count != 0 && (best_length >= params_.nice_len || best_length >= max_length)) {
+        return count;
+    }
+
+    std::uint32_t candidate = head_[hash];
+    while (candidate != lz::kNil && depth < params_.max_chain) {
+        const std::uint32_t distance = position - candidate;
+        if (distance > max_window_) {
+            break;
+        }
+        ++depth;
+        const std::uint32_t length = match_length(candidate, position, max_length, best_length);
+        if (length > best_length) {
+            best_length = length;
+            const MatchCandidate entry{length, distance};
+            if (count < out.size()) {
+                out[count++] = entry;
+            } else {
+                // The front is longer than the caller's buffer: keep the
+                // longest match (the walk finds increasing lengths) and the
+                // shortest ones already stored.
+                out[out.size() - 1] = entry;
+            }
+            if (length >= params_.nice_len || length >= max_length) {
+                break;
+            }
+        }
+        candidate = prev_[candidate];
+        if (candidate != lz::kNil) {
+            prefetch(&prev_[candidate]);
+            prefetch(data_.data() + candidate);
+        }
+    }
+    // Collected shortest-first; the caller wants decreasing lengths.
+    std::reverse(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(count));
+    return count;
 }
 
 }  // namespace digamma::codec::dglz2

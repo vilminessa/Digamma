@@ -103,6 +103,7 @@ namespace digamma::codec::dglz2 {
 #define decode_token_streams dglz2_bench_decode_token_streams
 #define decompress dglz2_bench_decompress
 #define decompress_into dglz2_bench_decompress_into
+#define decompress_into_limited dglz2_bench_decompress_into_limited
 #define params_of dglz2_bench_params_of
 #define reconstruct dglz2_bench_reconstruct
 #include "dglz2.cpp"
@@ -111,6 +112,7 @@ namespace digamma::codec::dglz2 {
 #undef decode_token_streams
 #undef decompress
 #undef decompress_into
+#undef decompress_into_limited
 #undef params_of
 #undef reconstruct
 
@@ -710,15 +712,22 @@ std::uint64_t table_digest(const rans::FrequencyTable& table) {
 std::uint64_t lit_model_digest(const LitModel& model) {
     Digest digest;
     digest.add(model.ctx_bits);
-    digest.add(model.presence);
-    for (std::size_t context = 0; context < kMaxContexts; ++context) {
-        if ((model.presence & (1u << context)) == 0) {
+    for (const std::uint8_t byte : model.presence) {
+        digest.add(byte);
+    }
+    // Only contexts that hold a table, and never past the vectors: the compact
+    // path (ctx_bits >= 4) keeps no full decode LUT.
+    for (std::size_t context = 0; context < model.tables.size(); ++context) {
+        if (!model.has_table(context)) {
             continue;
         }
         digest.add(context);
         for (std::size_t symbol = 0; symbol < rans::kSymbols; symbol += 16) {
             digest.add(model.tables[context].freq[symbol]);
             digest.add(model.tables[context].cum[symbol]);
+        }
+        if (context >= model.luts.size()) {
+            continue;
         }
         digest.add(model.luts[context].entries.size());
         for (std::size_t slot = 0; slot < model.luts[context].entries.size(); slot += 64) {
@@ -785,9 +794,11 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
             "dglz2.build_lit_model",
             streams->data[0].size(),
             2000,
-            [streams, model] {
-                REQUIRE(ok(build_lit_model(*streams, 3, *model)));
-                g_bench_sink = g_bench_sink ^ model->presence;
+            [streams, model, config] {
+                REQUIRE(ok(build_lit_model(*streams, 3, config.sparse_tables, *model)));
+                for (const std::uint8_t byte : model->presence) {
+                    g_bench_sink = g_bench_sink ^ byte;
+                }
             },
             [model] { return lit_model_digest(*model); },
             nullptr});
@@ -807,8 +818,8 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
             data->size(),
             128,
             [streams, base, packed, config, pack_scratch] {
-                REQUIRE(ok(pack_block(*streams, base, true, 3, config.lanes, nullptr,
-                                      *pack_scratch, *packed)));
+                REQUIRE(ok(pack_block(*streams, base, true, 3, config.lanes, config.sparse_tables,
+                                      nullptr, *pack_scratch, *packed)));
                 g_bench_sink = g_bench_sink ^ packed->size();
             },
             [packed] { return sampled_digest(*packed); },
@@ -819,10 +830,15 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
     {
         const std::vector<std::byte> literals = dglz2_test::prose_bytes(64 * 1024);
         constexpr std::uint8_t kCtxBits = 3;
+        const std::size_t context_count = std::size_t{1} << kCtxBits;
         auto model = std::make_shared<LitModel>();
         model->ctx_bits = kCtxBits;
-        std::array<std::array<std::uint64_t, rans::kSymbols>, kMaxContexts> histogram{};
-        std::array<std::uint64_t, kMaxContexts> totals{};
+        model->tables.resize(context_count);
+        model->luts.resize(context_count);
+        // Histograms and encoder models live on the heap: kMaxContexts is 256
+        // now, so the stacked arrays would be 512 KiB and 1.2 MiB.
+        std::vector<std::array<std::uint64_t, rans::kSymbols>> histogram(context_count);
+        std::vector<std::uint64_t> totals(context_count, 0);
         std::uint8_t previous = 0;
         for (const std::byte value : literals) {
             const std::uint8_t context = static_cast<std::uint8_t>(previous >> (8 - kCtxBits));
@@ -831,12 +847,13 @@ void add_codec_bench_cases(std::vector<BenchCase>& cases) {
             previous = std::to_integer<std::uint8_t>(value);
         }
         const rans::CoderParams rans_params;
-        std::array<rans::EncodeModel, kMaxContexts> encode_models{};
-        for (std::size_t context = 0; context < kMaxContexts; ++context) {
+        std::vector<rans::EncodeModel> encode_models(context_count);
+        for (std::size_t context = 0; context < context_count; ++context) {
             if (totals[context] == 0) {
                 continue;
             }
-            model->presence = static_cast<std::uint8_t>(model->presence | (1u << context));
+            model->presence[context / 8] = static_cast<std::uint8_t>(
+                model->presence[context / 8] | (1u << (context % 8)));
             REQUIRE(rans::normalize(histogram[context], totals[context], rans::kScale,
                                     model->tables[context].freq) == rans::Status::kOk);
             rans::build_cum(model->tables[context].freq, model->tables[context].cum);

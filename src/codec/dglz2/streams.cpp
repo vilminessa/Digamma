@@ -1,6 +1,6 @@
 #include "digamma/codec/detail/dglz2/streams.hpp"
 
-#include "byte_io.hpp"
+#include "digamma/codec/detail/byte_io.hpp"
 
 namespace digamma::codec::dglz2 {
 
@@ -8,12 +8,12 @@ std::vector<std::byte> encode_block_header(const BlockHeader& header) {
     std::vector<std::byte> out(kHeaderSize);
     out[0] = static_cast<std::byte>(header.version);
     out[1] = static_cast<std::byte>(header.flags);
-    detail::store_u16_le(out.data() + 2, 0);  // reserved
-    detail::store_u32_le(out.data() + 4, header.uncompressed_size);
+    store_u16_le(out.data() + 2, 0);  // reserved
+    store_u32_le(out.data() + 4, header.uncompressed_size);
     out[8] = static_cast<std::byte>(header.segment_shift);
     out[9] = static_cast<std::byte>(header.stream_mask);
-    detail::store_u16_le(out.data() + 10, 0);  // reserved2
-    detail::store_u32_le(out.data() + 12, header.num_segments);
+    store_u16_le(out.data() + 10, 0);  // reserved2
+    store_u32_le(out.data() + 12, header.num_segments);
     return out;
 }
 
@@ -23,12 +23,12 @@ std::optional<BlockHeader> decode_block_header(std::span<const std::byte> data) 
     }
     const std::uint8_t version = std::to_integer<std::uint8_t>(data[0]);
     const std::uint8_t flags = std::to_integer<std::uint8_t>(data[1]);
-    const std::uint16_t reserved = detail::load_u16_le(data.data() + 2);
-    const std::uint32_t uncompressed_size = detail::load_u32_le(data.data() + 4);
+    const std::uint16_t reserved = load_u16_le(data.data() + 2);
+    const std::uint32_t uncompressed_size = load_u32_le(data.data() + 4);
     const std::uint8_t segment_shift = std::to_integer<std::uint8_t>(data[8]);
     const std::uint8_t stream_mask = std::to_integer<std::uint8_t>(data[9]);
-    const std::uint16_t reserved2 = detail::load_u16_le(data.data() + 10);
-    const std::uint32_t segments = detail::load_u32_le(data.data() + 12);
+    const std::uint16_t reserved2 = load_u16_le(data.data() + 10);
+    const std::uint32_t segments = load_u32_le(data.data() + 12);
 
     if (version != kFormatVersion) {
         return std::nullopt;

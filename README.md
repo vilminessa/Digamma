@@ -135,6 +135,7 @@ needed), so layers can be developed in parallel.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - layers, dependency rules, data flow
 - [docs/DATA-TYPES.md](docs/DATA-TYPES.md) - what data compresses well, weak spots, optimization guidance
 - [docs/PARALLEL-DEVELOPMENT.md](docs/PARALLEL-DEVELOPMENT.md) - ownership zones and merge rules for parallel branches
+- [docs/ROADMAP.md](docs/ROADMAP.md) - ratio and speed tracks, milestones and their order
 - [docs/adr/](docs/adr) - architecture decision records
 - [bench/README.md](bench/README.md) - benchmark harness
 - [CONTRIBUTING.md](CONTRIBUTING.md) - build/test/style workflow

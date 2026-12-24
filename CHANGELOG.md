@@ -41,6 +41,11 @@ of the first unreleased version.
   retry when the output buffer is small, sticky fatal errors), `StreamLimits`
   (16 MiB default block limit plus optional total/payload caps) and the batch
   decoder (`BatchDecoder`/`decode_batch`) with per-block results.
+- **codec ratio**: sparse frequency tables under parameter block version 3
+  (`SPARSE_TABLES`) - a 32-byte presence bitmap plus the frequencies of the
+  present symbols - enabled by default (up to 79% smaller payload on text).
+  Order-1 literal contexts (`lit_ctx_bits` up to 8, compact cum+coarse model,
+  escape to context 0) are available opt-in.
 - **core**: the archive pipeline - `create_archive`, `list_archive`,
   `extract_archive`, `test_archive_report` / `test_archive`,
   `inspect_archive` - with compression presets, overwrite policies, progress
@@ -58,8 +63,9 @@ of the first unreleased version.
   text/table and JSON output, progress modes (`auto`, `bar`, `plain`, `none`,
   `json`), `--strict-checksums`, and the commands `a`, `x`, `e`, `l`, `t`,
   `i`, `h` (`u` and `d` are parsed but not implemented yet).
-- **tests**: unit tests per module (util, fs, format, codec lz/rans/dglz/dglz2,
-  core, cli, cuda), golden vectors, negative tests, round-trip and CLI
+- **tests**: unit tests per module (util, fs, format,
+  codec lz/rans/dglz/dglz2/media, core, cli, cuda), golden vectors, negative
+  tests, round-trip and CLI
   integration tests. `tests/fuzz` ships decoder fuzz harnesses (libFuzzer, or a
   replay driver without it), enabled by `DIGAMMA_BUILD_FUZZ`. The `stream`
   fuzz target and the consumer checks cover the streaming and batch API.
@@ -67,10 +73,11 @@ of the first unreleased version.
   corpora, tool adapters (`dgm`, gzip, zstd), a verification gate
   (compress -> test -> decompress -> SHA-256), robust statistics (median,
   MAD, bootstrap CI, A/A noise, MDE), resume support and markdown reports.
+  The acceptance protocol lives in `bench/PERF-PROTOCOL.md`.
 - **docs**: `docs/FORMAT.md`, `docs/DGLZ.md`, `docs/DGLZ2.md`, `docs/MEDIA.md`,
   `docs/RANS.md`, `docs/LZ.md`, `docs/CLI.md`, `docs/ARCHITECTURE.md`,
   `docs/EMBEDDING.md`, `docs/DATA-TYPES.md`, `docs/PARALLEL-DEVELOPMENT.md`,
-  the ADR log in `docs/adr/` (including ADR 0006, the DGLZ2 codec, and ADR 0007,
+  `docs/ROADMAP.md`, the ADR log in `docs/adr/` (including ADR 0006, the DGLZ2 codec, and ADR 0007,
   the media wrapper codec), this changelog, `CONTRIBUTING.md` and
   `THIRD_PARTY_NOTICES.md`.
 - **CI**: GitHub Actions workflow - Windows/MSVC build + tests, a best-effort
@@ -105,20 +112,20 @@ of the first unreleased version.
   (`tests/unit/codec/dglz2/sweep_test.cpp`) over segment shift, lanes,
   adaptive and preset on six corpora; it prints `[sweep]` payload-size and
   decode-time lines and is skipped in a normal ctest run.
+- **codec ratio**: reversible numeric pre-filter primitives
+  (`include/digamma/codec/detail/dglz2/filters.hpp`,
+  `src/codec/dglz2/filters.cpp`, `tests/unit/codec/dglz2/filters_test.cpp`):
+  shuffle, delta, XOR and their fused shuffle variants, forward and inverse.
 
 ### Changed
 
-- DGLZ2: the `fast` preset now searches all repeat-distance candidates
-  (`rep0..rep3`) like `max`; the REP search width is a parser option instead
-  of a preset difference (`docs/DGLZ2.md`).
-- DGLZ2 parser: a chain match whose distance is already in the REP state is
-  emitted as a REP code with the canonical (earliest) slot and updates the MTF
-  state exactly like the decoder, so D0/D1/D2 are not written for it.
-- DGLZ2 parser: candidates are ranked by estimated bit benefit
-  (`8·length − price`) instead of length alone, while the lazy step stays
-  length-based (only a longer match at the next position defers). The JSON
-  corpora shrink by 2–4 bytes in both the `max` and `auto` configurations
-  (`docs/DGLZ2.md` §8).
+- DGLZ2 parser: the cost-aware parser (price model, Pareto front, optimal DP)
+  is kept, and on top of it a chain match whose distance already sits in the
+  REP state is coded as REP with the canonical (earliest) slot (MTF update as
+  in the decoder); matches of 4 bytes at a new distance are rejected in the
+  length-based, priced and optimal paths. The match finder gained a chainless
+  h4 head probe (`head4 = 2^(hash_bits-2)`) probed before the h5 chain in
+  `find_best` and `find_pareto`. The `fast` preset keeps rep0-only search.
 - The CLI now reports and acts on the real feature set of `a/x/e/l/t/i`
   instead of the stub behaviour (see `docs/CLI.md`).
 - Codec parameters are taken from the TOC codec table, not duplicated in the
@@ -132,6 +139,14 @@ of the first unreleased version.
   decode-only. DGLZ2 selects its coding features adaptively per block.
 - CMake modules renamed to `DigammaOptions.cmake`, `DigammaWarnings.cmake` and
   `DigammaCudaSupport.cmake`.
+- DGLZ2 uses one segment per block by default (`Config::segment_shift = 0`,
+  `lanes = 8`): about 27% smaller payload on text. `segment_shift = 16`
+  remains available for frame-level parallelism.
+- `-mmt` now scales compression and extraction: the writer and reader run
+  blocks through a thread pool with an ordered commit, a byte-bounded queue
+  and an LRU block cache.
+- Codec parameter blocks are version 3 by default (sparse tables); version 2
+  stays readable and is written when sparse tables are disabled.
 - The benchmark no longer ships a third external archive-tool adapter.
 - DGLZ2 CPU encoder optimisations: the match finder's hash table is sized from
   the block (`hash_bits_for_size`, 2^16..2^22 buckets), the fast/max presets
@@ -164,6 +179,8 @@ of the first unreleased version.
 - STORE-path copies use `memmove` semantics, so overlapping input and output
   spans are safe.
 - `bench/perf_gate.py aa` no longer fails when `--json` is omitted.
+- The parse-backend token validator accepts 3-byte REP matches (`kMinMatch`)
+  while keeping 4 bytes for a new distance.
 
 ### Security
 

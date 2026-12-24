@@ -2,16 +2,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -42,6 +48,9 @@ using detail::find_codec;
 using detail::format_status;
 using detail::io_status;
 using format::align_up;
+
+static_assert(default_block_alignment == format::kDefaultBlockAlignment,
+              "the core default must match the format default");
 
 constexpr std::uint64_t kNoParent = UINT64_MAX;
 
@@ -256,6 +265,39 @@ void add_extent(std::vector<format::Extent>& extents, std::uint64_t block, std::
 // Solid block assembly
 // ---------------------------------------------------------------------------
 
+// One block handed from the packing thread to the compression pool.
+struct PendingBlock {
+    std::uint64_t index = 0;
+    std::vector<std::byte> raw;
+};
+
+// One block after the compression stage: the payload to write (compressed or
+// raw) plus everything the BLKX record needs.
+struct FinishedBlock {
+    std::uint64_t index = 0;
+    Status status;
+    std::uint16_t codec_id = format::kCodecStore;
+    std::uint16_t flags = format::kBlkfChecksum;
+    std::vector<std::byte> payload;
+    std::uint32_t uncompressed_size = 0;
+    std::uint32_t checksum = 0;
+    std::size_t raw_bytes = 0;  // backpressure accounting
+};
+
+// Solid block assembly with a parallel compression pipeline:
+//
+//   packing thread (append) -> bounded job queue -> compression pool
+//                                                    |
+//                                       ordered results map
+//                                                    |
+//                                            writer thread -> file
+//
+// Block boundaries and extents are decided by the packing thread alone, so
+// they do not depend on the number of workers. The writer thread only ever
+// commits the result with the lowest uncommitted index, so BLKX records,
+// offsets and header counters are identical for any thread count. The job
+// queue is bounded by bytes (threads * block_size), which applies
+// backpressure to the packing thread.
 class SolidWriter {
 public:
     SolidWriter(std::ofstream& out, std::uint64_t& offset, const AddOptions& options,
@@ -266,13 +308,47 @@ public:
           files_total_(files_total),
           bytes_total_(bytes_total) {
         buffer_.reserve(options.block_size);
+        const std::size_t workers =
+            static_cast<std::size_t>(options.threads > 1 ? options.threads : 1);
+        byte_limit_ = workers * static_cast<std::size_t>(options.block_size);
+        try {
+            writer_ = std::thread([this] { writer_loop(); });
+            workers_.reserve(workers);
+            for (std::size_t index = 0; index < workers; ++index) {
+                workers_.emplace_back([this] { worker_loop(); });
+            }
+        } catch (const std::system_error&) {
+            {
+                std::lock_guard lock(mutex_);
+                abandon_ = true;
+            }
+            job_cv_.notify_all();
+            result_cv_.notify_all();
+            space_cv_.notify_all();
+            join();
+            startup_status_ = {CoreError::kIoError, "cannot start the packing threads"};
+        }
     }
+
+    ~SolidWriter() {
+        {
+            std::lock_guard lock(mutex_);
+            abandon_ = true;
+        }
+        job_cv_.notify_all();
+        result_cv_.notify_all();
+        space_cv_.notify_all();
+        join();
+    }
+
+    SolidWriter(const SolidWriter&) = delete;
+    SolidWriter& operator=(const SolidWriter&) = delete;
 
     Result<void> append(std::span<const std::byte> data, std::vector<format::Extent>& extents) {
         std::size_t position = 0;
         while (position < data.size()) {
             if (detail::is_cancelled(options_.cancel)) {
-                return {CoreError::kInterrupted, "archive creation cancelled"};
+                return cancelled();
             }
             if (buffer_.size() == options_.block_size) {
                 if (const Result<void> flushed = flush(); !flushed.ok()) {
@@ -281,126 +357,336 @@ public:
             }
             const std::size_t available = options_.block_size - buffer_.size();
             const std::size_t take = std::min(available, data.size() - position);
-            const std::uint64_t block = block_entries_.size();
+            // The block index is decided here, by the packing thread, and does
+            // not depend on how far the compression pool has progressed.
+            const std::uint64_t block = blocks_started_;
             const std::uint64_t in_block = buffer_.size();
             buffer_.insert(buffer_.end(), data.begin() + static_cast<std::ptrdiff_t>(position),
                            data.begin() + static_cast<std::ptrdiff_t>(position + take));
             add_extent(extents, block, in_block, take);
-            packed_bytes_ += take;
+            packed_bytes_.fetch_add(take, std::memory_order_relaxed);
             position += take;
         }
         return {};
     }
 
     // Called once per packed file, before the next file starts.
-    void note_file_done() { ++files_done_; }
+    void note_file_done() { files_done_.fetch_add(1, std::memory_order_relaxed); }
 
     Result<void> finish() {
-        if (!buffer_.empty()) {
-            return flush();
+        if (const Result<void> flushed = flush(); !flushed.ok()) {
+            return flushed;
         }
-        return {};
+        {
+            std::lock_guard lock(mutex_);
+            submitted_all_ = true;
+        }
+        result_cv_.notify_all();
+        join();
+        return writer_status_;
     }
 
     [[nodiscard]] const std::vector<format::BlockIndexEntry>& block_entries() const noexcept {
         return block_entries_;
     }
 
-    [[nodiscard]] std::uint64_t packed_bytes() const noexcept { return packed_bytes_; }
+    [[nodiscard]] std::uint64_t packed_bytes() const noexcept {
+        return packed_bytes_.load(std::memory_order_relaxed);
+    }
 
 private:
+    static Result<void> cancelled() {
+        return {CoreError::kInterrupted, "archive creation cancelled"};
+    }
+
+    // Hands the full buffer to the pool. Blocks while the in-flight byte
+    // budget is exhausted (backpressure).
     Result<void> flush() {
+        if (!startup_status_.ok()) {
+            return startup_status_;
+        }
+        if (buffer_.empty()) {
+            return {};
+        }
         if (detail::is_cancelled(options_.cancel)) {
-            return {CoreError::kInterrupted, "archive creation cancelled"};
+            return cancelled();
         }
 
-        const std::uint32_t uncompressed = static_cast<std::uint32_t>(buffer_.size());
-        const std::uint32_t checksum = util::crc32c(buffer_);
+        PendingBlock job;
+        job.index = blocks_started_;
+        job.raw.swap(buffer_);
+        buffer_.reserve(options_.block_size);
 
-        std::uint16_t codec_id = format::kCodecStore;
-        std::uint16_t flags = format::kBlkfChecksum;
-        std::span<const std::byte> payload = buffer_;
-        // Kept alive until the payload is written: `payload` may point into it.
-        std::vector<std::byte> compressed;
+        {
+            std::unique_lock lock(mutex_);
+            space_cv_.wait(lock, [this] {
+                return abandon_ || stop_ || bytes_in_flight_ < byte_limit_ ||
+                       detail::is_cancelled(options_.cancel);
+            });
+            if (abandon_) {
+                return cancelled();
+            }
+            if (stop_) {
+                return stop_status_;
+            }
+            if (detail::is_cancelled(options_.cancel)) {
+                return cancelled();
+            }
+            bytes_in_flight_ += job.raw.size();
+            jobs_.push_back(std::move(job));
+            ++submitted_;
+            ++blocks_started_;
+        }
+        job_cv_.notify_one();
+        return {};
+    }
+
+    FinishedBlock compress_block(PendingBlock job) {
+        FinishedBlock done;
+        done.index = job.index;
+        done.raw_bytes = job.raw.size();
+        done.uncompressed_size = static_cast<std::uint32_t>(job.raw.size());
+        done.checksum = util::crc32c(job.raw);
+
         // Empty keeps the historical default (DGLZ v1). STORE never invokes a
         // compressor, whatever the compression policy says.
         const std::uint16_t requested_codec = options_.codec.value_or(format::kCodecDglz);
-        if (options_.compression != Compression::kStore &&
-            requested_codec != format::kCodecStore) {
-            const CodecEntry* codec = find_codec(requested_codec);
-            if (codec == nullptr || codec->compress == nullptr) {
-                return {CoreError::kUnsupportedEntry,
-                        "compression codec " + std::to_string(requested_codec) +
-                            " is not available in this build"};
+        if (options_.compression == Compression::kStore ||
+            requested_codec == format::kCodecStore) {
+            done.payload = std::move(job.raw);
+            return done;
+        }
+        const CodecEntry* codec = find_codec(requested_codec);
+        if (codec == nullptr || codec->compress == nullptr) {
+            done.status = {CoreError::kUnsupportedEntry,
+                           "compression codec " + std::to_string(requested_codec) +
+                               " is not available in this build"};
+            return done;
+        }
+        std::vector<std::byte> compressed;
+        const Status status =
+            codec->compress(job.raw, options_.compression == Compression::kMax, compressed);
+        if (!status.ok()) {
+            done.status = status;
+            return done;
+        }
+        // kAuto / kFast / kMax all keep the compressed payload only when it is
+        // strictly smaller; otherwise the block is stored.
+        if (compressed.size() < job.raw.size()) {
+            done.codec_id = codec->id;
+            done.flags |= format::kBlkfCompressed;
+            done.payload = std::move(compressed);
+        } else {
+            done.payload = std::move(job.raw);
+        }
+        return done;
+    }
+
+    void worker_loop() {
+        for (;;) {
+            PendingBlock job;
+            {
+                std::unique_lock lock(mutex_);
+                job_cv_.wait(lock, [this] { return abandon_ || stop_ || !jobs_.empty(); });
+                if (abandon_ || stop_) {
+                    return;
+                }
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
             }
-            const Status status =
-                codec->compress(buffer_, options_.compression == Compression::kMax, compressed);
-            if (!status.ok()) {
-                return status;
+
+            const std::uint64_t index = job.index;
+            FinishedBlock done;
+            try {
+                done = compress_block(std::move(job));
+            } catch (const std::bad_alloc&) {
+                done = FinishedBlock{};
+                done.index = index;
+                done.status = {CoreError::kOutOfMemory};
+            } catch (...) {
+                done = FinishedBlock{};
+                done.index = index;
+                done.status = {CoreError::kCodecError, "compression failed"};
             }
-            // kAuto / kFast / kMax all keep the compressed payload only when
-            // it is strictly smaller; otherwise the block is stored.
-            if (compressed.size() < buffer_.size()) {
-                codec_id = codec->id;
-                flags |= format::kBlkfCompressed;
-                payload = compressed;
+
+            {
+                std::lock_guard lock(mutex_);
+                try {
+                    finished_.emplace(done.index, std::move(done));
+                } catch (const std::bad_alloc&) {
+                    stop_ = true;
+                    stop_status_ = {CoreError::kOutOfMemory};
+                }
+            }
+            result_cv_.notify_all();
+        }
+    }
+
+    void writer_loop() {
+        for (;;) {
+            FinishedBlock block;
+            {
+                std::unique_lock lock(mutex_);
+                result_cv_.wait(lock, [this] {
+                    return abandon_ || finished_.count(committed_) != 0 || stop_ ||
+                           (submitted_all_ && committed_ == submitted_);
+                });
+                if (abandon_) {
+                    return;
+                }
+                const auto next = finished_.find(committed_);
+                if (next == finished_.end()) {
+                    // No result for the next index: either everything is done
+                    // or the pipeline stopped before it could be produced.
+                    writer_status_ = stop_ ? stop_status_ : Status{};
+                    return;
+                }
+                block = std::move(next->second);
+                finished_.erase(next);
+            }
+
+            if (!block.status.ok()) {
+                // The lowest uncommitted index failed: that is the first error.
+                std::lock_guard lock(mutex_);
+                stop_ = true;
+                stop_status_ = block.status;
+                writer_status_ = block.status;
+                space_cv_.notify_all();
+                job_cv_.notify_all();
+                return;
+            }
+
+            Result<void> written;
+            try {
+                written = commit_block(block);
+            } catch (const std::bad_alloc&) {
+                written = {CoreError::kOutOfMemory};
+            }
+            if (!written.ok()) {
+                std::lock_guard lock(mutex_);
+                stop_ = true;
+                stop_status_ = written.status();
+                writer_status_ = written.status();
+                space_cv_.notify_all();
+                job_cv_.notify_all();
+                return;
+            }
+
+            {
+                std::lock_guard lock(mutex_);
+                ++committed_;
+                bytes_in_flight_ -= block.raw_bytes;
+                space_cv_.notify_all();
+                if (submitted_all_ && committed_ == submitted_) {
+                    writer_status_ = Status{};
+                    return;
+                }
             }
         }
+    }
 
-        const std::uint64_t start = align_up(offset_, format::kDefaultBlockAlignment);
+    // Writes one ordered block: padding, BLK header, payload, BLKX record and
+    // the progress event. Runs on the writer thread only.
+    Result<void> commit_block(const FinishedBlock& block) {
+        const std::uint64_t start = align_up(offset_, options_.block_alignment);
         if (!write_zeros(out_, start - offset_)) {
             return {CoreError::kIoError, "write block padding"};
         }
 
         format::BlockHeader header;
-        header.block_index = static_cast<std::uint32_t>(block_entries_.size());
-        header.compressed_size = static_cast<std::uint32_t>(payload.size());
-        header.uncompressed_size = uncompressed;
-        header.codec_id = codec_id;
-        header.flags = flags;
-        header.payload_checksum = checksum;
+        header.block_index = static_cast<std::uint32_t>(block.index);
+        header.compressed_size = static_cast<std::uint32_t>(block.payload.size());
+        header.uncompressed_size = block.uncompressed_size;
+        header.codec_id = block.codec_id;
+        header.flags = block.flags;
+        header.payload_checksum = block.checksum;
 
         std::array<std::byte, format::kBlockHeaderSize> header_bytes{};
         if (format::encode_block_header(header, header_bytes) != format::FormatError::kOk) {
             return {CoreError::kFormatError, "cannot encode a block header"};
         }
-        if (!write_bytes(out_, header_bytes) || !write_bytes(out_, payload)) {
+        if (!write_bytes(out_, header_bytes) || !write_bytes(out_, block.payload)) {
             return {CoreError::kIoError, "write block"};
         }
 
         format::BlockIndexEntry entry;
         entry.offset = start;
         entry.compressed_size = header.compressed_size;
-        entry.uncompressed_size = uncompressed;
-        entry.codec_id = codec_id;
-        entry.flags = flags;
+        entry.uncompressed_size = block.uncompressed_size;
+        entry.codec_id = block.codec_id;
+        entry.flags = block.flags;
         entry.checksum_alg = 1;  // CRC32C of the uncompressed payload
-        entry.checksum = checksum;
+        entry.checksum = block.checksum;
         block_entries_.push_back(entry);
 
-        offset_ = start + format::kBlockHeaderSize + payload.size();
-        buffer_.clear();
+        offset_ = start + format::kBlockHeaderSize + block.payload.size();
 
         ProgressEvent event;
         event.phase = ProgressPhase::kPack;
-        event.entries_done = files_done_;
+        event.entries_done = files_done_.load(std::memory_order_relaxed);
         event.entries_total = files_total_;
-        event.bytes_done = packed_bytes_;
+        event.bytes_done = packed_bytes_.load(std::memory_order_relaxed);
         event.bytes_total = bytes_total_;
-        event.block_index = block_entries_.size() - 1;
+        event.block_index = block.index;
         detail::report_progress(options_.progress, event);
         return {};
+    }
+
+    void join() {
+        if (writer_.joinable()) {
+            writer_.join();
+        }
+        {
+            // Release idle workers: after the writer is done no job can arrive.
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        job_cv_.notify_all();
+        for (std::thread& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+        workers_.clear();
     }
 
     std::ofstream& out_;
     std::uint64_t& offset_;
     const AddOptions& options_;
     std::uint64_t files_total_ = 0;
-    std::uint64_t files_done_ = 0;
     std::uint64_t bytes_total_ = 0;
-    std::uint64_t packed_bytes_ = 0;
+
+    // Packing thread only.
     std::vector<std::byte> buffer_;
+    std::uint64_t blocks_started_ = 0;
+
+    // Shared monotonic counters for progress (read by the writer thread).
+    std::atomic<std::uint64_t> files_done_{0};
+    std::atomic<std::uint64_t> packed_bytes_{0};
+
+    // Writer thread only.
     std::vector<format::BlockIndexEntry> block_entries_;
+
+    // Pipeline state, guarded by mutex_.
+    std::mutex mutex_;
+    std::condition_variable job_cv_;
+    std::condition_variable result_cv_;
+    std::condition_variable space_cv_;
+    std::deque<PendingBlock> jobs_;
+    std::map<std::uint64_t, FinishedBlock> finished_;
+    std::uint64_t submitted_ = 0;
+    std::uint64_t committed_ = 0;
+    std::size_t bytes_in_flight_ = 0;
+    std::size_t byte_limit_ = 0;
+    bool submitted_all_ = false;
+    bool stop_ = false;
+    bool abandon_ = false;
+    Status stop_status_;
+    Status writer_status_;
+    Status startup_status_;
+
+    std::vector<std::thread> workers_;
+    std::thread writer_;
 };
 
 // ---------------------------------------------------------------------------
@@ -445,6 +731,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
         options.block_size > format::kMaxDefaultBlockSize || options.block_size % 4096 != 0) {
         return {CoreError::kInvalidArgument,
                 "block_size must be a multiple of 4096 in [256 KiB, 256 MiB]"};
+    }
+    if (!format::is_valid_block_alignment(options.block_alignment)) {
+        return {CoreError::kInvalidArgument, "block_alignment must be 512, 4096 or 65536"};
     }
     if (options.threads < 1) {
         return {CoreError::kInvalidArgument, "threads must be >= 1"};
@@ -496,7 +785,7 @@ Result<void> create_archive(const std::filesystem::path& archive,
     format::MetaInfo meta;
     meta.creator_name = text_bytes("Digamma");
     meta.creator_version = text_bytes(kVersion);
-    meta.created_ns = now_ns();
+    meta.created_ns = options.created_ns.value_or(now_ns());
 #ifdef _WIN32
     meta.os = std::uint8_t{1};
 #else
@@ -614,7 +903,7 @@ Result<void> create_archive(const std::filesystem::path& archive,
 
     const bool has_blocks = !solid.block_entries().empty();
     const std::uint64_t toc_offset =
-        has_blocks ? align_up(offset, 8) : align_up(offset, format::kDefaultBlockAlignment);
+        has_blocks ? align_up(offset, 8) : align_up(offset, options.block_alignment);
     if (!write_zeros(out, toc_offset - offset)) {
         return {CoreError::kIoError, "write padding before the TOC"};
     }
@@ -689,7 +978,7 @@ Result<void> create_archive(const std::filesystem::path& archive,
     header.total_size_payload = total_payload;
     header.block_count = solid.block_entries().size();
     header.entry_count = toc.entries.size();
-    header.block_alignment = format::kDefaultBlockAlignment;
+    header.block_alignment = options.block_alignment;
     header.default_block_size = options.block_size;
     header.creator_version = (static_cast<std::uint32_t>(DIGAMMA_VERSION_MAJOR) << 16) |
                              (static_cast<std::uint32_t>(DIGAMMA_VERSION_MINOR) << 8) |

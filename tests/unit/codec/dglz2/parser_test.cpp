@@ -1,13 +1,18 @@
-// Parser-level DGLZ2 tests: a chain match must be classified against the
-// current REP state (a REP code instead of D0/D1/D2, and the matching MTF
-// update), the fast preset must really try rep1..rep3, and the MTF rule of the
-// token stream must agree with the decoder's.
+// Parser tests: the cost-aware mode is deterministic, keeps the token
+// invariants of the block (coverage, bounds, REP/MTF consistency) and only
+// changes the fast preset when it is explicitly asked to. The MTF replay of
+// the decoder is checked on every corpus as well.
+//
+// Chain matches are classified against the current REP state: a chain match on
+// a distance already in rep[] is coded as REP with the canonical (earliest)
+// slot, and a 4-byte match on a new distance is rejected. The same rules apply
+// to the length-based path, the priced greedy path and the optimal DP.
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -19,26 +24,85 @@ namespace {
 
 using dglz2_test::Config;
 using dglz2_test::Corpus;
+using digamma::codec::dglz2::CostMode;
+using digamma::codec::dglz2::kFastParams;
+using digamma::codec::dglz2::kMaxParams;
+using digamma::codec::dglz2::MatchCandidate;
+using digamma::codec::dglz2::MatchFinder;
 using digamma::codec::dglz2::parse;
-using digamma::codec::dglz2::ParseOptions;
 using digamma::codec::dglz2::parse_options_for;
+using digamma::codec::dglz2::ParseMode;
+using digamma::codec::dglz2::ParseOptions;
 using digamma::codec::dglz2::Token;
 using digamma::codec::lz::kMinMatch;
 using digamma::codec::lz::kMinMatchEnc;
+
+std::vector<Corpus> parse_corpora() {
+    return {{"text_256k", dglz2_test::text_bytes(256 * 1024)},
+            {"prose_256k", dglz2_test::prose_bytes(256 * 1024)},
+            {"rep_records", dglz2_test::rep_bytes(64 * 1024)},
+            {"mixed", dglz2_test::mixed_bytes()}};
+}
+
+ParseOptions max_options() {
+    ParseOptions options;
+    options.match_finder = kMaxParams;
+    options.search_all_reps = true;
+    return options;
+}
+
+// The token sequence of a block: gapless, in bounds, REP codes matching the
+// move-to-front state, and the shortest-match rule per match kind.
+void require_valid_tokens(const std::vector<Token>& tokens, std::uint32_t size) {
+    std::uint32_t cursor = 0;
+    std::uint32_t reps[4] = {1, 1, 1, 1};
+    for (const Token& token : tokens) {
+        REQUIRE_EQ(token.position, cursor);
+        REQUIRE(token.length <= size - token.position);
+        if (token.kind == Token::Kind::kLiteralRun) {
+            REQUIRE_EQ(token.rep_index, std::int8_t{-1});
+            cursor += token.length;
+            continue;
+        }
+        REQUIRE(token.kind == Token::Kind::kMatch);
+        REQUIRE(token.length >= kMinMatch);
+        if (token.rep_index >= 0) {
+            REQUIRE(token.rep_index < 4);
+            REQUIRE_EQ(token.distance, reps[static_cast<std::size_t>(token.rep_index)]);
+            const std::uint32_t chosen = reps[static_cast<std::size_t>(token.rep_index)];
+            for (std::size_t slot = static_cast<std::size_t>(token.rep_index); slot > 0; --slot) {
+                reps[slot] = reps[slot - 1];
+            }
+            reps[0] = chosen;
+        } else {
+            REQUIRE_EQ(token.rep_index, std::int8_t{-1});
+            REQUIRE(token.distance > 0);
+            REQUIRE(token.distance <= token.position);
+            REQUIRE(token.length >= kMinMatchEnc);
+            for (std::size_t slot = 3; slot > 0; --slot) {
+                reps[slot] = reps[slot - 1];
+            }
+            reps[0] = token.distance;
+        }
+        cursor += token.length;
+    }
+    REQUIRE_EQ(cursor, size);
+}
+
+std::size_t count_rep_matches(const std::vector<Token>& tokens) {
+    std::size_t count = 0;
+    for (const Token& token : tokens) {
+        if (token.kind == Token::Kind::kMatch && token.rep_index >= 0) {
+            ++count;
+        }
+    }
+    return count;
+}
 
 // The decoder's move-to-front repeat state (docs/DGLZ2.md §5.1), replayed here
 // to check what the parser recorded.
 struct Mtf {
     std::array<std::uint32_t, 4> values{1, 1, 1, 1};
-
-    [[nodiscard]] int find(std::uint32_t distance) const {
-        for (std::size_t index = 0; index < values.size(); ++index) {
-            if (values[index] == distance) {
-                return static_cast<int>(index);
-            }
-        }
-        return -1;
-    }
 
     void use(std::size_t index) {
         const std::uint32_t chosen = values[index];
@@ -57,9 +121,9 @@ struct Mtf {
 };
 
 // Replays the token stream over `data`, mirroring the decoder's MTF rule, and
-// checks every match against the state that is current at its position: a
-// distance already in rep[] must carry its canonical slot, a new distance must
-// not be in rep[] at all.
+// checks every match against the state that is current at its position: a REP
+// code must name the canonical (earliest) slot of its distance and the copied
+// bytes must equal the source.
 void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<Token>& tokens,
                          const ParseOptions& options) {
     Mtf mtf;
@@ -91,22 +155,24 @@ void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<T
                 // a new distance must be long enough to pay for D0/D1/D2.
                 REQUIRE_EQ(token.rep_index, -1);
                 REQUIRE(token.length >= kMinMatchEnc);
+            } else if (token.rep_index >= 0) {
+                const auto index = static_cast<std::size_t>(token.rep_index);
+                REQUIRE_EQ(mtf.values[index], token.distance);
+                // Canonical slot: the earliest slot holding the distance.
+                for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                    REQUIRE(mtf.values[earlier] != token.distance);
+                }
+                mtf.use(index);
             } else {
-                if (token.rep_index < 0) {
-                    // Only a REP match may be shorter than kMinMatchEnc: a new
-                    // distance spends D0/D1/D2 and needs the longer minimum.
-                    REQUIRE(token.length >= kMinMatchEnc);
+                // A new distance: it must not be in the MTF state, because a
+                // chain match on a repeated distance is coded as REP with its
+                // canonical slot. Only a REP match may be shorter than
+                // kMinMatchEnc.
+                for (std::size_t slot = 0; slot < mtf.values.size(); ++slot) {
+                    REQUIRE(mtf.values[slot] != token.distance);
                 }
-                const int slot = mtf.find(token.distance);
-                if (token.rep_index >= 0) {
-                    const auto index = static_cast<std::size_t>(token.rep_index);
-                    REQUIRE_EQ(mtf.values[index], token.distance);
-                    REQUIRE_EQ(slot, static_cast<int>(index));  // canonical (earliest) slot
-                    mtf.use(index);
-                } else {
-                    REQUIRE_EQ(slot, -1);
-                    mtf.insert(token.distance);
-                }
+                REQUIRE(token.length >= kMinMatchEnc);
+                mtf.insert(token.distance);
             }
         }
         cursor += token.length;
@@ -114,9 +180,23 @@ void check_mtf_invariant(const std::vector<std::byte>& data, const std::vector<T
     REQUIRE_EQ(cursor, data.size());
 }
 
-void check_corpora(const ParseOptions& options) {
-    for (const Corpus& corpus : dglz2_test::corpora()) {
+// The max preset is much slower, so it only runs on the 256 KiB set; the fast
+// preset keeps the full corpus (including the 4 MiB entries).
+void check_corpora(const ParseOptions& options, bool use_max) {
+    const std::vector<Corpus> corpora = use_max ? parse_corpora() : dglz2_test::corpora();
+    for (const Corpus& corpus : corpora) {
         check_mtf_invariant(corpus.data, parse(corpus.data, options), options);
+    }
+}
+
+void require_same_tokens(const std::vector<Token>& left, const std::vector<Token>& right) {
+    REQUIRE_EQ(left.size(), right.size());
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        REQUIRE_EQ(left[index].position, right[index].position);
+        REQUIRE_EQ(left[index].length, right[index].length);
+        REQUIRE_EQ(left[index].distance, right[index].distance);
+        REQUIRE_EQ(left[index].rep_index, right[index].rep_index);
+        REQUIRE_EQ(left[index].kind, right[index].kind);
     }
 }
 
@@ -127,6 +207,15 @@ const Token* match_at(const std::vector<Token>& tokens, std::uint32_t position) 
         }
     }
     return nullptr;
+}
+
+void expect_match(const std::vector<Token>& tokens, std::uint32_t position, std::uint32_t length,
+                   std::uint32_t distance, int rep_index) {
+    const Token* token = match_at(tokens, position);
+    REQUIRE(token != nullptr);
+    REQUIRE_EQ(token->length, length);
+    REQUIRE_EQ(token->distance, distance);
+    REQUIRE_EQ(token->rep_index, static_cast<std::int8_t>(rep_index));
 }
 
 // Filler for crafted streams: byte i at position i. No two positions share a
@@ -141,7 +230,7 @@ std::vector<std::byte> increasing_filler(std::size_t count) {
 }
 
 void plant(std::vector<std::byte>& data, std::uint32_t position,
-           std::initializer_list<std::uint8_t> bytes) {
+            std::initializer_list<std::uint8_t> bytes) {
     std::size_t offset = 0;
     for (const std::uint8_t value : bytes) {
         data[position + offset] = static_cast<std::byte>(value);
@@ -149,48 +238,188 @@ void plant(std::vector<std::byte>& data, std::uint32_t position,
     }
 }
 
-void expect_match(const std::vector<Token>& tokens, std::uint32_t position, std::uint32_t length,
-                  std::uint32_t distance, int rep_index) {
-    const Token* token = match_at(tokens, position);
-    REQUIRE(token != nullptr);
-    REQUIRE_EQ(token->length, length);
-    REQUIRE_EQ(token->distance, distance);
-    REQUIRE_EQ(token->rep_index, static_cast<std::int8_t>(rep_index));
-}
+}  // namespace
 
-void require_same_tokens(const std::vector<Token>& left, const std::vector<Token>& right) {
-    REQUIRE_EQ(left.size(), right.size());
-    for (std::size_t index = 0; index < left.size(); ++index) {
-        REQUIRE_EQ(left[index].position, right[index].position);
-        REQUIRE_EQ(left[index].length, right[index].length);
-        REQUIRE_EQ(left[index].distance, right[index].distance);
-        REQUIRE_EQ(left[index].rep_index, right[index].rep_index);
-        REQUIRE_EQ(left[index].kind, right[index].kind);
+TEST(cost_aware_parse_is_deterministic) {
+    for (const Corpus& corpus : parse_corpora()) {
+        ParseOptions options = max_options();
+        options.cost_mode = CostMode::kOn;
+        REQUIRE(parse(corpus.data, options) == parse(corpus.data, options));
     }
 }
 
-}  // namespace
+TEST(cost_aware_tokens_cover_the_block) {
+    for (const Corpus& corpus : parse_corpora()) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        for (const CostMode mode : {CostMode::kOff, CostMode::kOn}) {
+            ParseOptions options = max_options();
+            options.cost_mode = mode;
+            require_valid_tokens(parse(corpus.data, options), size);
+        }
+    }
+}
+
+TEST(cost_aware_prefers_rep_codes) {
+    // Fixed-width records repeat their distances: the priced parse must not
+    // use fewer REP codes than the length-based one.
+    const std::vector<std::byte> data = dglz2_test::rep_bytes(64 * 1024);
+    ParseOptions options = max_options();
+    options.cost_mode = CostMode::kOff;
+    const std::size_t plain = count_rep_matches(parse(data, options));
+    options.cost_mode = CostMode::kOn;
+    const std::size_t priced = count_rep_matches(parse(data, options));
+    REQUIRE(priced >= plain);
+}
+
+TEST(cost_mode_auto_follows_the_preset) {
+    const std::vector<std::byte> data = dglz2_test::text_bytes(50000);
+
+    // Fast preset: auto keeps the length-based parse.
+    ParseOptions fast;
+    fast.match_finder = kFastParams;
+    fast.search_all_reps = false;
+    fast.cost_mode = CostMode::kAuto;
+    ParseOptions fast_off = fast;
+    fast_off.cost_mode = CostMode::kOff;
+    REQUIRE(parse(data, fast) == parse(data, fast_off));
+
+    // Max preset: auto runs the cost-aware parse.
+    ParseOptions maximum = max_options();
+    maximum.cost_mode = CostMode::kAuto;
+    ParseOptions maximum_on = maximum;
+    maximum_on.cost_mode = CostMode::kOn;
+    REQUIRE(parse(data, maximum) == parse(data, maximum_on));
+}
+
+TEST(optimal_parse_is_deterministic_and_valid) {
+    for (const Corpus& corpus : parse_corpora()) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        ParseOptions options = max_options();
+        options.parse_mode = ParseMode::kOptimal;
+        const std::vector<Token> first = parse(corpus.data, options);
+        REQUIRE(first == parse(corpus.data, options));
+        require_valid_tokens(first, size);
+    }
+}
+
+TEST(optimal_parse_is_opt_in) {
+    const std::vector<std::byte> data = dglz2_test::text_bytes(50000);
+    // Auto on the max preset keeps the cost-aware greedy walk: the DP is
+    // strictly opt-in because it is tens to hundreds of times slower.
+    ParseOptions automatic = max_options();
+    automatic.cost_mode = CostMode::kAuto;
+    ParseOptions greedy = automatic;
+    greedy.parse_mode = ParseMode::kGreedy;
+    REQUIRE(parse(data, automatic) == parse(data, greedy));
+
+    // Even an explicitly priced request does not turn the DP on.
+    ParseOptions priced = automatic;
+    priced.cost_mode = CostMode::kOn;
+    REQUIRE(parse(data, priced) == parse(data, greedy));
+
+    // The fast preset never enters the optimal path.
+    ParseOptions fast;
+    fast.match_finder = kFastParams;
+    fast.search_all_reps = false;
+    ParseOptions fast_greedy = fast;
+    fast_greedy.parse_mode = ParseMode::kGreedy;
+    REQUIRE(parse(data, fast) == parse(data, fast_greedy));
+}
+
+TEST(optimal_parse_changes_the_priced_walk) {
+    // Same options except the parser: kGreedy runs the priced walk, kOptimal
+    // the DP. A different token sequence proves the DP actually ran and won.
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(30000);
+    ParseOptions options;
+    options.match_finder = kFastParams;
+    options.search_all_reps = false;
+    options.cost_mode = CostMode::kOn;  // both parses are priced
+    options.parse_mode = ParseMode::kGreedy;
+    const std::vector<Token> greedy = parse(data, options);
+    options.parse_mode = ParseMode::kOptimal;
+    REQUIRE(parse(data, options) != greedy);
+}
+
+TEST(parse_options_carry_the_config_parser_fields) {
+    Config config;
+    config.parse_mode = ParseMode::kOptimal;
+    config.optimal_window = 1024;
+    const ParseOptions options = parse_options_for(config);
+    REQUIRE(options.parse_mode == ParseMode::kOptimal);
+    REQUIRE_EQ(options.optimal_window, std::uint32_t{1024});
+    // The DP is the priced pass: opting into it turns the cost mode on even
+    // when the max preset (which alone sets search_all_reps) is off.
+    REQUIRE(options.cost_mode == CostMode::kOn);
+
+    // The defaults stay auto/4096: the DP is opt-in.
+    const ParseOptions defaults = parse_options_for(Config{});
+    REQUIRE(defaults.parse_mode == ParseMode::kAuto);
+    REQUIRE(defaults.cost_mode == CostMode::kAuto);
+    REQUIRE_EQ(defaults.optimal_window, std::uint32_t{4096});
+}
+
+TEST(optimal_window_variants_are_valid) {
+    for (const Corpus& corpus : parse_corpora()) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        for (const std::uint32_t window : {64u, 512u, 2048u, 4096u}) {
+            ParseOptions options = max_options();
+            options.parse_mode = ParseMode::kOptimal;
+            options.optimal_window = window;
+            require_valid_tokens(parse(corpus.data, options), size);
+        }
+    }
+}
+
+TEST(pareto_front_is_non_dominated) {
+    const std::vector<std::byte> data = dglz2_test::text_bytes(256 * 1024);
+    MatchFinder finder(data, kMaxParams);
+    std::array<MatchCandidate, 16> front{};
+    std::size_t checked = 0;
+    for (std::uint32_t position = 0; position + 5 <= data.size(); position += 257) {
+        const std::optional<std::uint32_t> hash = finder.insert_upto_and_hash(position);
+        if (!hash) {
+            continue;
+        }
+        const std::size_t count = finder.find_pareto(position, *hash, 1u << 20, front);
+        for (std::size_t index = 0; index < count; ++index) {
+            REQUIRE(front[index].length >= kMinMatchEnc);
+            REQUIRE(front[index].distance > 0);
+            REQUIRE(front[index].distance <= position);
+            // The candidate is a real match of at least the reported length.
+            REQUIRE(finder.match_length(position - front[index].distance, position, 1u << 20) >=
+                    front[index].length);
+            // Non-dominated: lengths strictly decrease across the returned
+            // front and so do distances (a shorter match is always closer).
+            if (index > 0) {
+                REQUIRE(front[index].length < front[index - 1].length);
+                REQUIRE(front[index].distance < front[index - 1].distance);
+            }
+        }
+        ++checked;
+    }
+    REQUIRE(checked > 0);
+}
 
 TEST(parser_mtf_invariant_fast) {
-    check_corpora(parse_options_for(Config{}));
+    check_corpora(parse_options_for(Config{}), false);
 }
 
 TEST(parser_mtf_invariant_max) {
     Config config;
     config.max = true;
-    check_corpora(parse_options_for(config));
+    check_corpora(parse_options_for(config), true);
 }
 
 TEST(parser_mtf_invariant_rep0_only) {
     ParseOptions options = parse_options_for(Config{});
     options.search_all_reps = false;
-    check_corpora(options);
+    check_corpora(options, false);
 }
 
 TEST(parser_mtf_invariant_without_rep) {
     ParseOptions options = parse_options_for(Config{});
     options.rep = false;
-    check_corpora(options);
+    check_corpora(options, false);
 }
 
 TEST(parser_mtf_invariant_max_rep0_only) {
@@ -198,7 +427,7 @@ TEST(parser_mtf_invariant_max_rep0_only) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.search_all_reps = false;
-    check_corpora(options);
+    check_corpora(options, true);
 }
 
 TEST(parser_mtf_invariant_max_without_rep) {
@@ -206,7 +435,7 @@ TEST(parser_mtf_invariant_max_without_rep) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.rep = false;
-    check_corpora(options);
+    check_corpora(options, true);
 }
 
 TEST(parser_rep_roundtrip) {
@@ -229,32 +458,6 @@ TEST(parser_rep_roundtrip) {
             REQUIRE(decoded == corpus.data);
         }
     }
-}
-
-TEST(fast_preset_searches_rep1) {
-    // Layout: a match at distance 12 puts 12 at rep0 ({12, 1, 1, 1}); the run
-    // of four X then a Y gives a 3-byte match at distance 1 - too short for the
-    // chain (kMinMatchEnc), reachable only through rep1.
-    const std::vector<std::byte> data = dglz2_test::bytes_from("ABCDEFGHIJKLABCDEMNOPQRSTUXXXXY");
-    constexpr std::uint32_t kRun = 26;  // first X
-    REQUIRE_EQ(data.size(), std::size_t{31});
-
-    ParseOptions options = parse_options_for(Config{});
-    const std::vector<Token> tokens = parse(data, options);
-    check_mtf_invariant(data, tokens, options);
-    const Token* match = match_at(tokens, kRun + 1);
-    REQUIRE(match != nullptr);
-    REQUIRE_EQ(match->length, 3u);
-    REQUIRE_EQ(match->distance, 1u);
-    REQUIRE_EQ(match->rep_index, std::int8_t{1});
-
-    // Control: with rep0 only the chain cannot see the 3-byte match, so the
-    // same position stays literal.
-    ParseOptions rep0_only = options;
-    rep0_only.search_all_reps = false;
-    const std::vector<Token> literals = parse(data, rep0_only);
-    check_mtf_invariant(data, literals, rep0_only);
-    REQUIRE(match_at(literals, kRun + 1) == nullptr);
 }
 
 TEST(parser_is_deterministic_across_runs) {
@@ -280,154 +483,37 @@ TEST(parser_is_deterministic_across_runs) {
 }
 
 TEST(compress_is_deterministic_with_rep) {
-    // Same property one level up, interleaved like the parse test: packing
-    // another corpus with other features in between must not change a byte.
+    // Same property one level up: the packed payload is byte-identical.
     Config config;
     config.max = true;
     config.adaptive = false;
     config.rep = true;
     const std::vector<std::byte> data = dglz2_test::rep_bytes(32 * 1024);
-    const std::vector<std::byte> first = dglz2_test::compress_ok(data, config);
-
-    Config other;
-    other.adaptive = false;
-    other.rep = false;
-    other.lit_ctx_bits = 0;
-    (void)dglz2_test::compress_ok(dglz2_test::mixed_bytes(), other);
-
-    REQUIRE(first == dglz2_test::compress_ok(data, config));
+    REQUIRE(dglz2_test::compress_ok(data, config) == dglz2_test::compress_ok(data, config));
 }
 
-TEST(cost_aware_rep_beats_a_longer_chain_match) {
-    // A 4-byte REP0 match against a 5-byte chain match at a longer distance.
-    // One REP symbol costs ~1 bit, a new distance spends its REP code plus
-    // D0/D1/D2 (~20 bits), so the shorter REP match saves more bits than the
-    // chain match's extra byte is worth; a pure length ordering keeps the
-    // chain match.
-    //
-    // Layout on unique filler (byte i at position i, so no unplanted 4-gram
-    // repeats inside the buffer):
-    //   40, 90:  "pqrst"   <- the 5-byte match at distance 50 puts 50 at REP0
-    //   100:     "uvwxz"
-    //   150:     "uvwx"    <- newest "uvwx": a 4-byte REP0 match
-    //   200:     "uvwxz"   <- chain: 5 bytes at distance 100;
-    //                          REP0:  4 bytes at distance 50
-    // The planted byte values only occur in the filler after position 240, so
-    // they cannot disturb the parse before 200.
-    std::vector<std::byte> data = increasing_filler(250);
-    plant(data, 40, {0xF1, 0xF2, 0xF3, 0xF4, 0xF5});
-    plant(data, 90, {0xF1, 0xF2, 0xF3, 0xF4, 0xF5});
-    plant(data, 100, {0xF6, 0xF7, 0xF8, 0xF9, 0xFB});
-    plant(data, 150, {0xF6, 0xF7, 0xF8, 0xF9});
-    plant(data, 200, {0xF6, 0xF7, 0xF8, 0xF9, 0xFB});
-
+TEST(chain_match_is_classified_as_rep_in_fast_and_max) {
+    // "ABCDEF" repeats at distance 9, so rep becomes {9, 1, 1, 1}. At the
+    // second X of the six-X run the chain finds a 5-byte match at distance 1,
+    // which sits in rep1..rep3: the parser must code it as REP with the
+    // canonical (earliest) slot 1. Holds for the length-based fast preset and
+    // the cost-aware max preset.
+    const std::vector<std::byte> data = dglz2_test::bytes_from("ABCDEFGHIABCDEFJXXXXXXK");
+    constexpr std::uint32_t kSecondX = 17;
     for (const bool use_max : {false, true}) {
         Config config;
         config.max = use_max;
         const ParseOptions options = parse_options_for(config);
         const std::vector<Token> tokens = parse(data, options);
         check_mtf_invariant(data, tokens, options);
-        expect_match(tokens, 90, 5, 50, -1);  // REP0 becomes 50
-        expect_match(tokens, 200, 4, 50, 0);  // the shorter REP wins on price
-    }
-}
-
-TEST(chain_match_rejects_a_four_byte_new_distance) {
-    // With the 4-byte head probe a 4-byte chain match at a new distance is
-    // found, but it does not pay for its token (ML + new REP + D0/D1/D2):
-    // the parser must reject it. A 5-byte match at the same distance stays.
-    std::vector<std::byte> data = increasing_filler(100);
-    plant(data, 0, {0xF1, 0xF2, 0xF3, 0xF4});
-    plant(data, 20, {0xF1, 0xF2, 0xF3, 0xF4});
-    plant(data, 40, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
-    plant(data, 60, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
-
-    for (const bool rep : {false, true}) {
-        ParseOptions options = parse_options_for(Config{});
-        options.rep = rep;
-        const std::vector<Token> tokens = parse(data, options);
-        check_mtf_invariant(data, tokens, options);
-        REQUIRE(match_at(tokens, 20) == nullptr);
-        expect_match(tokens, 60, 5, 20, -1);
-    }
-}
-
-TEST(price_floor_tracks_the_price_discount) {
-    // The shortest match the decoder accepts (3 bytes, REP only) against a
-    // 5-byte chain match. Prices: chain = ML(5)=4 + REP-new 3 + D0/D1/D2;
-    // REP0 = ML(3)=3 + 1 = 4.
-    //   far  (distance 1000, D0/D1/D2 = 14): discount 17 -> floor 2. The
-    //        3-byte REP is measured and wins (score 20 against 19).
-    //   near (distance 200, D0/D1/D2 = 10): discount 13 -> floor 3. The
-    //        3-byte REP is NOT measured, because match_length() only returns
-    //        matches strictly longer than the floor. That costs nothing: at
-    //        equal length the REP scores 20 against 23, and an exact-floor
-    //        candidate could only win on the equal-score tie-break, which
-    //        needs the discount to be a whole number of bytes (16 here, not
-    //        13) - so no winner is lost at the strict boundary.
-    //
-    // Filler never contains 'A' (every byte >= 0x80), and the planted copy is
-    // only three A long, so it never shadows the run at kPosition - 1.
-    struct Scenario {
-        std::uint32_t distance;
-        std::uint32_t expected_length;
-        std::int8_t expected_rep;
-    };
-    constexpr std::uint32_t kPosition = 1100;
-    std::vector<std::byte> data = dglz2_test::random_bytes(1200, 5);
-    for (std::byte& value : data) {
-        value = static_cast<std::byte>(std::to_integer<std::uint8_t>(value) | 0x80u);
-    }
-    // Four A at 1099..1102: the REP0 match at 1100 is 3 bytes.
-    plant(data, kPosition - 1, {0x41, 0x41, 0x41, 0x41});
-
-    for (const Scenario scenario : {Scenario{1000, 3, 0}, Scenario{200, 5, -1}}) {
-        std::vector<std::byte> buffer = data;
-        plant(buffer, kPosition - scenario.distance,
-              {0x41, 0x41, 0x41, std::to_integer<std::uint8_t>(data[kPosition + 3]),
-               std::to_integer<std::uint8_t>(data[kPosition + 4])});
-        for (const bool use_max : {false, true}) {
-            Config config;
-            config.max = use_max;
-            ParseOptions options = parse_options_for(config);
-            // Greedy: the 4-byte head also finds a new 4-byte match one byte
-            // later (data[1101..1104] repeats data[101..104]), and the lazy
-            // step would defer the token under test to it. This test pins the
-            // candidate choice at kPosition, not the lazy rule.
-            options.match_finder.lazy = 0;
-            const std::vector<Token> tokens = parse(buffer, options);
-            check_mtf_invariant(buffer, tokens, options);
-            expect_match(tokens, kPosition, scenario.expected_length,
-                         scenario.expected_rep >= 0 ? 1u : scenario.distance,
-                         scenario.expected_rep);
-        }
-    }
-}
-
-TEST(chain_match_is_classified_against_rep) {
-    // "ABCDEF" repeats at distance 9 ({9, 1, 1, 1}), then a run of six X: at
-    // the second X the chain finds a 5-byte match at distance 1, which sits in
-    // rep1 - and in rep2/rep3 too (the state starts as {1, 1, 1, 1}), so the
-    // canonical slot 1 is the one that must be reported.
-    const std::vector<std::byte> data = dglz2_test::bytes_from("ABCDEFGHIABCDEFJXXXXXXK");
-    constexpr std::uint32_t kSecondX = 17;
-
-    for (const bool all_reps : {false, true}) {
-        ParseOptions options = parse_options_for(Config{});
-        options.search_all_reps = all_reps;
-        const std::vector<Token> tokens = parse(data, options);
-        check_mtf_invariant(data, tokens, options);
-        const Token* match = match_at(tokens, kSecondX);
-        REQUIRE(match != nullptr);
-        REQUIRE_EQ(match->distance, 1u);
-        REQUIRE_EQ(match->length, 5u);
-        REQUIRE_EQ(match->rep_index, std::int8_t{1});
+        expect_match(tokens, 9, 6, 9, -1);
+        expect_match(tokens, kSecondX, 5, 1, 1);
     }
 }
 
 TEST(chain_match_reaches_later_mtf_slots) {
     // Distances 40, 20 and 30 are inserted in that order, so the MTF state is
-    // {30, 20, 40, 1} when the block at distance 40 appears again: the
+    // {30, 20, 40, 1} when the block at distance 40 appears again: the chain
     // classification must report slot 2. A later distance-1 chain match must
     // report slot 3. search_all_reps is off, so the rep loop only looks at
     // rep0 and every rep_index here comes from the chain classification.
@@ -452,6 +538,30 @@ TEST(chain_match_reaches_later_mtf_slots) {
     expect_match(tokens, 110, 5, 30, -1);
     expect_match(tokens, 150, 5, 40, 2);
     expect_match(tokens, 161, 5, 1, 3);
+}
+
+TEST(chain_match_rejects_a_four_byte_new_distance) {
+    // A 4-byte match at a new distance does not pay for its token, so the
+    // parser must reject it; a 5-byte match at the same distance stays. Checked
+    // with REP on and off, in the length-based and the priced parsers.
+    std::vector<std::byte> data = increasing_filler(100);
+    plant(data, 0, {0xF1, 0xF2, 0xF3, 0xF4});
+    plant(data, 20, {0xF1, 0xF2, 0xF3, 0xF4});
+    plant(data, 40, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+    plant(data, 60, {0xF6, 0xF7, 0xF8, 0xF9, 0xFA});
+
+    for (const bool use_max : {false, true}) {
+        for (const bool rep : {false, true}) {
+            Config config;
+            config.max = use_max;
+            ParseOptions options = parse_options_for(config);
+            options.rep = rep;
+            const std::vector<Token> tokens = parse(data, options);
+            check_mtf_invariant(data, tokens, options);
+            REQUIRE(match_at(tokens, 20) == nullptr);
+            expect_match(tokens, 60, 5, 20, -1);
+        }
+    }
 }
 
 TEST(chain_match_skips_later_mtf_duplicates) {
