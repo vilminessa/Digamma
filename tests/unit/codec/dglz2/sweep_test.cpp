@@ -654,3 +654,129 @@ TEST(optimal_parse_sweep_report) {
               << " B gain_vs_fast_best=" << std::fixed << std::setprecision(2) << aggregate_gain
               << "% max_gain_vs_fast=" << std::setprecision(2) << aggregate_max_gain << "%\n";
 }
+
+
+TEST(lit_ctx_sweep_report) {
+    if (!sweep_enabled()) {
+        return;
+    }
+    constexpr int kCompressRounds = 1;
+
+    std::vector<Corpus> corpora;
+    corpora.push_back({"text_256k", dglz2_test::text_bytes(256 * 1024)});
+    corpora.push_back({"prose_256k", dglz2_test::prose_bytes(256 * 1024)});
+    corpora.push_back({"prose_1m", dglz2_test::prose_bytes(1u << 20)});
+    corpora.push_back({"prose_4m", dglz2_test::prose_bytes(4u << 20)});
+    corpora.push_back({"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)});
+    corpora.push_back({"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)});
+    corpora.push_back({"mixed_200k", dglz2_test::mixed_bytes()});
+    corpora.push_back({"rep_records", dglz2_test::rep_bytes(64 * 1024)});
+    corpora.push_back({"random_64k", dglz2_test::random_bytes(64 * 1024, 0xC0FFEEu)});
+
+    std::cout << "\n[sweep] DGLZ2 lit_ctx_bits sweep (DIGAMMA_SWEEP=1), best of "
+              << kCompressRounds << " compresses\n";
+    std::cout << "[sweep] base: max=true, rest defaults (adaptive=true, sparse_tables=true, "
+              << "parse_mode=Auto, optimal_window=65536). litN sets lit_ctx_bits=N.\n";
+    std::cout << "[sweep] " << std::left << std::setw(12) << "corpus" << std::right
+              << std::setw(10) << "max_def"
+              << std::setw(10) << "lit0"
+              << std::setw(10) << "lit1"
+              << std::setw(10) << "lit2"
+              << std::setw(10) << "lit3"
+              << std::setw(10) << "lit4"
+              << std::setw(10) << "lit5"
+              << std::setw(10) << "lit6"
+              << std::setw(10) << "lit7"
+              << std::setw(10) << "lit8"
+              << std::setw(10) << "best"
+              << std::setw(12) << "gain_lit3%"
+              << std::setw(12) << "best_ms" << "\n";
+
+    std::size_t agg_max_def = 0;
+    std::size_t agg_lit[9] = {};
+    std::size_t agg_best = 0;
+
+    for (const Corpus& corpus : corpora) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+
+        auto measure = [&](const Config& config) -> TimedPayload {
+            const TimedPayload payload = compress_best_of(corpus.data, config, kCompressRounds);
+            REQUIRE(decompress_ok(payload.bytes, size, params_of(config)) == corpus.data);
+            return payload;
+        };
+
+        Config max_def;
+        max_def.max = true;
+        const TimedPayload max_def_payload = measure(max_def);
+        agg_max_def += max_def_payload.bytes.size();
+
+        std::array<TimedPayload, 9> lit_payloads;
+        for (int bits = 0; bits <= 8; ++bits) {
+            Config config;
+            config.max = true;
+            config.lit_ctx_bits = static_cast<std::uint8_t>(bits);
+            lit_payloads[static_cast<std::size_t>(bits)] = measure(config);
+            agg_lit[bits] += lit_payloads[static_cast<std::size_t>(bits)].bytes.size();
+        }
+
+        // Sanity: max_def is default (lit_ctx_bits==3) so it should match lit3.
+        REQUIRE(max_def_payload.bytes.size() == lit_payloads[3].bytes.size());
+
+        std::size_t best_bytes = lit_payloads[0].bytes.size();
+        int best_bits = 0;
+        double best_ms = lit_payloads[0].ms;
+        for (int bits = 0; bits <= 8; ++bits) {
+            const std::size_t bytes = lit_payloads[static_cast<std::size_t>(bits)].bytes.size();
+            if (bytes < best_bytes || (bytes == best_bytes && lit_payloads[static_cast<std::size_t>(bits)].ms < best_ms)) {
+                best_bytes = bytes;
+                best_bits = bits;
+                best_ms = lit_payloads[static_cast<std::size_t>(bits)].ms;
+            }
+        }
+        agg_best += best_bytes;
+
+        const std::size_t lit3_bytes = lit_payloads[3].bytes.size();
+        const double gain_vs_lit3 =
+            lit3_bytes == 0
+                ? 0.0
+                : 100.0 * static_cast<double>(static_cast<std::int64_t>(lit3_bytes) -
+                                              static_cast<std::int64_t>(best_bytes)) /
+                      static_cast<double>(lit3_bytes);
+
+        std::cout << "[sweep] " << std::left << std::setw(12) << corpus.name << std::right
+                  << std::setw(10) << max_def_payload.bytes.size();
+        for (int bits = 0; bits <= 8; ++bits) {
+            std::cout << std::setw(10) << lit_payloads[static_cast<std::size_t>(bits)].bytes.size();
+        }
+        std::cout << std::setw(10) << ("lit" + std::to_string(best_bits))
+                  << std::setw(11) << std::fixed << std::setprecision(3) << gain_vs_lit3 << "%"
+                  << std::setw(11) << std::setprecision(1) << best_ms << "ms"
+                  << "\n";
+    }
+
+    std::cout << "[sweep] " << std::left << std::setw(12) << "AGGREGATE" << std::right
+              << std::setw(10) << agg_max_def;
+    std::size_t agg_best_bits_bytes = agg_lit[0];
+    int agg_best_bits = 0;
+    for (int bits = 0; bits <= 8; ++bits) {
+        std::cout << std::setw(10) << agg_lit[bits];
+        if (agg_lit[bits] < agg_best_bits_bytes) {
+            agg_best_bits_bytes = agg_lit[bits];
+            agg_best_bits = bits;
+        }
+    }
+    const double agg_gain_vs_lit3 =
+        agg_lit[3] == 0
+            ? 0.0
+            : 100.0 * static_cast<double>(static_cast<std::int64_t>(agg_lit[3]) -
+                                          static_cast<std::int64_t>(agg_best_bits_bytes)) /
+                  static_cast<double>(agg_lit[3]);
+    std::cout << std::setw(10) << ("lit" + std::to_string(agg_best_bits))
+              << std::setw(11) << std::fixed << std::setprecision(3) << agg_gain_vs_lit3 << "%"
+              << std::setw(11) << "-"
+              << "\n";
+    std::cout << "[sweep] aggregate bytes: max_def=" << agg_max_def
+              << " lit3=" << agg_lit[3] << " best=lit" << agg_best_bits
+              << " (" << agg_best_bits_bytes << ") gain_vs_lit3=" << std::fixed
+              << std::setprecision(3) << agg_gain_vs_lit3 << "%\n";
+}
