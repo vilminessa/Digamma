@@ -33,7 +33,10 @@ jobs:
         shell: pwsh
         run: |
           $prefix = (Resolve-Path build/install).Path.Replace('\','/')
-          cmake -S tests/consumer/find_package -B build/consumer -G Ninja -DCMAKE_BUILD_TYPE=Release "-DDigamma_DIR=$prefix/lib/cmake/Digamma" -DDIGAMMA_EXPECTED_VERSION=0.1 -DDIGAMMA_EXPECTED_VERSION_STRING=0.1.0
+          $cmake = Get-Content CMakeLists.txt -Raw
+          if ($cmake -notmatch 'project\(Digamma VERSION ([0-9]+)\.([0-9]+)\.([0-9]+)') { throw "cannot parse version" }
+          $maj = $Matches[1]; $min = $Matches[2]; $pat = $Matches[3]
+          cmake -S tests/consumer/find_package -B build/consumer -G Ninja -DCMAKE_BUILD_TYPE=Release "-DDigamma_DIR=$prefix/lib/cmake/Digamma" "-DDIGAMMA_EXPECTED_VERSION=$maj.$min" "-DDIGAMMA_EXPECTED_VERSION_STRING=$maj.$min.$pat"
           cmake --build build/consumer
           ./build/consumer/consumer.exe
       - name: Package portable zip
@@ -63,4 +66,5 @@ jobs:
         run: cmake --build build/linux-release
       - name: Test
         run: ctest --test-dir build/linux-release --output-on-failure
+
 
