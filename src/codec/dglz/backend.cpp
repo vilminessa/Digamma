@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <vector>
@@ -55,7 +56,10 @@ public:
 
     [[nodiscard]] RansDecodeOutcome decode_frames(const RansDecodeJob& job,
                                                   std::span<std::byte> out) {
-        ++metrics_.calls;
+        {
+            const std::lock_guard<std::mutex> lock(metrics_mutex_);
+            ++metrics_.calls;
+        }
         if (job.lanes == 0 || job.lanes > rans::kMaxLanes || job.tables.size() != lz::kStreamCount ||
             out.size() != job.total_raw) {
             // Malformed job: a data error, never kDeclined (the CPU backend
@@ -65,9 +69,12 @@ public:
 
         // Streams without symbols keep a zero table and no frame uses them, so
         // the LUTs are built lazily, on the first frame of each stream. Both
-        // the tables and the flags are members: a block reuses their capacity
-        // instead of allocating again.
-        built_.fill(false);
+        // the tables and the flags are thread-local: a block reuses their
+        // capacity instead of allocating again, while parallel extraction
+        // workers sharing this instance never touch each other's scratch.
+        thread_local std::array<rans::DecodeTable, lz::kStreamCount> luts;
+        thread_local std::array<bool, lz::kStreamCount> built;
+        built.fill(false);
 
         const rans::CoderParams params;
         for (const RansFrameJob& item : job.frames) {
@@ -77,12 +84,12 @@ public:
             if (item.out_offset > out.size() || item.raw_size > out.size() - item.out_offset) {
                 return {RansBackendError::kOk, Status::kInvalid};
             }
-            if (!built_[item.stream]) {
-                if (rans::build_lut(job.tables[item.stream], rans::kScale, luts_[item.stream]) !=
+            if (!built[item.stream]) {
+                if (rans::build_lut(job.tables[item.stream], rans::kScale, luts[item.stream]) !=
                     rans::Status::kOk) {
                     return {RansBackendError::kOk, Status::kInvalid};
                 }
-                built_[item.stream] = true;
+                built[item.stream] = true;
             }
 
             rans::FrameView frame;
@@ -99,29 +106,32 @@ public:
             // Decode straight into the block buffer: no per-frame scratch.
             const Status decode_status = from_rans_status(
                 rans::decode_into(frame.state, frame.lane_len, frame.payload, frame.raw_size,
-                                  out.size() - item.out_offset, luts_[item.stream], params, job.lanes,
+                                  out.size() - item.out_offset, luts[item.stream], params, job.lanes,
                                   out.subspan(item.out_offset, item.raw_size)));
             if (!ok(decode_status)) {
                 return {RansBackendError::kOk, decode_status};
             }
         }
 
-        metrics_.frames += job.frames.size();
-        metrics_.raw_bytes += job.total_raw;
-        ++metrics_.accelerated_calls;
+        {
+            const std::lock_guard<std::mutex> lock(metrics_mutex_);
+            metrics_.frames += job.frames.size();
+            metrics_.raw_bytes += job.total_raw;
+            ++metrics_.accelerated_calls;
+        }
         return {RansBackendError::kOk, Status::kOk};
     }
 
     [[nodiscard]] RansBackendMetrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(metrics_mutex_);
         const RansBackendMetrics result = metrics_;
         metrics_ = RansBackendMetrics{};
         return result;
     }
 
 private:
+    std::mutex metrics_mutex_;
     RansBackendMetrics metrics_{};
-    std::array<rans::DecodeTable, lz::kStreamCount> luts_{};
-    std::array<bool, lz::kStreamCount> built_{};
 };
 
 }  // namespace

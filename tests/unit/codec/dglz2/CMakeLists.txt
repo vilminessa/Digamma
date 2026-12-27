@@ -1,6 +1,7 @@
 add_executable(digamma_dglz2_test
     auto_test.cpp
     backend_equivalence_test.cpp
+    backend_threads_test.cpp
     errors_test.cpp
     lit_ctx_test.cpp
     match_finder_test.cpp

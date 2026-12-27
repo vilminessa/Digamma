@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <vector>
@@ -123,6 +124,11 @@ public:
     [[nodiscard]] ModelOutcome build_models(const ModelJob& job,
                                            std::span<rans::FrequencyTable> tables,
                                            LitTables& lit) override {
+        // The backend keeps shared scratch (LUTs, LIT model and buffer) and
+        // metrics, so every public entry point is serialized on a shared
+        // instance. The codec uses one instance per thread, so there is no
+        // contention in production.
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.model_calls;
         if (job.streams.size() != kStreamCount || tables.size() != kStreamCount ||
             job.ctx_bits > 8) {
@@ -191,6 +197,7 @@ public:
 
     [[nodiscard]] DecodeOutcome decode_frames(const DecodeJob& job,
                                               std::span<std::byte> out) {
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > rans::kMaxLanes || out.size() != job.total_raw) {
             return {BackendError::kOk, Status::kInvalid};
@@ -275,6 +282,7 @@ public:
 
     [[nodiscard]] EncodeOutcome encode_frames(const EncodeJob& job,
                                               std::span<std::byte> payload_out) {
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         if (job.lanes == 0 || job.lanes > rans::kMaxLanes ||
             job.written.size() != job.frames.size()) {
@@ -344,12 +352,14 @@ public:
     }
 
     [[nodiscard]] Metrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(mutex_);
         const Metrics result = metrics_;
         metrics_ = Metrics{};
         return result;
     }
 
 private:
+    std::mutex mutex_;  // serializes all public methods on a shared instance
     Metrics metrics_{};
     std::array<rans::DecodeTable, 8> luts_{};  // one per DGLZ2 stream
     std::array<bool, 8> built_{};
@@ -368,10 +378,17 @@ public:
     [[nodiscard]] BackendError decode(std::span<const BlockDecodeJob> blocks,
                                      std::span<std::byte> out,
                                      std::span<Status> statuses) override {
-        ++metrics_.calls;
+        // The decode itself uses only local buffers, so it runs concurrently on
+        // a shared instance; only the metrics are guarded.
+        {
+            const std::lock_guard<std::mutex> lock(metrics_mutex_);
+            ++metrics_.calls;
+        }
         if (statuses.size() != blocks.size()) {
             return BackendError::kDeclined;  // malformed call: let the CPU path answer
         }
+        std::uint64_t accelerated_blocks = 0;
+        std::uint64_t raw_bytes = 0;
         std::vector<std::byte> reconstructed;
         for (std::size_t index = 0; index < blocks.size(); ++index) {
             const BlockDecodeJob& job = blocks[index];
@@ -391,19 +408,26 @@ public:
             }
             std::copy(reconstructed.begin(), reconstructed.end(),
                       out.begin() + job.out_offset);
-            ++metrics_.accelerated_blocks;
-            metrics_.raw_bytes += job.expected_size;
+            ++accelerated_blocks;
+            raw_bytes += job.expected_size;
+        }
+        if (accelerated_blocks != 0 || raw_bytes != 0) {
+            const std::lock_guard<std::mutex> lock(metrics_mutex_);
+            metrics_.accelerated_blocks += accelerated_blocks;
+            metrics_.raw_bytes += raw_bytes;
         }
         return BackendError::kOk;
     }
 
     [[nodiscard]] BlockMetrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(metrics_mutex_);
         const BlockMetrics result = metrics_;
         metrics_ = BlockMetrics{};
         return result;
     }
 
 private:
+    std::mutex metrics_mutex_;
     BlockMetrics metrics_{};
 };
 
@@ -417,11 +441,17 @@ public:
     [[nodiscard]] ParseOutcome parse(const ParseJob& job,
                                      std::vector<Token>& tokens) override {
         try {
-            ++metrics_.calls;
+            {
+                const std::lock_guard<std::mutex> lock(metrics_mutex_);
+                ++metrics_.calls;
+            }
             tokens = codec::dglz2::parse(job.data, job.options);
-            metrics_.bytes += job.data.size();
-            metrics_.tokens += tokens.size();
-            ++metrics_.accelerated_calls;
+            {
+                const std::lock_guard<std::mutex> lock(metrics_mutex_);
+                metrics_.bytes += job.data.size();
+                metrics_.tokens += tokens.size();
+                ++metrics_.accelerated_calls;
+            }
             return {BackendError::kOk, Status::kOk};
         } catch (const std::bad_alloc&) {
             return {BackendError::kOk, Status::kOutOfMemory};
@@ -429,12 +459,14 @@ public:
     }
 
     [[nodiscard]] ParseMetrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(metrics_mutex_);
         const ParseMetrics result = metrics_;
         metrics_ = ParseMetrics{};
         return result;
     }
 
 private:
+    std::mutex metrics_mutex_;
     ParseMetrics metrics_{};
 };
 

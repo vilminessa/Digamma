@@ -397,16 +397,22 @@ if (decoder.finish() != Status::kOk) { /* truncated stream or limit hit */ }
 
 All codec functions are reentrant and keep no mutable global state: different
 blocks can be compressed or decompressed concurrently from different threads.
-Configuration objects are copied per call. The exceptions are the process-wide
-decode memory default (`set_decode_memory_limit()` / `decode_memory_limit()`,
-atomic and thread-safe) and the backend objects of the acceleration seams:
-`dglz::RansBackend`
+Configuration objects are copied per call. The process-wide decode memory
+default (`set_decode_memory_limit()` / `decode_memory_limit()`) is atomic and
+thread-safe.
+
+Backend objects of the acceleration seams - `dglz::RansBackend`
 (`digamma/codec/dglz/backend.hpp`) and `dglz2::Backend`, `dglz2::ParseBackend`
-and `dglz2::BlockBackend` (`digamma/codec/dglz2/backend.hpp`). An instance keeps
-metrics and scratch buffers and is **not** thread-safe: one instance per thread,
-or serialise access. The DGLZ backend header is deliberately not part of the
-umbrella (include it explicitly); the DGLZ2 backend types come in through
-`dglz2/dglz2.hpp`.
+and `dglz2::BlockBackend` (`digamma/codec/dglz2/backend.hpp`) - are also
+thread-safe and may be shared by several threads: the CUDA backends serialise
+calls on one instance with an internal mutex, and the CPU backends guard their
+shared metrics and scratch (per-thread scratch for the DGLZ rANS decode, a short
+mutex for the rest), so parallel extraction workers can share a single instance.
+For the CUDA backends the serialization means calls on one instance run one at
+a time, so the real parallelism of GPU decodes does not grow with the number of
+threads sharing it. The DGLZ backend header is deliberately
+not part of the umbrella (include it explicitly); the DGLZ2 backend types come
+in through `dglz2/dglz2.hpp`.
 
 A `CompressStream`, `DecompressStream` or `BatchDecoder` instance keeps its own
 state: one instance drives one stream and must not be used concurrently from

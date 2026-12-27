@@ -30,9 +30,12 @@ inline constexpr std::uint64_t kUnlimitedVramBytes =
 // so DGLZ does not retry a broken payload on the CPU. A job whose worst-case
 // device footprint does not fit the VRAM budget is declined before any copy.
 //
-// Not thread-safe: use one instance per thread and device. Every call switches
-// to the instance's device and restores the caller's current device before it
-// returns, so callers do not have to pin one themselves.
+// Thread-safe: an internal mutex serializes the calls on a shared instance, so
+// one instance may be shared by several threads (parallel extraction workers).
+// Calls on one instance are serialized, so the effective parallelism of the
+// GPU decodes does not grow with the number of threads sharing it. Every call
+// switches to the instance's device and restores the caller's current device
+// before it returns, so callers do not have to pin one themselves.
 class CudaRansBackend final : public codec::dglz::RansBackend {
 public:
     // vram_budget_bytes is the VRAM the backend may use: 0 means none is
