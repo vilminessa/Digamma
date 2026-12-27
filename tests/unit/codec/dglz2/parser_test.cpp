@@ -351,11 +351,19 @@ TEST(parse_options_carry_the_config_parser_fields) {
     // when the max preset (which alone sets search_all_reps) is off.
     REQUIRE(options.cost_mode == CostMode::kOn);
 
-    // The defaults stay auto/4096: the DP is opt-in.
+    // The fast default keeps the greedy/cost-aware walk; the max preset
+    // defaults to the optimal DP (ratio-first, slower encode).
     const ParseOptions defaults = parse_options_for(Config{});
     REQUIRE(defaults.parse_mode == ParseMode::kAuto);
     REQUIRE(defaults.cost_mode == CostMode::kAuto);
-    REQUIRE_EQ(defaults.optimal_window, std::uint32_t{4096});
+    REQUIRE_EQ(defaults.optimal_window, std::uint32_t{65536});
+
+    Config max_config;
+    max_config.max = true;
+    const ParseOptions max_defaults = parse_options_for(max_config);
+    REQUIRE(max_defaults.parse_mode == ParseMode::kOptimal);
+    REQUIRE(max_defaults.cost_mode == CostMode::kOn);
+    REQUIRE_EQ(max_defaults.optimal_window, std::uint32_t{65536});
 }
 
 TEST(optimal_window_variants_are_valid) {

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // DGLZ2 block codec (codec id 0x11, params versions 2 and 3).
 //
@@ -59,7 +59,7 @@ struct Config {
     // positions of look-ahead, kGreedy forces the walk. Informational in the
     // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
     ParseMode parse_mode = ParseMode::kAuto;
-    std::uint32_t optimal_window = 4096;
+    std::uint32_t optimal_window = 65536;
     // Allow the sparse frequency-table layout (params v3). The block decides
     // by the canonical rule once its models are built, so the payload may stay
     // dense; the parameter block always records the permission.
