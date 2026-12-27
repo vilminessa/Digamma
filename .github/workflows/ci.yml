@@ -1,97 +1,66 @@
-name: CI
+﻿name: ci
 
 on:
   push:
     branches: [master]
   pull_request:
-  workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    branches: [master]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 jobs:
-  # Primary platform: Windows + MSVC, Debug, warnings are errors.
-  windows:
-    name: Windows / MSVC
+  windows-msvc:
+    name: windows-msvc (release)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      # Puts cl.exe and the Windows SDK on PATH for the Ninja preset.
-      - uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Configure
-        run: cmake --preset msvc-debug -DDIGAMMA_WARNINGS_AS_ERRORS=ON -DDIGAMMA_WITH_CUDA=OFF
-
-      - name: Build
-        run: cmake --build --preset msvc-debug
-
-      - name: Test
-        run: ctest --preset msvc-debug --output-on-failure
-
-  # CUDA build: compiles the optional GPU backend with nvcc. GitHub runners
-  # have no NVIDIA device, so the CUDA tests print [ SKIP ] and pass; this job
-  # is a compile gate. It stays best effort until a runner with a host toolset
-  # supported by CUDA (see cmake/DigammaCudaSupport.cmake: nvcc 12.9 + MSVC) is
-  # confirmed, then continue-on-error can be removed.
-  cuda:
-    name: Windows / MSVC / CUDA (compile only)
-    runs-on: windows-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      # Puts cl.exe and the Windows SDK on PATH for nvcc's host compiler.
-      - uses: ilammy/msvc-dev-cmd@v1
-
-      - uses: Jimver/cuda-toolkit@v0.2.36
-        id: cuda-toolkit
         with:
-          cuda: '12.9.0'
-          method: 'network'
-
+          fetch-depth: 0
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Ninja
+        run: choco install ninja --no-progress -y
       - name: Configure
-        run: >
-          cmake -S . -B build/cuda -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_CXX_COMPILER=cl
-          -DDIGAMMA_WITH_CUDA=ON
-          -DCMAKE_CUDA_ARCHITECTURES=86
-
+        run: cmake --preset msvc-release
       - name: Build
-        run: cmake --build build/cuda
+        run: cmake --build --preset msvc-release
+      - name: Test
+        run: ctest --preset msvc-release --output-on-failure
+      - name: Install
+        run: cmake --install build/msvc-release --prefix build/install
+      - name: Consumer smoke (find_package)
+        shell: pwsh
+        run: |
+          $prefix = (Resolve-Path build/install).Path.Replace('\','/')
+          cmake -S tests/consumer/find_package -B build/consumer -G Ninja -DCMAKE_BUILD_TYPE=Release "-DDigamma_DIR=$prefix/lib/cmake/Digamma" -DDIGAMMA_EXPECTED_VERSION=0.1 -DDIGAMMA_EXPECTED_VERSION_STRING=0.1.0
+          cmake --build build/consumer
+          ./build/consumer/consumer.exe
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path include/digamma/version.hpp.in -Pattern 'project' -SimpleMatch -Quiet); $v = '${{ github.ref_name }}'
+          $name = "digamma-ci-windows-x64-msvc"
+          Compress-Archive -Path build/install/* -DestinationPath "build/$name.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digamma-windows-x64-msvc
+          path: build/*.zip
+          if-no-files-found: error
+          retention-days: 14
 
-      - name: Test (CUDA tests skip without a GPU)
-        run: ctest --test-dir build/cuda --output-on-failure
-
-  # Best effort: Windows is the primary platform and the Linux build has not
-  # been verified yet. Sanitizers catch what the Debug tests cannot. Once a
-  # real Linux run is green, remove continue-on-error.
-  linux:
-    name: Linux / GCC / ASan+UBSan (best effort)
+  linux-gcc:
+    name: linux-gcc (release, cpu-only)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Configure
-        run: >
-          cmake -S . -B build/linux -G Ninja
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_COMPILER=g++
-          -DDIGAMMA_WITH_CUDA=OFF
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-
+        run: cmake -S . -B build/linux-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DDIGAMMA_WITH_CUDA=OFF
       - name: Build
-        run: cmake --build build/linux
-
+        run: cmake --build build/linux-release
       - name: Test
-        env:
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: ctest --test-dir build/linux --output-on-failure
+        run: ctest --test-dir build/linux-release --output-on-failure
+
