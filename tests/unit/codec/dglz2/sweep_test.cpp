@@ -504,3 +504,153 @@ TEST(preset_trial_sweep_report) {
               << " min_winners fast=" << fast_wins << " max=" << max_wins
               << " optimal=" << optimal_wins << '\n';
 }
+
+TEST(optimal_parse_sweep_report) {
+    if (!sweep_enabled()) {
+        return;
+    }
+    constexpr int kCompressRounds = 1;
+
+    const std::vector<Corpus> corpora = {
+        {"text_256k", dglz2_test::text_bytes(256 * 1024)},
+        {"prose_256k", dglz2_test::prose_bytes(256 * 1024)},
+        {"prose_1m", dglz2_test::prose_bytes(1u << 20)},
+        {"prose_4m", dglz2_test::prose_bytes(4u << 20)},
+        {"json_256k", dglz2_test::repeat_to(dglz2_test::json_bytes(), 256 * 1024)},
+        {"json_1m", dglz2_test::repeat_to(dglz2_test::json_bytes(), 1u << 20)},
+        {"mixed_200k", dglz2_test::mixed_bytes()},
+        {"rep_records", dglz2_test::rep_bytes(64 * 1024)},
+    };
+    const std::vector<std::uint32_t> windows = {1024u, 4096u, 8192u, 16384u, 32768u, 65536u};
+
+    struct NamedConfig {
+        std::string name;
+        Config config;
+    };
+    std::vector<NamedConfig> configs;
+    configs.push_back({"fast", Config{}});
+    {
+        Config c;
+        c.max = true;
+        configs.push_back({"max", c});
+    }
+    for (const std::uint32_t window : windows) {
+        Config c;
+        c.max = true;
+        c.parse_mode = digamma::codec::dglz2::ParseMode::kOptimal;
+        c.optimal_window = window;
+        const std::string label =
+            window >= 1024u && (window % 1024u) == 0
+                ? ("opt" + std::to_string(window / 1024u) + "k")
+                : ("opt" + std::to_string(window));
+        configs.push_back({label, c});
+    }
+    // Optional: fast preset with optimal parse to see parse-only effect.
+    {
+        Config c;
+        c.max = false;
+        c.parse_mode = digamma::codec::dglz2::ParseMode::kOptimal;
+        c.optimal_window = 4096;
+        configs.push_back({"fastopt4k", c});
+    }
+
+    std::cout << "\n[sweep] DGLZ2 optimal-parse window sweep (DIGAMMA_SWEEP=1), best of "
+              << kCompressRounds << " compresses\n";
+    std::cout << "[sweep] columns: corpus, fast, max, opt1k, opt4k, opt8k, opt16k, opt32k, opt64k, fastopt4k, gain_vs_fast_best%, best_name, best_ms\n";
+
+    std::size_t aggregate_fast = 0;
+    std::size_t aggregate_best = 0;
+    std::size_t aggregate_max = 0;
+
+    for (const Corpus& corpus : corpora) {
+        const auto size = static_cast<std::uint32_t>(corpus.data.size());
+        struct Row {
+            std::string name;
+            std::size_t bytes = 0;
+            double ms = 0.0;
+        };
+        std::vector<Row> rows;
+        rows.reserve(configs.size());
+
+        for (const NamedConfig& named : configs) {
+            const TimedPayload payload = compress_best_of(corpus.data, named.config, kCompressRounds);
+            REQUIRE(decompress_ok(payload.bytes, size, params_of(named.config)) == corpus.data);
+            rows.push_back({named.name, payload.bytes.size(), payload.ms});
+        }
+
+        const Row* fast_row = nullptr;
+        const Row* max_row = nullptr;
+        const Row* best_row = &rows.front();
+        for (const Row& row : rows) {
+            if (row.name == "fast") {
+                fast_row = &row;
+            }
+            if (row.name == "max") {
+                max_row = &row;
+            }
+            if (row.bytes < best_row->bytes ||
+                (row.bytes == best_row->bytes && row.ms < best_row->ms)) {
+                best_row = &row;
+            }
+        }
+        REQUIRE(fast_row != nullptr);
+        REQUIRE(max_row != nullptr);
+
+        const double gain_vs_fast =
+            fast_row->bytes == 0
+                ? 0.0
+                : 100.0 * static_cast<double>(fast_row->bytes - best_row->bytes) /
+                      static_cast<double>(fast_row->bytes);
+
+        aggregate_fast += fast_row->bytes;
+        aggregate_best += best_row->bytes;
+        aggregate_max += max_row->bytes;
+
+        std::cout << "[sweep] " << std::left << std::setw(12) << corpus.name << std::right;
+        for (const Row& row : rows) {
+            // Print main columns in fixed order; fastopt4k appended.
+            std::cout << " " << std::setw(10) << row.name << "=" << std::setw(8) << row.bytes
+                      << " (" << std::fixed << std::setprecision(1) << std::setw(7) << row.ms << "ms)";
+        }
+        std::cout << " | gain_vs_fast_best=" << std::fixed << std::setprecision(2) << gain_vs_fast
+                  << "% best=" << best_row->name << " best_ms=" << std::setprecision(1)
+                  << best_row->ms << "ms\n";
+
+        // Compact requested table line.
+        auto bytes_of = [&rows](const std::string& name) -> std::size_t {
+            for (const Row& row : rows) {
+                if (row.name == name) {
+                    return row.bytes;
+                }
+            }
+            return 0;
+        };
+        std::cout << "[sweep] table " << std::left << std::setw(12) << corpus.name << std::right
+                  << std::setw(10) << bytes_of("fast")
+                  << std::setw(10) << bytes_of("max")
+                  << std::setw(10) << bytes_of("opt1k")
+                  << std::setw(10) << bytes_of("opt4k")
+                  << std::setw(10) << bytes_of("opt8k")
+                  << std::setw(10) << bytes_of("opt16k")
+                  << std::setw(10) << bytes_of("opt32k")
+                  << std::setw(10) << bytes_of("opt64k")
+                  << std::setw(10) << std::fixed << std::setprecision(2) << gain_vs_fast << "%"
+                  << std::setw(10) << std::setprecision(1) << best_row->ms << "ms"
+                  << "  best=" << best_row->name << '\n';
+    }
+
+    const double aggregate_gain =
+        aggregate_fast == 0
+            ? 0.0
+            : 100.0 * static_cast<double>(aggregate_fast - aggregate_best) /
+                  static_cast<double>(aggregate_fast);
+    const double aggregate_max_gain =
+        aggregate_fast == 0
+            ? 0.0
+            : 100.0 * static_cast<double>(aggregate_fast - aggregate_max) /
+                  static_cast<double>(aggregate_fast);
+    std::cout << "[sweep] optimal_parse aggregate: fast=" << aggregate_fast
+              << " B max=" << aggregate_max << " B best=" << aggregate_best
+              << " B gain_vs_fast_best=" << std::fixed << std::setprecision(2) << aggregate_gain
+              << "% max_gain_vs_fast=" << std::setprecision(2) << aggregate_max_gain << "%\n";
+}
