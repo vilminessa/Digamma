@@ -163,9 +163,10 @@ TEST(params_of_version_follows_the_features) {
     REQUIRE(parsed.valid());
 
     // The dense layout stays available and writes a v2 block, so a v2 decoder
-    // keeps reading it.
+    // keeps reading it. Order-1 contexts are a v3 feature, so pin to v2 range.
     Config config;
     config.sparse_tables = false;
+    config.lit_ctx_bits = 3;
     const CodecParams dense = params_of(config);
     REQUIRE_EQ(dense.version, std::uint8_t{2});
     REQUIRE_EQ(dense.flags & digamma::codec::dglz2::kFlagSparseTables, std::uint8_t{0});

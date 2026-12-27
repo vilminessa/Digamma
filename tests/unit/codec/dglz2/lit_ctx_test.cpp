@@ -43,6 +43,7 @@ TEST(lit_contexts_are_sparse_and_roundtrip) {
     const std::vector<std::byte> data = text_bytes(20000);
     Config config;
     config.adaptive = false;
+    config.lit_ctx_bits = 3;  // v2-style context model for this layout check
     const std::vector<std::byte> payload = compress_ok(data, config);
     const auto layout = layout_of(payload);
     REQUIRE((layout.header_flags & kLitCtxHeaderFlag) != 0);
@@ -273,6 +274,7 @@ TEST(lit_context_selected_without_table_is_corrupt) {
     const std::vector<std::byte> data = text_bytes(20000);
     Config config;
     config.adaptive = false;
+    config.lit_ctx_bits = 3;       // v2-style layout for this table-erasure test
     config.sparse_tables = false;  // the test erases one fixed 512-byte table
     const auto params = params_of(config);
     const std::vector<std::byte> original = compress_ok(data, config);

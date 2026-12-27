@@ -86,6 +86,7 @@ TEST(dense_params_are_v2_and_decode) {
     const std::vector<std::byte> data = text_bytes(30000);
     Config config;
     config.sparse_tables = false;
+    config.lit_ctx_bits = 3;  // keep v2 (order-1 contexts are a v3 feature)
     const std::vector<std::byte> payload = compress_ok(data, config);
     REQUIRE((std::to_integer<std::uint8_t>(payload[1]) & digamma::codec::dglz2::kHdrFlagSparseTables) == 0);
     const auto params = params_of(config);

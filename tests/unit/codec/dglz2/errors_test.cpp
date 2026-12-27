@@ -421,6 +421,7 @@ TEST(error_cumulative_raw_budget) {
     const std::vector<std::byte> data(64 * 1024 + 10, std::byte{0x61});
     Config config;
     config.segment_shift = 16;
+    config.lit_ctx_bits = 3;  // stable v2 layout for deterministic tampering
     std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     REQUIRE_EQ(layout.num_segments, 2u);
@@ -440,6 +441,7 @@ TEST(error_global_raw_budget) {
     const std::vector<std::byte> data = text_bytes(64 * 1024 + 10);
     Config config;
     config.segment_shift = 16;
+    config.lit_ctx_bits = 3;  // stable v2 layout for deterministic tampering
     std::vector<std::byte> payload = compress_ok(data, config);
     const Layout layout = layout_of(payload);
     REQUIRE_EQ(layout.num_segments, 2u);

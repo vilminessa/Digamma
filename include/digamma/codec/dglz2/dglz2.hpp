@@ -52,7 +52,7 @@ struct Config {
     std::uint32_t max_window = lz::kMaxWindow;
     std::uint32_t max_block_size = kMaxBlockSize;
     bool rep = true;
-    std::uint8_t lit_ctx_bits = 3;
+    std::uint8_t lit_ctx_bits = 7;
     bool adaptive = true;
     // Parser selection (opt-in): kAuto keeps the greedy priced walk of the max
     // preset, kOptimal runs the windowed optimal DP with `optimal_window`
@@ -101,7 +101,7 @@ inline constexpr std::uint32_t kAutoTrialLimit = 512u * 1024u;
 // a +4.5% micro gain over k = 3 in the gate (k = 4: +3.9%), but the 0.6 pp
 // margin over k = 4 sits inside the MDE (1.62% proxy) and the 1.5% MDE target
 // was not strictly met, so this is a recommendation, not a default:
-// Config::lit_ctx_bits stays 3 and default archives stay readable by a v2
+// Config::lit_ctx_bits defaults to 7 (v3, order-1); a v2 reader reports
 // decoder (only the dense sparse_tables=false layout is v2 anyway). The gate
 // numbers were measured with adaptive = false (or blocks <= 512 KiB) before
 // the LIT estimate was fixed.
