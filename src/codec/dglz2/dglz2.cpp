@@ -1189,93 +1189,126 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         return {Status::kInvalid, {}};
     }
 
-    const ParseOptions parse_options = parse_options_for(config);
-    const std::vector<Token> tokens =
-        parse_with_backend(parse_backend, data, parse_options, config.segment_shift);
-    const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
-
-    BlockHeader base;
-    base.version = kFormatVersion;
-    base.flags = kHdrFlagWindowBlock;
-    base.uncompressed_size = static_cast<std::uint32_t>(data.size());
-    base.segment_shift = config.segment_shift;
-    base.num_segments = num_segments(static_cast<std::uint32_t>(data.size()), config.segment_shift);
-
-    // A match of length 3 (only a repeated match can be that short) has no
-    // representation once REP is dropped: it is expanded into literals only
-    // for a candidate that actually drops REP, and at most once.
-    std::vector<Token> expanded;
-    BlockStats expanded_stats;
-    bool expanded_ready = false;
-    const auto expanded_view = [&]() -> const std::vector<Token>& {
-        if (!expanded_ready) {
-            expanded_ready = true;
-            (void)expand_short_matches(tokens, expanded);
-            expanded_stats = stats_of(expanded, stats.size);
-        }
-        return expanded;
-    };
-
-    // Candidate feature sets: forced, an exact two-way trial for small blocks,
-    // or the estimate (with the heuristic as its fallback) for large ones.
-    std::vector<Features> candidates;
-    if (!config.adaptive) {
-        candidates.push_back({config.rep, config.lit_ctx_bits > 0});
-    } else if (data.size() <= kAutoTrialLimit) {
-        candidates.push_back({false, false});              // tried first: wins ties
-        candidates.push_back({config.rep, config.lit_ctx_bits > 0});
+    const bool optimal_active =
+        config.parse_mode == ParseMode::kOptimal ||
+        (config.parse_mode == ParseMode::kAuto && (config.max || config.ultra_match));
+    std::vector<std::uint32_t> windows;
+    if (config.optimal_window_trial && optimal_active) {
+        const auto add_window = [&](std::uint32_t window) {
+            if (window < 64 || window > 65536) {
+                return;
+            }
+            if (std::find(windows.begin(), windows.end(), window) == windows.end()) {
+                windows.push_back(window);
+            }
+        };
+        add_window(config.optimal_window);  // original order / tie-break anchor
+        add_window(16384);
+        add_window(65536);
     } else {
-        // Context presence needs the literal order and the segment bounds
-        // only, not a full token-stream build.
-        std::vector<std::byte> literals;
-        std::vector<std::uint32_t> lit_segments;
-        if (!collect_lit(tokens, data, config.segment_shift, base.num_segments, stats.literals,
-                         literals, lit_segments)) {
-            return {Status::kInvalid, {}};
-        }
-        std::array<std::uint8_t, detail::kLitPresenceBytes> presence{};
-        const std::size_t context_count_present =
-            config.lit_ctx_bits > 0
-                ? lit_presence(literals, lit_segments, config.lit_ctx_bits, presence)
-                : 0;
-        const bool has_short = stats.short_matches > 0;
-        const std::vector<Features> estimated = choose_features_estimated(
-            tokens, has_short ? expanded_view() : tokens, has_short, data, stats, config,
-            context_count_present, base.num_segments, /*limit=*/2);
-        candidates.insert(candidates.end(), estimated.begin(), estimated.end());
+        windows.push_back(config.optimal_window);
     }
 
-    TokenStreams streams;
-    std::vector<std::byte> best;
-    std::vector<std::byte> packed;
-    PackScratch pack_scratch;
-    Features packed_features{};
-    bool have_best = false;
-    for (const Features& features : candidates) {
-        if (have_best && features == packed_features) {
-            continue;
+    std::vector<std::byte> best_payload;
+    bool have_best_payload = false;
+    for (const std::uint32_t window : windows) {
+        Config window_config = config;
+        window_config.optimal_window = window;
+        const ParseOptions parse_options = parse_options_for(window_config);
+        const std::vector<Token> tokens =
+            parse_with_backend(parse_backend, data, parse_options, window_config.segment_shift);
+        const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
+
+        BlockHeader base;
+        base.version = kFormatVersion;
+        base.flags = kHdrFlagWindowBlock;
+        base.uncompressed_size = static_cast<std::uint32_t>(data.size());
+        base.segment_shift = window_config.segment_shift;
+        base.num_segments =
+            num_segments(static_cast<std::uint32_t>(data.size()), window_config.segment_shift);
+
+        // A match of length 3 (only a repeated match can be that short) has no
+        // representation once REP is dropped: it is expanded into literals only
+        // for a candidate that actually drops REP, and at most once.
+        std::vector<Token> expanded;
+        BlockStats expanded_stats;
+        bool expanded_ready = false;
+        const auto expanded_view = [&]() -> const std::vector<Token>& {
+            if (!expanded_ready) {
+                expanded_ready = true;
+                (void)expand_short_matches(tokens, expanded);
+                expanded_stats = stats_of(expanded, stats.size);
+            }
+            return expanded;
+        };
+
+        // Candidate feature sets: forced, an exact two-way trial for small blocks,
+        // or the estimate (with the heuristic as its fallback) for large ones.
+        std::vector<Features> candidates;
+        if (!window_config.adaptive) {
+            candidates.push_back({window_config.rep, window_config.lit_ctx_bits > 0});
+        } else if (data.size() <= kAutoTrialLimit) {
+            candidates.push_back({false, false});              // tried first: wins ties
+            candidates.push_back({window_config.rep, window_config.lit_ctx_bits > 0});
+        } else {
+            // Context presence needs the literal order and the segment bounds
+            // only, not a full token-stream build.
+            std::vector<std::byte> literals;
+            std::vector<std::uint32_t> lit_segments;
+            if (!collect_lit(tokens, data, window_config.segment_shift, base.num_segments,
+                             stats.literals, literals, lit_segments)) {
+                return {Status::kInvalid, {}};
+            }
+            std::array<std::uint8_t, detail::kLitPresenceBytes> presence{};
+            const std::size_t context_count_present =
+                window_config.lit_ctx_bits > 0
+                    ? lit_presence(literals, lit_segments, window_config.lit_ctx_bits, presence)
+                    : 0;
+            const bool has_short = stats.short_matches > 0;
+            const std::vector<Features> estimated = choose_features_estimated(
+                tokens, has_short ? expanded_view() : tokens, has_short, data, stats,
+                window_config, context_count_present, base.num_segments, /*limit=*/2);
+            candidates.insert(candidates.end(), estimated.begin(), estimated.end());
         }
-        const bool use_expanded = !features.rep && stats.short_matches > 0;
-        const std::vector<Token>& token_list = use_expanded ? expanded_view() : tokens;
-        const BlockStats& token_stats = use_expanded ? expanded_stats : stats;
-        const Status stream_status =
-            build_streams(token_list, data, config, features.rep, streams, token_stats);
-        if (!ok(stream_status)) {
-            return {stream_status, {}};
+
+        TokenStreams streams;
+        std::vector<std::byte> best;
+        std::vector<std::byte> packed;
+        PackScratch pack_scratch;
+        Features packed_features{};
+        bool have_best = false;
+        for (const Features& features : candidates) {
+            if (have_best && features == packed_features) {
+                continue;
+            }
+            const bool use_expanded = !features.rep && stats.short_matches > 0;
+            const std::vector<Token>& token_list = use_expanded ? expanded_view() : tokens;
+            const BlockStats& token_stats = use_expanded ? expanded_stats : stats;
+            const Status stream_status =
+                build_streams(token_list, data, window_config, features.rep, streams, token_stats);
+            if (!ok(stream_status)) {
+                return {stream_status, {}};
+            }
+            const Status pack_status =
+                pack_block(streams, base, features.lit_ctx, window_config.lit_ctx_bits,
+                           window_config.lanes, window_config.sparse_tables, entropy_backend,
+                           pack_scratch, packed);
+            if (!ok(pack_status)) {
+                return {pack_status, {}};
+            }
+            if (!have_best || packed.size() < best.size()) {
+                best.swap(packed);
+                have_best = true;
+                packed_features = features;
+            }
         }
-        const Status pack_status =
-            pack_block(streams, base, features.lit_ctx, config.lit_ctx_bits, config.lanes,
-                       config.sparse_tables, entropy_backend, pack_scratch, packed);
-        if (!ok(pack_status)) {
-            return {pack_status, {}};
-        }
-        if (!have_best || packed.size() < best.size()) {
-            best.swap(packed);
-            have_best = true;
-            packed_features = features;
+
+        if (!have_best_payload || best.size() < best_payload.size()) {
+            best_payload = std::move(best);
+            have_best_payload = true;
         }
     }
-    return {Status::kOk, std::move(best)};
+    return {Status::kOk, std::move(best_payload)};
 }
 
 // --- decoder ---------------------------------------------------------------

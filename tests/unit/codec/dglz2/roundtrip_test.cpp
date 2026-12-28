@@ -80,6 +80,29 @@ TEST(roundtrip_optimal_parse) {
     REQUIRE(compress_ok(data, config) != compress_ok(data, greedy));
 }
 
+TEST(optimal_window_trial_roundtrip_and_not_worse) {
+    using digamma::codec::dglz2::ParseMode;
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(60000);
+    Config base;
+    base.parse_mode = ParseMode::kOptimal;
+    base.optimal_window = 65536;
+
+    Config trial = base;
+    trial.optimal_window_trial = true;
+
+    const std::vector<std::byte> single = compress_ok(data, base);
+    const std::vector<std::byte> multi = compress_ok(data, trial);
+
+    // Roundtrip with the trial option enabled.
+    const auto params = params_of(trial);
+    const std::vector<std::byte> decoded =
+        decompress_ok(multi, static_cast<std::uint32_t>(data.size()), params);
+    REQUIRE(decoded == data);
+
+    // The configured window is tried first; multi-trial may only tie or improve.
+    REQUIRE(multi.size() <= single.size());
+}
+
 TEST(dense_params_are_v2_and_decode) {
     // The dense layout stays available and must stay readable by a v2 reader:
     // params_of() writes version 2 when no v3 feature is requested.

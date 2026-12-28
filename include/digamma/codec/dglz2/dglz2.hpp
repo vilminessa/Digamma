@@ -60,6 +60,11 @@ struct Config {
     // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
     ParseMode parse_mode = ParseMode::kAuto;
     std::uint32_t optimal_window = 65536;
+    // Encoder-only opt-in: when optimal parse is active, try several
+    // optimal_window values and keep the candidate with the smallest real
+    // packed payload (stable tie-break: smaller size, then original order).
+    // Default off; format/params unchanged.
+    bool optimal_window_trial = false;
     // Stronger match-finder preset (opt-in, default off). When enabled the
     // encoder uses a deeper hash chain / nicer match / more lazy steps than
     // the max preset for maximum compression ratio (slower encode). Encoder-
