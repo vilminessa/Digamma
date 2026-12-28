@@ -119,6 +119,18 @@ of the first unreleased version.
 
 ### Changed
 
+- DGLZ2 compression defaults: `max` + `ParseMode::kAuto` selects the windowed
+  optimal DP by default (`optimal_window = 65536`); `fast` stays on the greedy
+  (length-based) walk. An explicit `ParseMode` is respected. `lit_ctx_bits`
+  defaults to 7 (order-1), so the default `Config` writes a v3 parameter block
+  (`sparse_tables` is also enabled by default). The current decoder reads v2
+  and v3; an older v2-only decoder will not read archives written with the
+  default v3 parameters. v2 remains available explicitly (`lit_ctx_bits <= 3`
+  and `sparse_tables = false`). Measured effect (Release, one block):
+  `prose_4m` 39987 -> 13631 B, `prose_1m` 7069 -> 3636 B, `prose_256k` 4030
+  -> 2066 B; `json`/`mixed`/`random`/`rep` unchanged. Cost: higher encode
+  time (decode unchanged).
+
 - DGLZ2 parser: the cost-aware parser (price model, Pareto front, optimal DP)
   is kept, and on top of it a chain match whose distance already sits in the
   REP state is coded as REP with the canonical (earliest) slot (MTF update as
