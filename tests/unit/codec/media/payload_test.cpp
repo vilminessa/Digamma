@@ -650,12 +650,17 @@ TEST(params_are_validated) {
 
     // The 24-byte block is DGLZ2's: its version rule applies unchanged.
     std::vector<std::byte> encoded;
-    REQUIRE_EQ(digamma::codec::media::encode_params(params_of(Config{}), encoded), Status::kOk);
+    digamma::codec::dglz2::Config v2_dglz2;
+    v2_dglz2.lit_ctx_bits = 3;
+    v2_dglz2.sparse_tables = false;
+    digamma::codec::media::Params v2_params = params_of(Config{});
+    v2_params.dglz2_params = digamma::codec::dglz2::params_of(v2_dglz2);
+    REQUIRE_EQ(digamma::codec::media::encode_params(v2_params, encoded), Status::kOk);
     REQUIRE_EQ(encoded.size(), digamma::codec::media::kCodecParamsSize);
-    encoded[0] = std::byte{2};  // the default dense block
+    encoded[0] = std::byte{2};  // a v2 dense block
     digamma::codec::media::Params parsed;
     REQUIRE_EQ(digamma::codec::media::decode_params(encoded, parsed), Status::kOk);
-    encoded[0] = std::byte{3};  // sparse tables
+    encoded[0] = std::byte{3};  // sparse/order-1 capable version
     REQUIRE_EQ(digamma::codec::media::decode_params(encoded, parsed), Status::kOk);
     encoded[0] = std::byte{4};  // a later version
     REQUIRE_EQ(digamma::codec::media::decode_params(encoded, parsed), Status::kUnsupported);
