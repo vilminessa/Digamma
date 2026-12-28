@@ -304,7 +304,7 @@ rANS: символ `i` обрабатывается дорожкой `i mod lane
    `4·N + 5·2^bits` байт: head (`4·2^bits`) + head4 (`4·2^(bits-2) =
    2^bits`) + `prev_` по 4 байта на каждую позицию блока.
    Параметры цепочки fast `{max_chain 8, nice_len 32, lazy 1}` или max
-   `{128, 96, 2}, ultra `{512, 256, 3}` (opt-in)`, greedy + lazy (lazy = 1 или 2), REP-кандидаты
+   `{128, 96, 2}`, ultra `{512, 256, 3}` (opt-in), greedy + lazy (lazy = 1 или 2), REP-кандидаты
    (`fast` — только rep0, `max` — rep0..rep3). До обхода h5-цепочки
    выполняется одна проба head4 по 4-байтному хешу позиции: если кандидат
    валиден (`candidate < position` и `position − candidate <= max_window`),

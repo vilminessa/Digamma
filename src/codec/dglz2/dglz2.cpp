@@ -1904,7 +1904,8 @@ CodecParams params_of(const Config& config) noexcept {
     params.segment_shift = config.segment_shift;
     params.lit_ctx_bits = config.lit_ctx_bits;
     params.rep_count = config.rep ? kRepCount : std::uint8_t{0};
-    params.parse_mode = config.max ? std::uint8_t{1} : std::uint8_t{0};
+    // Informational: 1 when the strong (max/ultra) preset is selected.
+    params.parse_mode = (config.max || config.ultra_match) ? std::uint8_t{1} : std::uint8_t{0};
     params.window = config.max_window == lz::kMaxWindow ? 0u : config.max_window;
     return params;
 }
