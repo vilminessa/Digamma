@@ -700,23 +700,31 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
 }
 
 // Chooses among the four REP x LIT_CTX combinations (restricted to what the
-// configuration allows) by estimate_payload(). The heuristic wins unless the
-// estimate prefers a combination by at least kEstimateMargin.
-[[nodiscard]] Features choose_features_estimated(const std::vector<Token>& tokens,
-                                                 const std::vector<Token>& expanded,
-                                                 bool expansion_differs,
-                                                 std::span<const std::byte> data,
-                                                 const BlockStats& stats, const Config& config,
-                                                 std::size_t presence, std::uint32_t segments) {
+// configuration allows) by estimate_payload(). Returns up to `limit` candidates
+// ordered by ascending estimated cost (best first). For limit == 1 the original
+// single-candidate decision is preserved (heuristic fallback when the estimate
+// margin is not met; order-1 always trusts the estimate).
+[[nodiscard]] std::vector<Features> choose_features_estimated(const std::vector<Token>& tokens,
+                                                             const std::vector<Token>& expanded,
+                                                             bool expansion_differs,
+                                                             std::span<const std::byte> data,
+                                                             const BlockStats& stats,
+                                                             const Config& config,
+                                                             std::size_t presence,
+                                                             std::uint32_t segments,
+                                                             std::size_t limit) {
     StreamEstimate rep_estimate;
     accumulate_estimate(tokens, data, true, config.segment_shift, config.lit_ctx_bits, rep_estimate);
     StreamEstimate plain_estimate;
     accumulate_estimate(expansion_differs ? expanded : tokens, data, false, config.segment_shift,
                         config.lit_ctx_bits, plain_estimate);
 
-    double best_cost = std::numeric_limits<double>::infinity();
-    double second_cost = std::numeric_limits<double>::infinity();
-    Features best_features{};
+    struct Scored {
+        double cost = 0.0;
+        Features features{};
+    };
+    std::vector<Scored> scored;
+    scored.reserve(4);
     for (const bool rep : {false, true}) {
         if (rep && !config.rep) {
             continue;
@@ -728,24 +736,35 @@ void accumulate_estimate(const std::vector<Token>& tokens, std::span<const std::
             const double cost = estimate_payload(rep ? rep_estimate : plain_estimate, lit_ctx,
                                                  config.lit_ctx_bits, config.lanes, segments,
                                                  config.sparse_tables);
-            if (cost < best_cost) {
-                second_cost = best_cost;
-                best_cost = cost;
-                best_features = Features{rep, lit_ctx};
-            } else if (cost < second_cost) {
-                second_cost = cost;
-            }
+            scored.push_back(Scored{cost, Features{rep, lit_ctx}});
         }
     }
-    if (config.lit_ctx_bits >= 4) {
-        // Order-1: the heuristic is not calibrated for hundreds of contexts,
-        // the benefit estimate always wins here.
-        return best_features;
+    std::stable_sort(scored.begin(), scored.end(),
+                     [](const Scored& a, const Scored& b) { return a.cost < b.cost; });
+
+    if (scored.empty()) {
+        return {};
     }
-    if (best_cost * (1.0 + kEstimateMargin) <= second_cost) {
-        return best_features;
+    if (limit <= 1) {
+        if (config.lit_ctx_bits >= 4) {
+            return {scored.front().features};
+        }
+        const double best_cost = scored[0].cost;
+        const double second_cost = scored.size() > 1 ? scored[1].cost
+                                                     : std::numeric_limits<double>::infinity();
+        if (best_cost * (1.0 + kEstimateMargin) <= second_cost) {
+            return {scored.front().features};
+        }
+        return {choose_features(stats, presence, config)};
     }
-    return choose_features(stats, presence, config);
+
+    std::vector<Features> out;
+    const std::size_t n = std::min(limit, scored.size());
+    out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        out.push_back(scored[i].features);
+    }
+    return out;
 }
 
 // Buffers reused across pack_block calls: the per-lane encoder regions and the
@@ -1220,9 +1239,10 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
                 ? lit_presence(literals, lit_segments, config.lit_ctx_bits, presence)
                 : 0;
         const bool has_short = stats.short_matches > 0;
-        candidates.push_back(choose_features_estimated(tokens, has_short ? expanded_view() : tokens,
-                                                       has_short, data, stats, config,
-                                                       context_count_present, base.num_segments));
+        const std::vector<Features> estimated = choose_features_estimated(
+            tokens, has_short ? expanded_view() : tokens, has_short, data, stats, config,
+            context_count_present, base.num_segments, /*limit=*/2);
+        candidates.insert(candidates.end(), estimated.begin(), estimated.end());
     }
 
     TokenStreams streams;
