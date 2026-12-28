@@ -27,6 +27,7 @@ using dglz2_test::Corpus;
 using digamma::codec::dglz2::CostMode;
 using digamma::codec::dglz2::kFastParams;
 using digamma::codec::dglz2::kMaxParams;
+using digamma::codec::dglz2::kUltraParams;
 using digamma::codec::dglz2::MatchCandidate;
 using digamma::codec::dglz2::MatchFinder;
 using digamma::codec::dglz2::parse;
@@ -743,4 +744,34 @@ TEST(optimal_parse_rejects_a_four_byte_new_distance) {
             REQUIRE(token.length > kMinMatchEnc);
         }
     }
+}
+
+TEST(parse_options_for_selects_ultra_match_finder) {
+    Config config;
+    config.ultra_match = true;
+    const ParseOptions options = parse_options_for(config);
+    REQUIRE_EQ(options.match_finder.max_chain, kUltraParams.max_chain);
+    REQUIRE_EQ(options.match_finder.nice_len, kUltraParams.nice_len);
+    REQUIRE_EQ(options.match_finder.lazy, kUltraParams.lazy);
+    REQUIRE(options.search_all_reps);
+    REQUIRE(options.parse_mode == ParseMode::kOptimal);
+    REQUIRE(options.cost_mode == CostMode::kOn);
+
+    // Opt-in only: default config keeps fast selection.
+    Config def;
+    const ParseOptions def_opts = parse_options_for(def);
+    REQUIRE_EQ(def_opts.match_finder.max_chain, kFastParams.max_chain);
+    REQUIRE(!def_opts.search_all_reps);
+}
+
+TEST(ultra_match_config_roundtrip) {
+    Config config;
+    config.max = true;
+    config.ultra_match = true;
+    const std::vector<std::byte> data = dglz2_test::prose_bytes(20000);
+    const std::vector<std::byte> payload = dglz2_test::compress_ok(data, config);
+    const std::vector<std::byte> restored =
+        dglz2_test::decompress_ok(payload, static_cast<std::uint32_t>(data.size()),
+                                  dglz2_test::params_of(config));
+    REQUIRE(restored == data);
 }

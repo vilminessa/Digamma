@@ -41,6 +41,7 @@ struct MatchFinderParams {
 
 inline constexpr MatchFinderParams kFastParams{8, 32, 1};
 inline constexpr MatchFinderParams kMaxParams{128, 96, 2};
+inline constexpr MatchFinderParams kUltraParams{512, 256, 3};
 
 // Hash table size for a block of `size` bytes: clamp(floor(log2(size)) - 1,
 // 16, 22) = clamp(bit_width(size) - 2, 16, 22). The head table is

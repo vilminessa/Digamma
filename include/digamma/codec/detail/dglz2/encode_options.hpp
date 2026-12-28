@@ -17,19 +17,24 @@ namespace digamma::codec::dglz2 {
 // sized from the block inside MatchFinder, not from a preset field.
 [[nodiscard]] inline ParseOptions parse_options_for(const Config& config) noexcept {
     ParseOptions options;
-    options.match_finder = config.max ? kMaxParams : kFastParams;
+    if (config.ultra_match) {
+        options.match_finder = kUltraParams;
+    } else {
+        options.match_finder = config.max ? kMaxParams : kFastParams;
+    }
     options.max_window = config.max_window;
     options.max_match = lz::kMaxMatchEnc;
     options.rep = config.rep;
-    // Only the max preset searches every REP candidate: in the parser the
+    // Only the max/ultra preset searches every REP candidate: in the parser the
     // flag also turns the cost-aware pass on (CostMode::kAuto), which the
     // fast preset must not pay for.
-    options.search_all_reps = config.max;
+    options.search_all_reps = config.max || config.ultra_match;
     // The max preset defaults to the windowed optimal DP (best ratio, slower
     // encode); fast keeps the greedy walk. An explicit ParseMode overrides.
+    // ultra_match uses the same default as max unless explicitly overridden.
     const bool optimal =
         config.parse_mode == ParseMode::kOptimal ||
-        (config.parse_mode == ParseMode::kAuto && config.max);
+        (config.parse_mode == ParseMode::kAuto && (config.max || config.ultra_match));
     if (optimal) {
         options.cost_mode = CostMode::kOn;
         options.parse_mode = ParseMode::kOptimal;

@@ -60,6 +60,11 @@ struct Config {
     // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
     ParseMode parse_mode = ParseMode::kAuto;
     std::uint32_t optimal_window = 65536;
+    // Stronger match-finder preset (opt-in, default off). When enabled the
+    // encoder uses a deeper hash chain / nicer match / more lazy steps than
+    // the max preset for maximum compression ratio (slower encode). Encoder-
+    // only: not recorded in the parameter block and the format stays the same.
+    bool ultra_match = false;
     // Allow the sparse frequency-table layout (params v3). The block decides
     // by the canonical rule once its models are built, so the payload may stay
     // dense; the parameter block always records the permission.
