@@ -19,6 +19,7 @@
 // size where segment_shift and lanes actually matter).
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -719,8 +720,10 @@ TEST(lit_ctx_sweep_report) {
             agg_lit[bits] += lit_payloads[static_cast<std::size_t>(bits)].bytes.size();
         }
 
-        // Sanity: max_def is default (lit_ctx_bits==3) so it should match lit3.
-        REQUIRE(max_def_payload.bytes.size() == lit_payloads[3].bytes.size());
+        // Sanity: max_def uses Config defaults, so it should match the default lit_ctx_bits.
+        const std::size_t default_bits = static_cast<std::size_t>(Config{}.lit_ctx_bits);
+        REQUIRE(default_bits <= 8);
+        REQUIRE(max_def_payload.bytes.size() == lit_payloads[default_bits].bytes.size());
 
         std::size_t best_bytes = lit_payloads[0].bytes.size();
         int best_bits = 0;
