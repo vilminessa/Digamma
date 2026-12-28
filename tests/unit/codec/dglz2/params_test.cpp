@@ -296,3 +296,43 @@ TEST(params_reserved_features) {
     encoded[20] = std::byte{2};  // parse_mode
     REQUIRE_EQ(decode_status(encoded), Status::kInvalid);
 }
+
+TEST(config_validate_parse_mode_and_optimal_window) {
+    using digamma::codec::dglz2::Config;
+    using digamma::codec::dglz2::ParseMode;
+
+    Config config;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.parse_mode = ParseMode::kAuto;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+    config.parse_mode = ParseMode::kGreedy;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+    config.parse_mode = ParseMode::kOptimal;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    config = Config{};
+    config.parse_mode = static_cast<ParseMode>(std::uint8_t{3});
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.parse_mode = static_cast<ParseMode>(std::uint8_t{255});
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+
+    config = Config{};
+    config.optimal_window = 64;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+    config.optimal_window = 65536;
+    REQUIRE_EQ(config.validate(), Status::kOk);
+
+    // 0 was silently clamped by parse_optimal() before; Config::validate() now
+    // rejects it so invalid configs fail fast instead of being coerced.
+    config.optimal_window = 0;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.optimal_window = 63;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+    config.optimal_window = 65537;
+    REQUIRE_EQ(config.validate(), Status::kInvalid);
+
+    // Default config remains valid.
+    REQUIRE_EQ(Config{}.validate(), Status::kOk);
+}

@@ -89,6 +89,15 @@ struct Config {
             // require a v3 parameter block (params_of decides the version).
             return Status::kInvalid;
         }
+        if (static_cast<std::uint8_t>(parse_mode) >
+            static_cast<std::uint8_t>(ParseMode::kOptimal)) {
+            return Status::kInvalid;
+        }
+        if (optimal_window < 64 || optimal_window > 65536) {
+            // parse_optimal() clamps to this range; 0 was silently clamped before,
+            // so it is rejected as invalid config now.
+            return Status::kInvalid;
+        }
         return Status::kOk;
     }
 };
