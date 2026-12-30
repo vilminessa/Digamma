@@ -1,6 +1,6 @@
 #pragma once
 
-// Media wrapper codec (codec id 0x12, payload version 1).
+// Media wrapper codec (codec id 0x12, payload versions 1 and 2).
 //
 // The wrapper frames one or more entries, each carrying a recipe id, a
 // recipe-specific header and one or more streams. The payload is
@@ -10,11 +10,10 @@
 // Recipe 0 is mandatory for every decoder: one stream over the whole entry,
 // holding a DGLZ2 payload (docs/DGLZ2.md) or the raw bytes when the stream is
 // stored (the STORE fallback). A decoder is not required to support any other
-// recipe.
+// recipe. This implementation also reads the MEDIA v2 PNG stored-DEFLATE
+// recipe with M2PN schema 1 and schema 2 RGB16 layout 1 (docs/MEDIA.md).
 //
-// The normative payload layout is docs/MEDIA.md. Container registration of
-// 0x12 (TOC codec table, registry, writer) follows in a separate PR; this
-// module only implements the payload.
+// The normative payload layout is docs/MEDIA.md.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +31,7 @@ inline constexpr std::uint8_t kCodecMedia = 0x12;
 
 // Version of the payload envelope (docs/MEDIA.md §4).
 inline constexpr std::uint8_t kPayloadVersion = 1;
+inline constexpr std::uint8_t kPayloadVersion2 = 2;
 
 // Recipe 0: one stream per entry over the whole entry, DGLZ2-coded or stored.
 inline constexpr std::uint8_t kRecipeDglz2 = 0;
@@ -43,9 +43,9 @@ inline constexpr std::size_t kCodecParamsSize = dglz2::kCodecParamsSize;
 using Status = codec::Status;
 using Result = codec::Result;
 
-// The parameter block of 0x12. In payload version 1 it is the inner DGLZ2
-// parameter block of recipe 0; a future recipe carries its own parameters in
-// its recipe header instead of widening this struct.
+// The parameter block of 0x12. It is the inner DGLZ2 parameter block for
+// recipe 0 in either payload version; other recipes carry their parameters in
+// their own recipe headers.
 struct Params {
     dglz2::CodecParams dglz2_params;
 };
@@ -86,10 +86,17 @@ struct Config {
 // kTruncated/kInvalid.
 [[nodiscard]] Status decode_params(std::span<const std::byte> data, Params& out) noexcept;
 
-// Compresses one block. Deterministic for the same input and configuration.
+// Compresses one block using the legacy recipe-0 payload version 1.
+// Deterministic for the same input and configuration.
 // Empty input is stored as an empty entry. No exception crosses the boundary:
 // allocation failures are reported as kOutOfMemory.
 [[nodiscard]] Result compress(std::span<const std::byte> data, const Config& config = {}) noexcept;
+
+// Encodes one recipe-0 entry using payload version 2. Unlike compress(), this
+// helper is for the registered container codec; compress() remains the stable
+// legacy v1 API.
+[[nodiscard]] Result compress_v2_recipe0(std::span<const std::byte> data,
+                                         const Config& config = {}) noexcept;
 
 // Decodes a media payload that must expand to exactly expected_size bytes.
 // Every stream is consumed exactly: trailing bytes are kCorrupt. `params` is

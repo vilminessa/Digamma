@@ -1,4 +1,4 @@
-# MEDIA — медиа-wrapper кодек блоков (codec id `0x12`, версия payload 1; регистрация в контейнере `.v6` — отдельный PR)
+# MEDIA — медиа-wrapper кодек блоков (codec id `0x12`, версии payload 1 и 2)
 
 Нормативная спецификация медиа-wrapper'а: конверт payload'а, рецепты и их
 потоки. Реализация: `src/codec/media`; публичный API:
@@ -18,14 +18,18 @@
   (`docs/FORMAT.md` §7.2).
 - Запись в таблице кодеков TOC обязательна после регистрации кодека в
   контейнере (`params_required = true`): 24-байтный параметр-блок (§3).
-- Payload версионирован собственным полем `version` (§4): неизвестная версия
-  отвергается как `kUnsupported`.
+- Payload версионирован собственным полем `version` (§4): версии 1 и 2
+  определены здесь; неизвестная версия отвергается как `kUnsupported`.
 - Рецепт 0 обязателен для каждого декодера. Другие рецепты декодер МОЖЕТ не
   поддерживать: неизвестный `recipe_id` даёт `kUnsupported` (§5).
 
-Регистрация `0x12` в `docs/FORMAT.md` §11 и в `codec_registry`/`archive_writer`
-выполняется отдельным кросс-зонным PR; этот документ описывает только payload и
-значение id.
+`0x12` зарегистрирован в `.v6` writer/reader. CLI включает его только по
+явному `--codec=media`; отсутствие `--codec` по-прежнему выбирает DGLZ v1.
+Compressed MEDIA с recipe 0 или recipe 1 / M2PN schema 1 требует reader
+revision 7; если записанный compressed MEDIA recipe 1 фактически использует
+M2PN schema 2, требуется revision 8. При смешанных schema 1/2 нужно 8.
+STORE-only архив с выбранным MEDIA сохраняет `min_reader_version = 6` и не
+добавляет MEDIA в таблицу TOC. Несжатый schema-2 кандидат не повышает минимум.
 
 ## 2. Соглашения
 
@@ -84,6 +88,148 @@ stream_count × {
   Другого хвоста и padding'а нет: каждый байт payload'а после таблицы ДОЛЖЕН
   принадлежать потоку (§6).
 
+## 4.2. Раскладка payload (версия 2)
+
+Версия 2 сохраняет общий префикс v1, но задаёт длину заголовка рецепта и поле
+`stream_flags` в записи:
+
+```
+u8      version                  // 2
+u8      flags                    // все биты зарезервированы; ДОЛЖНЫ быть 0
+varint  entry_count              // 1..1024
+entry[entry_count]
+данные потоков                   // конкатенация в порядке записей
+
+entry:
+    varint original_size
+    u8     recipe_id             // 0 = обычный поток, 1 = PNG stored-DEFLATE
+    varint recipe_header_size
+    bytes  recipe_header
+    u8     stream_flags          // бит 0 = STREAM_STORED; остальные 0
+    u8     stream_count          // v2: ровно 1
+    varint raw_size
+    varint comp_size
+```
+
+Для обоих рецептов `raw_size == original_size`. У рецепта 0 заголовок пуст;
+поток содержит DGLZ2 или исходный блок при `STREAM_STORED`. Это безопасный
+fallback для PNG, не подходящих для преобразования. У рецепта 1 заголовок
+задаётся схемой `M2PN` ниже, а поток кодирует преобразованное представление
+исходного диапазона. Формат версии 1 и её однобайтный заголовок рецепта не
+меняются.
+
+### Рецепт 1: сегмент PNG со stored-DEFLATE (`recipe_id = 1`)
+
+Планировщик пытается преобразовать только структурно корректный статический PNG, чей
+zlib-поток состоит из DEFLATE stored-блоков. Dynamic/fixed Huffman, APNG,
+некорректный PNG и любой вариант, не укладывающийся в лимиты плана, должен идти
+через рецепт 0. Для каждого сегмента планировщик задаёт исходный диапазон
+`[source_offset, source_offset + source_length)`; сегменты упорядоченно и без
+перекрытий покрывают файл, каждый не больше меньшего из `--block-size` и
+256 MiB. Граница сегмента ставится на физический байт filter-type начала строки
+PNG. Вся строка принадлежит одному сегменту; строка Adam7 считается строкой
+своего прохода. MEDIA-кандидат предварительно копируется в защищённый временный
+snapshot; сканирование и последующая упаковка используют только эту копию.
+Если файл больше лимита snapshot (512 MiB), писатель сохраняет старый bounded
+streaming путь без преобразования.
+
+Для каждого диапазона писатель кодирует полные MEDIA payload для schema 1 /
+recipe 1, для schema 2 / recipe 1 (если диапазон подходит) и для recipe 0.
+Выбирается минимальный payload: каждый следующий кандидат заменяет текущий
+только при строгом уменьшении, поэтому равенство сохраняет прежний fallback.
+Далее обычный writer STORE fallback выбирает STORE, если выбранный MEDIA payload
+не меньше исходного блока. Planned PNG-блоки никогда не объединяются с соседними
+файлами; их контексты передаются вместе с блоком, поэтому порядок worker/decode
+не влияет на результат.
+
+Весь `recipe_header`, кроме ASCII magic, закодирован в little-endian:
+
+```
+4 bytes "M2PN"
+u8     schema_version          // 1 или 2
+[u8    layout_id               // только schema 2: 1]
+u64    source_offset
+u64    source_length
+u32    image_width
+u32    image_height
+u8     bit_depth
+u8     color_type
+u8     interlace_method        // 0 or 1
+u32    row_count
+u32    output_op_count
+u32    checkpoint_size
+bytes  checkpoint
+row[row_count]                  // 28 bytes each
+output_op[output_op_count]      // 25 bytes each
+```
+
+Schema 1 остаётся байт-в-байт прежней: после schema byte сразу идёт
+`source_offset`, а далее поля/записи не меняются. Schema 2 начинает с
+`M2PN | 2 | 1`, после чего имеет те же поля и записи в том же порядке и
+кодировке. `layout_id = 1` задаёт только RGB16 byte-plane permutation и
+разрешён лишь для статического, неинтерлейсного PNG с `color_type = 2` и
+`bit_depth = 16`, обработанного поддерживаемым stored-DEFLATE сканером.
+Неизвестная schema или layout отвергается как `kUnsupported`; известная schema
+2 с несовместимыми color/depth/interlace/геометрией — `kInvalid`.
+
+`row`:
+
+```
+u8  pass_index
+u8  original_filter_type        // 0..4
+u16 filter_bytes_per_pixel
+u32 row_index_in_pass
+u32 row_data_bytes
+u32 pass_width
+u32 pass_height
+u64 inflated_offset             // offset including the row's filter byte
+```
+
+`checkpoint` пуст, если первая строка сегмента — первая строка прохода;
+иначе он в точности равен неотфильтрованным байтам предыдущей строки (без её
+байта фильтра). Предыдущая строка в начале прохода состоит из нулей. Размер
+checkpoint не превышает 1 MiB. Он включён в заголовок каждого затронутого
+сегмента, поэтому декодирование не зависит от соседних блоков.
+
+`output_op`:
+
+```
+u8  kind                         // 0 = LITERAL, 1 = ROW_SLICE
+u64 output_offset                // offset in the original source range
+u64 length
+u32 row_table_index              // ROW_SLICE only; UINT32_MAX for LITERAL
+u32 row_offset                   // ROW_SLICE only; zero for LITERAL
+```
+
+Операции идут в порядке байтов источника; их диапазоны `[output_offset, length)`
+должны без пробелов и перекрытий ровно один раз покрывать `source_length`.
+Байты `LITERAL` передаются без изменений: сохраняются сигнатура PNG, обрамление
+чанков, вспомогательные данные, CRC чанков, заголовок/трейлер zlib и обрамление
+stored-DEFLATE. `ROW_SLICE` задаёт срез строки, включая исходный байт фильтра.
+Schema 1 после PNG unfilter передаёт пиксельные байты строки в прежнем
+interleaved представлении. Schema 2 после того же unfilter переставляет только
+пиксельные байты каждой строки, не включая ведущий filter byte. Для
+пиксельной последовательности `P` длины `2n` порядок становится
+`P[0], P[2], …, P[2n−2], P[1], P[3], …, P[2n−1]`: для RGB16 это сначала
+старшие байты всех 16-битных R/G/B samples строки в исходном порядке, затем
+младшие байты всех samples в том же порядке. Filter byte остаётся на месте.
+Checkpoint и PNG filter предикторы всегда используют исходный interleaved ряд.
+При восстановлении schema 2 выполняется обратная перестановка до PNG refilter.
+Для обеих схем декодер восстанавливает точный исходный диапазон через geometry,
+filter и checkpoint предыдущей строки.
+
+Прежде чем разрешить преобразование файла, планировщик доказывает полноту
+покрытия диапазонов. Размер заголовка ограничен 16 MiB на сегмент, общий бюджет
+контекстов schema 1 и дополнительных schema 2 — 32 MiB на файл, число операций
+и строк — `2^20`. Если дополнительные контексты schema 2 не помещаются в этот
+бюджет, планировщик отбрасывает их для всего файла, оставляя schema 1 и recipe 0
+кандидатами. Если базовый план schema 1 сам не укладывается в лимиты (например,
+checkpoint больше 1 MiB) или не проходит проверку покрытия, преобразование
+файла отменяется и применяется recipe 0. Эталонная реализация ограничивает
+вход планировщика PNG размером 512 MiB. Это лимиты политики кодировщика, а не
+разрешение декодеру выделять память по непроверенному полю: v2 проверяет длину
+каждого поля по размеру payload и заданному лимиту блока до выделения памяти.
+
 ## 5. Рецепты
 
 ### 5.1 Рецепт 0 (DGLZ2) — обязателен
@@ -124,14 +270,16 @@ stored-поток, когда DGLZ2-payload не меньше исходных �
 1. `expected_size <= max_block_size`, `max_block_size > 0`; версия параметров
    (§3) известна — иначе `kUnsupported` (проверяется до остальной валидации);
    затем параметры валидны и `dist_mode = 0` — иначе `kInvalid`/`kUnsupported`.
-2. `version == 1` — иначе `kUnsupported`; `flags == 0` — иначе `kUnsupported`.
-3. `entry_count` — канонический varint, `1 <= entry_count <= 1024`. ДО любой
-   аллокации `entry_count <= remaining_bytes / 5` (консервативная нижняя
-   оценка; минимальная запись рецепта 0 — 6 байт) — иначе `kTruncated`.
+2. `version` равна 1 или 2 — иначе `kUnsupported`; `flags == 0` — иначе
+   `kUnsupported`.
+3. `entry_count` — канонический varint, `1 <= entry_count <= 1024`. До любой
+   аллокации счётчик ограничивается оставшейся длиной payload (минимум 5 байт
+   на запись v1, 7 байт на запись v2) — иначе `kTruncated`.
 4. Для каждой записи: `original_size <= max_block_size`; сумма
-   `original_size` по записям `<= max_block_size`; `recipe_id` известен
-   (0) — иначе `kUnsupported`; `stream_flags` не содержит зарезервированных
-   битов; `stream_count` в 1..8 и для рецепта 0 равен 1.
+   `original_size` по записям `<= max_block_size`; известен рецепт (v1: только
+   0; v2: 0 или 1), иначе `kUnsupported`; `stream_flags` не содержит
+   зарезервированных битов; v1: `stream_count` в 1..8 и recipe 0 ровно 1;
+   v2: ровно 1.
 5. Для каждого потока: `raw_size == 0` тогда и только тогда, когда
    `comp_size == 0`; `raw_size <= original_size`; сумма `raw_size` по потокам
    записи не превосходит `original_size`.
@@ -158,12 +306,22 @@ stored-поток, когда DGLZ2-payload не меньше исходных �
 амплификация памяти ограничена `expected_size <= max_block_size` вызывающего
 слоя и не зависит от размера payload'а.
 
+Для v2 дополнительно проверяется `recipe_header_size <= 16 MiB` и остаток
+payload до копирования заголовка; `recipe_id` равен 0 или 1, recipe 0 имеет
+пустой заголовок, recipe 1 — непустой корректный `M2PN`; `stream_count = 1`,
+`stream_flags` содержит только бит `STREAM_STORED`, а STORE требует
+`comp_size == raw_size`. Таблица всех записей и точная сумма потоков
+проверяются до декодирования. У recipe 1 валидируются геометрия/pass/row,
+checkpoint, упорядоченные ops, полное покрытие source range и ровное покрытие
+каждой строки до декодирования DGLZ2/STORE. Повреждённые или неизвестные
+контексты не приводят к выделению по необусловленной длине.
+
 ## 7. Статусы
 
 | статус         | причины |
 |----------------|---------|
 | `kOk`          | успех |
-| `kInvalid`     | non-canonical/переполненный varint; `entry_count` 0 или > 1024; `stream_count` вне 1..8 или ≠ 1 для рецепта 0; `original_size` выше лимита; `raw_size > original_size`; нарушено `(raw_size == 0) == (comp_size == 0)`; невалидные параметры |
+| `kInvalid`     | non-canonical/переполненный varint; `entry_count` 0 или > 1024; неверный `stream_count`; `original_size` выше лимита; `raw_size > original_size`; нарушено `(raw_size == 0) == (comp_size == 0)`; невалидные параметры или recipe-header |
 | `kTruncated`   | payload кончился внутри поля, varint, таблицы записей или данных потока |
 | `kCorrupt`     | нарушенный инвариант: суммы `raw`/`comp`/`original_size`, лишние байты, stored-поток с `comp_size != raw_size`, размер выхода не совпал |
 | `kUnsupported` | неизвестная версия payload, бит `flags`, `recipe_id` или бит `stream_flags`; `dist_mode != 0`; неизвестная версия параметров DGLZ2 |
@@ -180,14 +338,19 @@ stored-поток, когда DGLZ2-payload не меньше исходных �
 
 | лимит | значение |
 |-------|----------|
-| версия payload | `1` |
+| версия payload | `1` (legacy), `2` (v2) |
 | `entry_count` | 1 .. 1024 |
 | `stream_count` на запись | 1 .. 8 (рецепт 0: ровно 1) |
 | `original_size` записи | `<= max_block_size` (по умолчанию 1 GiB) |
 | сумма `original_size` | `<= max_block_size` |
 | `raw_size` потока | `<= original_size` своей записи |
 | `comp_size` потока | сумма по всем потокам = остаток payload'а |
-| `recipe_header` рецепта 0 | ровно 1 байт |
+| recipe-header recipe 0 | v1: 1 байт; v2: 0 байт |
+| v2 `recipe_header` | до 16 MiB |
+| PNG2 checkpoint row | до 1 MiB |
+| PNG2 ops/rows на сегмент | не более `2^20` |
+| PNG2 суммарный plan context | до 32 MiB на файл |
+| PNG2 исходный файл planner'а | до 512 MiB |
 
 ## 9. Кодирование
 
@@ -198,6 +361,24 @@ stored-поток, когда DGLZ2-payload не меньше исходных �
   false`) допустимо для замеров и тестов; декодер от этого не меняется.
 - Параметры в таблицу TOC пишет слой контейнера: `params_of(Config)` даёт
   24-байтный блок DGLZ2.
+- Публичный `compress()` сохраняет legacy payload v1. Writer использует отдельный
+  `compress_v2_recipe0()` для обычных блоков и fallback; reader поддерживает v1
+  и v2.
+
+Архивная slow-проверка для внешнего PNG2 запускается после сборки на Windows:
+
+```powershell
+.\tests\slow\run_media_png2_slow.ps1 `
+  -Executable .\build\msvc-debug\bin\digamma_media_png2_slow.exe
+```
+
+Скрипт использует `--block-size=64 MiB`, `--compression=max` и один поток,
+проверяет строгий выбор writer’а (schema 2 должен быть зафиксирован хотя бы в
+одном блоке; schema 1 или recipe 0 допустимы, если их полный payload меньше),
+лимиты блоков, `dgm t`, точность extraction и SHA-256 исходного/извлечённого
+файла. Он также печатает реальные размеры архива и payload’ов, рецепты и схемы
+диапазонов. Путь к PNG можно переопределить параметром `-Png2`; тестовые данные
+не входят в репозиторий.
 
 ## 10. Golden-векторы
 

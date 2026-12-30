@@ -53,8 +53,8 @@ codec version 2 with parameter block versions 2 and 3 (§11).
   newer capability always carries `6`.
 * A decoder accepts an archive when `format_version == 6` (the family it
   implements) **and** `min_reader_version <= reader capability`. The current
-  reader capability is `6`, so `min_reader_version = 7` is rejected as
-  "unsupported version".
+  reader capability is `8`; older readers reject archives that advertise a
+  capability they do not implement.
 * The writer's default for the field is the minimum its features require (`6`),
   not the reader capability. The two are separate constants so they can drift
   apart in later revisions.
@@ -680,13 +680,10 @@ treat it as opaque text and must accept unknown values (for example a future
 | `0x01..0x0F` | reserved for CPU codecs |
 | `0x10`       | `DGLZ` — LZ + rANS v1, see `docs/DGLZ.md`; parameters come from the TOC codec table (§8.3) |
 | `0x11`       | `DGLZ2` — second-generation codec (REP distances, LIT contexts, adaptive feature selection), params v2/v3 (the same 24-byte block; the writer emits v3 by default and v2 stays readable), see `docs/DGLZ2.md`; the TOC codec table entry is mandatory |
-| `0x12..0x1F` | reserved for CPU codecs |
+| `0x12`       | `MEDIA` — versioned wrapper, payload v1/v2; recipe 0 uses DGLZ2 or stored bytes, recipe 1 handles planned static PNG stored-DEFLATE ranges (M2PN schema 1 or RGB16 schema 2), see `docs/MEDIA.md`; TOC codec table entry mandatory; compressed MEDIA recipe 0/schema 1 requires reader revision 7, schema 2 requires 8 |
+| `0x13..0x1F` | reserved for CPU codecs |
 | `0x20..0x2F` | GPU codecs |
 | `0x30..0x3F` | experimental |
-
-`0x12` is reserved for the media wrapper (`MEDIA`, `docs/MEDIA.md`); its
-registration in this table, the codec registry and the writer is pending (a
-separate PR).
 
 Codec ids are never reused for a different meaning.
 

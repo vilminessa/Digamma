@@ -117,37 +117,61 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
                                std::vector<std::uint32_t>& host_errors)
         -> core::Result<void, core::ResourceError> {
         const std::size_t wave_count = wave.size();
-        // --- Staging layout: data | chains | prevs | tokens | counts |
-        //     errors | plain blocks | priced blocks ---
+        // --- Staging layout: data | chains | prevs | head4s | tokens | dp | counts |
+        //     errors | plain blocks | priced blocks | optimal blocks ---
         std::vector<std::size_t> data_offsets(wave_count);
         std::vector<std::size_t> chain_offsets(wave_count);
         std::vector<std::size_t> prev_offsets(wave_count);
+        std::vector<std::size_t> prev4_offsets(wave_count);
         std::vector<std::size_t> token_offsets(wave_count);
+        std::vector<std::size_t> dp_offsets(wave_count);
+        std::vector<std::uint32_t> dp_bytes_per_block(wave_count);
         std::vector<std::uint32_t> token_capacities(wave_count);
         std::size_t data_bytes = 0;
         std::size_t chain_bytes = 0;
         std::size_t prev_bytes = 0;
+        std::size_t prev4_bytes = 0;
         std::size_t token_bytes = 0;
+        std::size_t dp_bytes = 0;
         for (std::size_t local = 0; local < wave_count; ++local) {
             const ParseBlock& block = blocks[wave[local]];
             const std::size_t size = block.data.size();
+            const bool cost_aware = block.params.search_all_reps != 0;
+            const bool optimal = block.params.parse_mode == 1 && cost_aware;
+            const bool priced = cost_aware && !optimal;
             data_offsets[local] = data_bytes;
             data_bytes += align_up(size);
             chain_offsets[local] = chain_bytes;
             chain_bytes += align_up(size * sizeof(detail::LzChainMatch));
-            if (block.params.search_all_reps != 0) {
+            if (cost_aware) {
                 prev_offsets[local] = prev_bytes;
                 prev_bytes += align_up(size * sizeof(std::uint32_t));
+                prev4_offsets[local] = prev4_bytes;
+                prev4_bytes += align_up(size * sizeof(std::uint32_t));
             }
             token_capacities[local] = capacities[wave[local]];
             token_offsets[local] = token_bytes;
             token_bytes += detail::token_arena_bytes(token_capacities[local]);
+            dp_offsets[local] = dp_bytes;
+            if (optimal) {
+                const std::size_t bytes = detail::lz_optimal_scratch_bytes(block.params.optimal_window);
+                dp_bytes_per_block[local] = static_cast<std::uint32_t>(bytes);
+                dp_bytes += align_up(bytes);
+            } else if (priced) {
+                const std::size_t bytes = detail::lz_priced_scratch_bytes();
+                dp_bytes_per_block[local] = static_cast<std::uint32_t>(bytes);
+                dp_bytes += align_up(bytes);
+            } else {
+                dp_bytes_per_block[local] = 0;
+            }
         }
         const std::size_t data_region = 0;
         const std::size_t chain_region = data_region + align_up(data_bytes);
         const std::size_t prev_region = chain_region + align_up(chain_bytes);
-        const std::size_t token_region = prev_region + align_up(prev_bytes);
-        const std::size_t counts_region = token_region + align_up(token_bytes);
+        const std::size_t prev4_region = prev_region + align_up(prev_bytes);
+        const std::size_t token_region = prev4_region + align_up(prev4_bytes);
+        const std::size_t dp_region = token_region + align_up(token_bytes);
+        const std::size_t counts_region = dp_region + align_up(dp_bytes);
         const std::size_t errors_region =
             counts_region + align_up(wave_count * sizeof(std::uint32_t));
         // One full array worth of room for each descriptor list (the split is
@@ -156,8 +180,10 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
             errors_region + align_up(wave_count * sizeof(std::uint32_t));
         const std::size_t priced_blocks_region =
             blocks_region + align_up(wave_count * sizeof(detail::LzDecideBlock));
-        const std::size_t total_bytes =
+        const std::size_t optimal_blocks_region =
             priced_blocks_region + align_up(wave_count * sizeof(detail::LzDecideBlock));
+        const std::size_t total_bytes =
+            optimal_blocks_region + align_up(wave_count * sizeof(detail::LzDecideBlock));
 
         detail::record_token_arena(token_bytes, total_bytes);
         core::Result<DeviceBuffer, core::ResourceError> scratch =
@@ -184,12 +210,15 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
 
         std::vector<detail::LzDecideBlock> host_blocks;
         std::vector<detail::LzDecideBlock> host_priced_blocks;
+        std::vector<detail::LzDecideBlock> host_optimal_blocks;
         host_blocks.reserve(wave_count);
         host_priced_blocks.reserve(wave_count);
+        host_optimal_blocks.reserve(wave_count);
         for (std::size_t local = 0; local < wave_count; ++local) {
             const std::size_t index = wave[local];
             const ParseBlock& block = blocks[index];
             const bool cost_aware = block.params.search_all_reps != 0;
+            const bool optimal = block.params.parse_mode == 1 && cost_aware;
             if (const core::ResourceError error =
                     upload(base + data_region + data_offsets[local], block.data.data(),
                            block.data.size());
@@ -209,6 +238,12 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
                     error != core::ResourceError::kOk) {
                     return error;
                 }
+                if (const core::ResourceError error = upload(
+                        base + prev4_region + prev4_offsets[local], tables[index].prev4.data(),
+                        tables[index].prev4.size() * sizeof(std::uint32_t));
+                    error != core::ResourceError::kOk) {
+                    return error;
+                }
             }
 
             detail::LzDecideBlock descriptor;
@@ -216,8 +251,14 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
             descriptor.size = static_cast<std::uint32_t>(block.data.size());
             descriptor.chain = reinterpret_cast<const detail::LzChainMatch*>(
                 base + chain_region + chain_offsets[local]);
-            descriptor.prev = reinterpret_cast<const std::uint32_t*>(
-                base + prev_region + prev_offsets[local]);
+            descriptor.prev = cost_aware
+                                  ? reinterpret_cast<const std::uint32_t*>(
+                                        base + prev_region + prev_offsets[local])
+                                  : nullptr;
+            descriptor.prev4 = cost_aware
+                                   ? reinterpret_cast<const std::uint32_t*>(
+                                         base + prev4_region + prev4_offsets[local])
+                                   : nullptr;
             descriptor.max_chain = block.params.max_chain;
             descriptor.nice_len = block.params.nice_len;
             descriptor.lazy = block.params.lazy;
@@ -225,12 +266,21 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
             descriptor.max_match = block.params.max_match;
             descriptor.rep = block.params.rep ? 1 : 0;
             descriptor.search_all_reps = block.params.search_all_reps ? 1 : 0;
+            descriptor.parse_mode = block.params.parse_mode;
+            descriptor.lit_ctx_bits = block.params.lit_ctx_bits;
+            descriptor.optimal_window = block.params.optimal_window;
+            descriptor.dp_scratch = dp_bytes_per_block[local] != 0
+                                        ? (base + dp_region + dp_offsets[local])
+                                        : nullptr;
+            descriptor.dp_scratch_bytes = dp_bytes_per_block[local];
             descriptor.tokens = reinterpret_cast<detail::LzParseToken*>(
                 base + token_region + token_offsets[local]);
             descriptor.token_capacity = token_capacities[local];
             descriptor.token_count = counts + local;
             descriptor.error = errors + local;
-            if (cost_aware) {
+            if (optimal) {
+                host_optimal_blocks.push_back(descriptor);
+            } else if (cost_aware) {
                 host_priced_blocks.push_back(descriptor);
             } else {
                 host_blocks.push_back(descriptor);
@@ -264,6 +314,16 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
                 return error;
             }
         }
+        auto* const optimal_descriptors =
+            reinterpret_cast<detail::LzDecideBlock*>(base + optimal_blocks_region);
+        if (!host_optimal_blocks.empty()) {
+            if (const core::ResourceError error = upload(
+                    optimal_descriptors, host_optimal_blocks.data(),
+                    host_optimal_blocks.size() * sizeof(detail::LzDecideBlock));
+                error != core::ResourceError::kOk) {
+                return error;
+            }
+        }
 
         // --- Launch --------------------------------------------------------
         detail::LzDecideLaunchArgs args;
@@ -271,6 +331,8 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         args.block_count = static_cast<std::uint32_t>(host_blocks.size());
         args.priced_blocks = host_priced_blocks.empty() ? nullptr : priced_descriptors;
         args.priced_block_count = static_cast<std::uint32_t>(host_priced_blocks.size());
+        args.optimal_blocks = host_optimal_blocks.empty() ? nullptr : optimal_descriptors;
+        args.optimal_block_count = static_cast<std::uint32_t>(host_optimal_blocks.size());
         args.stream = stream.handle();
 
         cudaEvent_t start = nullptr;
@@ -351,7 +413,17 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_decid
         rest.reserve(pending.size());
         std::size_t wave_token_bytes = 0;
         for (const std::size_t index : pending) {
-            const std::size_t bytes = detail::token_arena_bytes(capacities[index]);
+            const std::size_t arena_bytes = detail::token_arena_bytes(capacities[index]);
+            const bool cost_aware = blocks[index].params.search_all_reps != 0;
+            const bool optimal = blocks[index].params.parse_mode == 1 && cost_aware;
+            const bool priced = cost_aware && !optimal;
+            std::size_t dp_bytes = 0;
+            if (optimal) {
+                dp_bytes = align_up(detail::lz_optimal_scratch_bytes(blocks[index].params.optimal_window));
+            } else if (priced) {
+                dp_bytes = align_up(detail::lz_priced_scratch_bytes());
+            }
+            const std::size_t bytes = arena_bytes + dp_bytes;
             if (!wave.empty() && !detail::token_arena_wave_fits(wave_token_bytes, bytes)) {
                 rest.push_back(index);
                 continue;

@@ -49,8 +49,8 @@ public:
 // Resource context handed to the codec adapters. `rans_backend` (not owned)
 // lets the DGLZ decoder offload the rANS entropy stage to an accelerator;
 // `dglz2_backend` does the same for the whole DGLZ2 block decode (entropy plus
-// LZ reconstruction). nullptr keeps the CPU path. The owner must outlive every
-// decode call.
+// LZ reconstruction) and is forwarded to nested MEDIA DGLZ2 recipe streams.
+// nullptr keeps the CPU path. The owner must outlive every decode call.
 struct CodecContext {
     codec::dglz::RansBackend* rans_backend = nullptr;
     codec::dglz2::BlockBackend* dglz2_backend = nullptr;
@@ -70,6 +70,13 @@ using ValidateParamsFn = Status (*)(std::span<const std::byte> params);
 using CompressFn = Status (*)(std::span<const std::byte> data, bool max_preset,
                               std::vector<std::byte>& out);
 
+// Optional writer hook for codecs that need per-block metadata. The legacy
+// CompressFn remains the dispatch path for every codec without this hook.
+using ContextCompressFn = Status (*)(std::span<const std::byte> data, bool max_preset,
+                                      std::span<const std::byte> block_context,
+                                      std::span<const std::byte> alternate_context,
+                                      std::vector<std::byte>& out);
+
 // Serialises the parameter block describing a block encoded with the given
 // preset into `out`. Uses the codec's noexcept encode overload, so an
 // allocation failure is reported as a Status (kOutOfMemory) instead of
@@ -87,6 +94,7 @@ struct CodecEntry {
     // Writer side; nullptr when the codec is read-only.
     CompressFn compress = nullptr;
     EncodeParamsFn encode_params = nullptr;
+    ContextCompressFn compress_with_context = nullptr;
 };
 
 // nullptr for codec ids this build does not know.

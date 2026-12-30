@@ -31,6 +31,49 @@ __device__ std::uint32_t hash5(const std::uint8_t* data, std::uint32_t position,
     return mixed >> (32 - hash_bits);
 }
 
+__device__ inline void atomic_max_u32(std::uint32_t* address, std::uint32_t value) {
+    std::uint32_t old = *address;
+    for (;;) {
+        if (old != kNil && old >= value) {
+            return;
+        }
+        const std::uint32_t assumed = old;
+        old = atomicCAS(address, assumed, value);
+        if (old == assumed) {
+            return;
+        }
+    }
+}
+
+// hash4[p] for every position, kNil where the 4-byte hash does not fit.
+__global__ void hash4_kernel(const LzHashChain* __restrict__ blocks) {
+    const LzHashChain block = blocks[blockIdx.x];
+    const std::uint32_t stride = gridDim.x * blockDim.x;
+    for (std::uint32_t position = blockIdx.x * blockDim.x + threadIdx.x;
+         position < block.size; position += stride) {
+        if (static_cast<std::size_t>(position) + 4 > block.size) {
+            block.hash[position] = kNil;
+            continue;
+        }
+        std::uint32_t low = 0;
+        for (int index = 0; index < 4; ++index) {
+            low |= static_cast<std::uint32_t>(block.data[position + index]) << (8 * index);
+        }
+        block.hash[position] = (low * 0x9E3779B1u) >> (32 - block.hash_bits);
+    }
+}
+
+// Clear histogram offsets for a (possibly smaller) bucket count.
+__global__ void clear_offsets_kernel(const LzHashChain* __restrict__ blocks) {
+    const LzHashChain block = blocks[blockIdx.x];
+    const std::uint32_t buckets = 1u << block.hash_bits;
+    const std::uint32_t stride = gridDim.x * blockDim.x;
+    for (std::uint32_t bucket = blockIdx.x * blockDim.x + threadIdx.x; bucket < buckets;
+         bucket += stride) {
+        block.offsets[bucket] = 0;
+    }
+}
+
 // hash[p] for every position, kNil where the 5-byte hash does not fit.
 __global__ void hash_kernel(const LzHashChain* __restrict__ blocks) {
     const LzHashChain block = blocks[blockIdx.x];
@@ -199,6 +242,22 @@ cudaError_t lz_hash_chain_launch(const LzHashChainLaunchArgs& args) {
     scatter_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
     sort_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
     head_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
+    prev_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
+    return cudaGetLastError();
+}
+
+cudaError_t lz_hash_chain4_launch(const LzHashChainLaunchArgs& args) {
+    if (args.block_count == 0) {
+        return cudaSuccess;
+    }
+    const dim3 grid(args.block_count);
+    const dim3 threads(kThreads);
+    hash4_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
+    clear_offsets_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
+    histogram_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
+    scan_kernel<<<grid, kScanThreads, 0, args.stream>>>(args.blocks);
+    scatter_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
+    sort_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
     prev_kernel<<<grid, threads, 0, args.stream>>>(args.blocks);
     return cudaGetLastError();
 }

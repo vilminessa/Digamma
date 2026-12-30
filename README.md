@@ -19,8 +19,8 @@ and archives use the `.v6` extension.
   (see [docs/DGLZ.md](docs/DGLZ.md)), plus the second-generation DGLZ2 codec
   (id `0x11`, see [docs/DGLZ2.md](docs/DGLZ2.md)); solid blocks, per-block codec
   ids, STORE fallback. `-mx=0..9` selects store/fast/max presets, and
-  `--codec=<store|dglz|dglz2>` picks the block codec explicitly (the default
-  stays DGLZ v1).
+  `--codec=<store|dglz|dglz2|media>` picks the block codec explicitly; `media`
+  (`0x12`) is opt-in and the default stays DGLZ v1.
 - **Extraction**: safe path validation (no escapes from the output directory),
   overwrite modes (`ask`, `all`, `skip`, `rename`, `rename-new`, `none`),
   atomic file publication, include/exclude wildcards, mtime restoration. Hard

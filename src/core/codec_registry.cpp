@@ -11,9 +11,12 @@
 #include "digamma/codec/dglz/params.hpp"
 #include "digamma/codec/dglz2/dglz2.hpp"
 #include "digamma/codec/dglz2/params.hpp"
+#include "digamma/codec/media/media.hpp"
 #include "digamma/core/writer.hpp"
 #include "digamma/format/constants.hpp"
 #include "error_map.hpp"
+#include "payload.hpp"
+#include "png_segment.hpp"
 
 namespace digamma::core::detail {
 namespace {
@@ -155,16 +158,96 @@ Status dglz2_encode_params(bool max_preset, std::vector<std::byte>& out) {
                         "DGLZ2 parameters");
 }
 
+// --- MEDIA (0x12) ----------------------------------------------------------
+
+Status media_decompress(std::span<const std::byte> payload, std::uint32_t uncompressed_size,
+                        std::span<const std::byte> params, const CodecContext& context,
+                        std::vector<std::byte>& out) {
+    if (params.empty()) {
+        return Status(CoreError::kInvalidArgument, "MEDIA parameters are required");
+    }
+    codec::media::Params parsed;
+    const codec::Status parsed_status = codec::media::decode_params(params, parsed);
+    if (parsed_status != codec::Status::kOk) {
+        return codec_status(parsed_status, "MEDIA parameters");
+    }
+    codec::media::Result result = codec::media::detail::decompress_with_backend(
+        payload, uncompressed_size, parsed, codec::dglz2::kMaxBlockSize,
+        context.dglz2_backend);
+    if (result.status != codec::Status::kOk) {
+        return codec_status(result.status, "MEDIA decompression");
+    }
+    out = std::move(result.bytes);
+    return {};
+}
+
+Status media_validate_params(std::span<const std::byte> params) {
+    codec::media::Params parsed;
+    const codec::Status status = codec::media::decode_params(params, parsed);
+    if (status != codec::Status::kOk) {
+        return codec_status(status, "MEDIA parameters");
+    }
+    return {};
+}
+
+codec::media::Config media_config(bool max_preset) {
+    codec::media::Config config;
+    config.inner.max = max_preset;
+    return config;
+}
+
+Status media_compress(std::span<const std::byte> data, bool max_preset,
+                      std::vector<std::byte>& out) {
+    codec::media::Result result =
+        codec::media::compress_v2_recipe0(data, media_config(max_preset));
+    if (result.status != codec::Status::kOk) {
+        return codec_status(result.status, "MEDIA compression");
+    }
+    out = std::move(result.bytes);
+    return {};
+}
+
+Status media_compress_with_context(std::span<const std::byte> data, bool max_preset,
+                                   std::span<const std::byte> block_context,
+                                   std::span<const std::byte> alternate_context,
+    std::vector<std::byte>& out) {
+    codec::media::Result result;
+    if (block_context.empty()) {
+        result = codec::media::compress_v2_recipe0(data, media_config(max_preset));
+    } else if (!alternate_context.empty()) {
+        result = codec::media::detail::compress_png_segment_candidates(
+            data, block_context, alternate_context, media_config(max_preset));
+    } else {
+        result =
+            codec::media::detail::compress_png_segment(data, block_context, media_config(max_preset));
+    }
+    if (result.status != codec::Status::kOk) {
+        return codec_status(result.status, "MEDIA compression");
+    }
+    out = std::move(result.bytes);
+    return {};
+}
+
+Status media_encode_params(bool max_preset, std::vector<std::byte>& out) {
+    return codec_status(codec::media::encode_params(
+                            codec::media::params_of(media_config(max_preset)), out),
+                        "MEDIA parameters");
+}
+
 // --- Registry -------------------------------------------------------------
 
-constexpr std::array<CodecEntry, 3> kCodecs{{
-    // id, name, decompress, validate, params_required, compress, encode_params
+constexpr std::array<CodecEntry, 4> kCodecs{{
+    // id, name, decompress, validate, params_required, compress, encode_params,
+    // optional context-aware compressor
     CodecEntry{format::kCodecStore, "store", &store_decompress, &store_validate_params, false,
-               nullptr, nullptr},
+               nullptr, nullptr, nullptr},
     CodecEntry{format::kCodecDglz, "dglz", &dglz_decompress, &dglz_validate_params, false,
-               &dglz_compress, &dglz_encode_params},
+               &dglz_compress, &dglz_encode_params, nullptr},
     CodecEntry{codec::dglz2::kCodecDglz2, "dglz2", &dglz2_decompress, &dglz2_validate_params,
-               true, &dglz2_compress, &dglz2_encode_params},
+               true, &dglz2_compress, &dglz2_encode_params, nullptr},
+    CodecEntry{codec::media::kCodecMedia, "media", &media_decompress,
+               &media_validate_params, true, &media_compress, &media_encode_params,
+               &media_compress_with_context},
 }};
 
 }  // namespace

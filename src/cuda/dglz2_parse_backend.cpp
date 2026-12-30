@@ -17,6 +17,7 @@
 #include "cuda_util.hpp"
 #include "digamma/codec/detail/dglz2/match_finder.hpp"
 #include "digamma/cuda/lz_parse.hpp"
+#include "lz_internal.hpp"
 #include "token_arena.hpp"
 
 namespace digamma::cuda {
@@ -43,14 +44,21 @@ using detail::DeviceGuard;
 //    token_arena.hpp) and only doubles for a block whose parse overflows it,
 //    up to the old worst case. The estimate uses the initial arena, plus a
 //    constant for the 256-byte region alignment and the descriptors.
-[[nodiscard]] std::uint64_t parse_estimate(std::size_t size, std::uint32_t hash_bits) noexcept {
+//  - optimal: one DpNode[optimal_window+1] scratch buffer per block.
+[[nodiscard]] std::uint64_t parse_estimate(std::size_t size, std::uint32_t hash_bits,
+                                          bool optimal, std::uint32_t optimal_window) noexcept {
     const std::uint64_t positions = size;
     const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
-    const std::uint64_t match_finder = 17 * positions + 12 * buckets;
-    const std::uint64_t decide_staging = 13 * positions;
+    // match finder: data+hash+sorted+temp+prev+prev4 (6*u32/pos) + offsets/cursor/head buckets
+    // plus lengths+distances during find_best: 21 * positions + 12 * buckets.
+    const std::uint64_t match_finder = 21 * positions + 12 * buckets;
+    // decision: data + chain matches + prev + prev4 (cost-aware) + token arena.
+    const std::uint64_t decide_staging = 17 * positions;
     const std::uint64_t token_arena =
         detail::token_arena_bytes(detail::initial_token_capacity(size));
-    return std::max(match_finder, decide_staging + token_arena) + 65536;
+    const std::uint64_t dp =
+        optimal ? static_cast<std::uint64_t>(detail::lz_optimal_scratch_bytes(optimal_window)) : 0;
+    return std::max(match_finder, decide_staging + token_arena + dp) + 65536;
 }
 
 class CudaParseBackend final : public codec::dglz2::ParseBackend {
@@ -73,18 +81,32 @@ public:
         // from the hash chain), but it cannot tell the cost modes apart: it is
         // cost-aware exactly when search_all_reps is set. So the backend only
         // declines what it would not reproduce: a cost_mode that disagrees with
-        // that mirror and the optimal DP. The codec then falls back to the CPU
-        // parser and the payload stays identical whichever backend is used.
+        // that mirror. Optimal mode (windowed DP) is supported when cost-aware.
+        // The codec then falls back to the CPU parser and the payload stays
+        // identical whichever backend is used.
         const bool cpu_cost_aware =
             job.options.cost_mode == codec::dglz2::CostMode::kOn ||
             (job.options.cost_mode == codec::dglz2::CostMode::kAuto &&
              job.options.search_all_reps);
         const bool kernel_cost_aware = job.options.search_all_reps;
-        if (cpu_cost_aware != kernel_cost_aware ||
-            job.options.parse_mode == codec::dglz2::ParseMode::kOptimal) {
+        if (cpu_cost_aware != kernel_cost_aware) {
             return {BackendError::kDeclined, Status::kOk};
         }
-        if (!budget_allows(parse_estimate(job.data.size(), hash_bits))) {
+        const bool optimal = job.options.parse_mode == codec::dglz2::ParseMode::kOptimal &&
+                             cpu_cost_aware;
+        // Only optimal/greedy are representable; unknown modes decline.
+        if (job.options.parse_mode != codec::dglz2::ParseMode::kAuto &&
+            job.options.parse_mode != codec::dglz2::ParseMode::kGreedy &&
+            job.options.parse_mode != codec::dglz2::ParseMode::kOptimal) {
+            return {BackendError::kDeclined, Status::kOk};
+        }
+        // Optimal without cost-aware is not a max-config case we support;
+        // CPU would return the greedy pass anyway, but keep behavior explicit.
+        if (job.options.parse_mode == codec::dglz2::ParseMode::kOptimal && !cpu_cost_aware) {
+            return {BackendError::kDeclined, Status::kOk};
+        }
+        if (!budget_allows(parse_estimate(job.data.size(), hash_bits, optimal,
+                                          job.options.optimal_window))) {
             return {BackendError::kDeclined, Status::kOk};
         }
 
@@ -98,6 +120,10 @@ public:
         params.max_match = job.options.max_match;
         params.rep = job.options.rep;
         params.search_all_reps = job.options.search_all_reps;
+        params.parse_mode = optimal ? 1 : 0;
+        params.optimal_window = job.options.optimal_window;
+
+        params.lit_ctx_bits = job.options.lit_ctx_bits;
 
         const ParseBlock block{job.data, params};
         auto parsed = lz_decide_blocks(std::span<const ParseBlock>(&block, 1), stream_);

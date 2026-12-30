@@ -323,6 +323,7 @@ TEST(validate_codec) {
     REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=store"}).ok());
     REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=dglz"}).ok());
     REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=dglz2"}).ok());
+    REQUIRE(check({"dgm", "a", "archive.v6", "file.txt", "--codec=media"}).ok());
 
     // An unknown name is a usage error, not a silent fallback to the default.
     const ValidationResult unknown =
@@ -726,6 +727,33 @@ TEST(run_cli_add_codec_selection) {
     REQUIRE_EQ(run({"dgm", "x", dglz2_archive.c_str(), "-o", out_dir.c_str(), "-y"}).code,
                ExitCode::kOk);
     REQUIRE_EQ(read_file(temp.path() / "out" / "data.txt"), data);
+
+    // MEDIA is selected only explicitly and requires reader revision 7 when a
+    // compressed MEDIA block is actually present.
+    const std::string media_archive = temp.utf8() + "/media.v6";
+    REQUIRE_EQ(run({"dgm", "a", "--codec=media", media_archive.c_str(), file.c_str()}).code,
+               ExitCode::kOk);
+    const RunResult media_info = run({"dgm", "i", media_archive.c_str()});
+    REQUIRE_EQ(media_info.code, ExitCode::kOk);
+    REQUIRE(contains(media_info.out, "codec media (id 0x12, params 24 B)"));
+    REQUIRE(contains(media_info.out, "min reader 7"));
+    REQUIRE_EQ(run({"dgm", "t", media_archive.c_str()}).code, ExitCode::kOk);
+    const std::string media_out = temp.utf8() + "/media-out";
+    REQUIRE_EQ(run({"dgm", "x", media_archive.c_str(), "-o", media_out.c_str(), "-y"}).code,
+               ExitCode::kOk);
+    REQUIRE_EQ(read_file(temp.path() / "media-out" / "data.txt"), data);
+
+    // A selected MEDIA codec with STORE-only compression does not require
+    // revision 7 and does not add a MEDIA codec-table entry.
+    const std::string media_store_archive = temp.utf8() + "/media-store.v6";
+    REQUIRE_EQ(run({"dgm", "a", "--codec=media", "-mx=0", media_store_archive.c_str(),
+                    file.c_str()})
+                   .code,
+               ExitCode::kOk);
+    const RunResult media_store_info = run({"dgm", "i", media_store_archive.c_str()});
+    REQUIRE_EQ(media_store_info.code, ExitCode::kOk);
+    REQUIRE(contains(media_store_info.out, "min reader 6"));
+    REQUIRE(contains(media_store_info.out, "codecs: none"));
 
     // No --codec keeps the DGLZ v1 default.
     const std::string default_archive = temp.utf8() + "/default.v6";

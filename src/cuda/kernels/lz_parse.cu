@@ -31,13 +31,18 @@ __device__ void parse_block(const LzParseBlock& block, lzpass::PriceModel& price
     const std::uint8_t* const data = block.data;
     const std::uint32_t total = block.size;
     std::uint32_t* const head = block.head;
+    std::uint32_t* const head4 = block.head4;
     std::uint32_t* const prev = block.prev;
+    const std::uint32_t hash4_bits = block.hash_bits - 2;
 
-    const auto hash5 = [&](std::uint32_t position) {
+    const auto load_u32 = [&](std::uint32_t position) {
         std::uint32_t low = 0;
         for (int index = 0; index < 4; ++index) {
             low |= static_cast<std::uint32_t>(data[position + index]) << (8 * index);
         }
+        return low;
+    };
+    const auto hash5 = [&](std::uint32_t position, std::uint32_t low) {
         const std::uint32_t high = data[position + 4];
         const std::uint32_t mixed = (low * 0x9E3779B1u) ^ (high * 0x85EBCA77u);
         return mixed >> (32 - block.hash_bits);
@@ -52,17 +57,31 @@ __device__ void parse_block(const LzParseBlock& block, lzpass::PriceModel& price
         for (std::uint32_t bucket = 0; bucket < (1u << block.hash_bits); ++bucket) {
             head[bucket] = kNil;
         }
+        if (head4 != nullptr) {
+            for (std::uint32_t bucket = 0; bucket < (1u << hash4_bits); ++bucket) {
+                head4[bucket] = kNil;
+            }
+        }
     };
-    const auto chain_head = [&](std::uint32_t position) { return head[hash5(position)]; };
+    const auto chain_head = [&](std::uint32_t position) {
+        return head[hash5(position, load_u32(position))];
+    };
     const auto next_link = [&](std::uint32_t candidate) { return prev[candidate]; };
     const auto prepare = [&](std::uint32_t position) {
         const std::uint32_t limit = position > total ? total : position;
         while (inserted < limit) {
             const std::uint32_t current = inserted++;
+            if (static_cast<std::size_t>(current) + 4 > total) {
+                continue;  // no full 4-byte hash near the end, but still inserted
+            }
+            const std::uint32_t low = load_u32(current);
+            if (head4 != nullptr) {
+                head4[(low * 0x9E3779B1u) >> (32 - hash4_bits)] = current;
+            }
             if (static_cast<std::size_t>(current) + 5 > total) {
                 continue;  // no full 5-byte hash near the end, but still inserted
             }
-            const std::uint32_t hash = hash5(current);
+            const std::uint32_t hash = hash5(current, low);
             prev[current] = head[hash];
             head[hash] = current;
         }
@@ -71,6 +90,8 @@ __device__ void parse_block(const LzParseBlock& block, lzpass::PriceModel& price
     PassParams params;
     params.data = data;
     params.total = total;
+    params.head4 = block.head4;
+    params.hash4_bits = hash4_bits;
     params.max_chain = block.max_chain;
     params.nice_len = block.nice_len;
     params.lazy = block.lazy;
@@ -78,6 +99,7 @@ __device__ void parse_block(const LzParseBlock& block, lzpass::PriceModel& price
     params.max_match = block.max_match;
     params.rep = block.rep != 0;
     params.search_all_reps = block.search_all_reps != 0;
+    params.lit_ctx_bits = block.lit_ctx_bits;
 
     const PassResult result = lzpass::parse_with_prices(
         params, block.tokens, block.token_capacity, prices, histograms, reset, chain_head,
@@ -86,15 +108,44 @@ __device__ void parse_block(const LzParseBlock& block, lzpass::PriceModel& price
     block.error[0] = result.failed ? 1u : 0u;
 }
 
-__global__ void lz_parse_kernel(const LzParseBlock* __restrict__ blocks) {
-    // Shared memory holds the price model and its histograms: one thread per
-    // block means the whole block's shared memory is free.
-    __shared__ lzpass::PriceModel prices;
-    __shared__ lzpass::Histograms histograms;
-    if (threadIdx.x != 0) {
+__global__ void lz_parse_kernel(const LzParseBlock* __restrict__ blocks,
+                                std::uint32_t block_count) {
+    const std::uint32_t index = blockIdx.x;
+    if (threadIdx.x != 0 || index >= block_count) {
         return;  // phase 1: one thread per block
     }
-    parse_block(blocks[blockIdx.x], prices, histograms);
+    const LzParseBlock& block = blocks[index];
+    // Only the priced pass needs model/histogram scratch.
+    if (block.search_all_reps != 0) {
+        if (block.scratch == nullptr || block.scratch_bytes < lz_priced_scratch_bytes()) {
+            block.token_count[0] = 0;
+            block.error[0] = 1;
+            return;
+        }
+        auto* const base = static_cast<std::uint8_t*>(block.scratch);
+        auto* prices = reinterpret_cast<lzpass::PriceModel*>(base);
+        auto* histograms =
+            reinterpret_cast<lzpass::Histograms*>(base + lz_priced_histograms_offset());
+        parse_block(block, *prices, *histograms);
+        return;
+    }
+    // Non-priced path: no model/histograms needed.
+    lzpass::PriceModel* prices = nullptr;
+    lzpass::Histograms* histograms = nullptr;
+    // Provide dummy refs via scratch if available, else use a minimal stack path.
+    // parse_with_prices will not touch them when search_all_reps is false.
+    if (block.scratch != nullptr && block.scratch_bytes >= lz_priced_scratch_bytes()) {
+        auto* const base = static_cast<std::uint8_t*>(block.scratch);
+        prices = reinterpret_cast<lzpass::PriceModel*>(base);
+        histograms =
+            reinterpret_cast<lzpass::Histograms*>(base + lz_priced_histograms_offset());
+    } else {
+        // Should not happen (host allocates), but keep safe.
+        block.token_count[0] = 0;
+        block.error[0] = 1;
+        return;
+    }
+    parse_block(block, *prices, *histograms);
 }
 
 }  // namespace
@@ -103,7 +154,7 @@ cudaError_t lz_parse_launch(const LzParseLaunchArgs& args) {
     if (args.block_count == 0) {
         return cudaSuccess;  // nothing to launch; the host already handles this
     }
-    lz_parse_kernel<<<args.block_count, 1, 0, args.stream>>>(args.blocks);
+    lz_parse_kernel<<<args.block_count, 1, 0, args.stream>>>(args.blocks, args.block_count);
     return cudaGetLastError();
 }
 

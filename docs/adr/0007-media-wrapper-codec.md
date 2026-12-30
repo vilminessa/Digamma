@@ -1,7 +1,7 @@
 # 0007 Media wrapper codec
 
-- Status: Accepted (the wrapper payload and recipe 0 are implemented in
-  `src/codec/media`; the container registration is a separate PR)
+- Status: Accepted and implemented (`0x12` registry, writer and reader support;
+  payload v1 compatibility and v2 recipes 0/1)
 - Date: 2026-12-22
 
 ## Context
@@ -30,7 +30,8 @@ optionally.
 Use **`0x12`** as a **media wrapper** codec with a self-describing, versioned
 payload. The normative payload rules are `docs/MEDIA.md`.
 
-* **Self-describing and versioned.** The payload starts with `u8 version` (1)
+* **Self-describing and versioned.** Legacy payloads use `u8 version` 1; the
+  writer emits version 2
   and `u8 flags` (reserved), then a varint entry count and the entry table.
   An unknown version, flag bit or recipe is `kUnsupported`: a reader never
   guesses at a layout it does not know.
@@ -60,9 +61,17 @@ payload. The normative payload rules are `docs/MEDIA.md`.
   licensed codecs, with the dependency recorded in `THIRD_PARTY_NOTICES.md`
   (ADR 0005). The CPU build and recipe 0 never depend on one.
 
-The container registration (`docs/FORMAT.md` §11, `codec_registry`,
-`archive_writer`) is a separate cross-zone PR. This ADR and `docs/MEDIA.md`
-define the payload and the meaning of the id.
+* **Opt-in writer and capability.** Empty codec selection keeps DGLZ v1. MEDIA
+  is chosen only explicitly; the writer requires reader revision 7 when a
+  compressed MEDIA recipe-0 or M2PN schema-1 block is committed, and revision 8
+  when schema 2 is committed. A MEDIA selection that produces only STORE blocks
+  keeps the revision-6 minimum and omits the MEDIA table entry.
+* **Bounded PNG transform.** Static PNG files with supported stored-DEFLATE
+  streams can be planned into independent ranges, capped at the requested block
+  target and 256 MiB. The additive RGB16 schema-2 layout is limited to static,
+  non-interlaced, color-type-2, bit-depth-16 PNGs. The writer compares the full
+  schema-1 recipe-1, schema-2 recipe-1 and recipe-0 payloads and keeps only a
+  strictly smaller candidate.
 
 ## Consequences
 

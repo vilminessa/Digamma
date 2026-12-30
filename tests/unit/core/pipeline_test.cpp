@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "digamma/core/archive.hpp"
+#include "digamma/format/constants.hpp"
 #include "test.hpp"
 
 namespace {
@@ -181,6 +182,12 @@ TEST(writer_is_deterministic_across_thread_counts) {
         digamma::core::inspect_archive(single);
     REQUIRE(info.ok());
     REQUIRE(info.value().block_count > 1);
+    REQUIRE(info.value().solid);
+    REQUIRE_EQ(info.value().default_block_size, std::uint32_t{256u * 1024u});
+    REQUIRE(std::any_of(info.value().codecs.begin(), info.value().codecs.end(),
+                        [](const digamma::core::CodecSummary& codec) {
+                            return codec.codec_id == digamma::format::kCodecDglz;
+                        }));
 }
 
 TEST(writer_parallel_extract_matches_sequential) {

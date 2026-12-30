@@ -303,13 +303,13 @@ TEST(format_version_policy) {
     REQUIRE(!wrong_family.ok());
     REQUIRE(wrong_family.error() == FormatError::kBadVersion);
 
-    // min_reader_version 6 (the current capability) is accepted.
+    // Revision 8 is the current reader capability and is accepted.
     archive = build_empty_archive();
     REQUIRE(ArchiveReader::open(archive).ok());
     patch_header(archive, [](FileHeader& header) { header.min_reader_version = kReaderCapability; });
     REQUIRE(ArchiveReader::open(archive).ok());
 
-    // min_reader_version 7 needs a newer reader than this one.
+    // Revision 9 needs a newer reader than this one.
     patch_header(archive, [](FileHeader& header) { header.min_reader_version = kReaderCapability + 1; });
     const Result<ArchiveReader> too_new = ArchiveReader::open(archive);
     REQUIRE(!too_new.ok());

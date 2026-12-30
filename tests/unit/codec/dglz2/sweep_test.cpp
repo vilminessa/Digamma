@@ -75,6 +75,7 @@ namespace digamma::codec::dglz2 {
 }  // namespace digamma::codec::dglz2
 
 #define compress sweep_probe_compress
+#define compress_with_match_finder sweep_probe_compress_with_match_finder
 #define compress_into sweep_probe_compress_into
 #define decode_token_streams sweep_probe_decode_token_streams
 #define decompress sweep_probe_decompress
@@ -84,6 +85,7 @@ namespace digamma::codec::dglz2 {
 #define reconstruct sweep_probe_reconstruct
 #include "dglz2.cpp"
 #undef compress
+#undef compress_with_match_finder
 #undef compress_into
 #undef decode_token_streams
 #undef decompress

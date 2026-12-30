@@ -32,11 +32,10 @@ inline constexpr uint16_t kFormatVersion = 6;
 
 // Highest min_reader_version this reader implements. The decoder accepts an
 // archive when min_reader_version <= kReaderCapability.
-inline constexpr uint16_t kReaderCapability = 6;
+inline constexpr uint16_t kReaderCapability = 8;
 
-// Value this writer puts into min_reader_version by default: the minimum a
-// reader must support for the features actually used. Every v1 feature needs
-// revision 6, so this equals kFormatVersion today.
+// Value this writer puts into min_reader_version by default. Per-archive
+// features that need a newer reader raise this field when actually used.
 inline constexpr uint16_t kWriterMinReaderVersion = 6;
 
 // ---------------------------------------------------------------------------

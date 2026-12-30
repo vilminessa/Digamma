@@ -9,6 +9,7 @@ digamma_set_warnings(digamma_test_support)
 # same CMake file.
 add_subdirectory(unit)
 add_subdirectory(roundtrip)
+add_subdirectory(slow)
 # The CLI tests run the dgm executable, which only exists when the CLI is
 # built (the root project allows tests without the CLI).
 if(DIGAMMA_BUILD_CLI)

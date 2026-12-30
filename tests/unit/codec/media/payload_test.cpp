@@ -24,6 +24,7 @@
 namespace {
 
 using digamma::codec::media::compress;
+using digamma::codec::media::compress_v2_recipe0;
 using digamma::codec::media::Config;
 using digamma::codec::media::decompress;
 using digamma::codec::media::detail::kMaxEntries;
@@ -312,6 +313,25 @@ TEST(golden_empty_payload) {
     REQUIRE(restored.bytes.empty());
 }
 
+TEST(v2_recipe0_helper_preserves_legacy_v1_compress) {
+    const std::vector<std::byte> raw = text_bytes(8192);
+    const Result legacy = compress(raw);
+    const Result v2 = compress_v2_recipe0(raw);
+    REQUIRE_EQ(legacy.status, Status::kOk);
+    REQUIRE_EQ(v2.status, Status::kOk);
+    REQUIRE_EQ(legacy.bytes[0], static_cast<std::byte>(kPayloadVersion));
+    REQUIRE_EQ(v2.bytes[0], static_cast<std::byte>(digamma::codec::media::kPayloadVersion2));
+
+    const Result old_decoded =
+        decompress(legacy.bytes, static_cast<std::uint32_t>(raw.size()), params_of(Config{}));
+    const Result new_decoded =
+        decompress(v2.bytes, static_cast<std::uint32_t>(raw.size()), params_of(Config{}));
+    REQUIRE_EQ(old_decoded.status, Status::kOk);
+    REQUIRE_EQ(new_decoded.status, Status::kOk);
+    REQUIRE(old_decoded.bytes == raw);
+    REQUIRE(new_decoded.bytes == raw);
+}
+
 TEST(golden_recipe0_dglz2_stream) {
     // Recipe 0 with the DGLZ2 stream (STREAM_STORED clear): the inner payload
     // is the DGLZ2 encoding of the single byte 0x5A, pinned once from the
@@ -402,7 +422,7 @@ TEST(corrupt_version_and_flags) {
     REQUIRE_EQ(compressed.status, Status::kOk);
 
     std::vector<std::byte> payload = compressed.bytes;
-    payload[0] = std::byte{2};  // unknown payload version
+    payload[0] = std::byte{3};  // unknown payload version (v2 is now defined)
     REQUIRE_EQ(decode_status(payload, 100), Status::kUnsupported);
 
     payload = compressed.bytes;

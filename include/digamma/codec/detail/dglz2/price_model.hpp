@@ -23,7 +23,9 @@ namespace digamma::price {
 
 constexpr std::uint32_t kMinMatch = 3;  // mirrors lz::kMinMatch
 
-constexpr std::size_t kContexts = 8;  // 2^3 LIT contexts
+// Maximum LIT contexts supported by the price model (lit_ctx_bits 0..8).
+constexpr std::size_t kMaxContexts = 256;  // 2^8
+constexpr std::size_t kContexts = 8;       // legacy 3-bit count (kept for compatibility)
 constexpr std::uint32_t kScaleBits = 12;
 constexpr std::uint32_t kScale = 1u << kScaleBits;
 
@@ -38,16 +40,17 @@ struct Candidate {
 };
 
 struct Model {
-    std::uint32_t lit[kContexts][256];
+    std::uint32_t lit[kMaxContexts][256];
     std::uint32_t ll[256];
     std::uint32_t ml[256];
     std::uint32_t rep[5];
     std::uint32_t distance[3][256];
     std::uint32_t literal_average;
+    std::uint8_t ctx_bits = 3;
 };
 
 struct Histograms {
-    std::uint64_t lit[kContexts][256];
+    std::uint64_t lit[kMaxContexts][256];
     std::uint64_t ll[256];
     std::uint64_t ml[256];
     std::uint64_t rep[5];
@@ -129,18 +132,25 @@ DIGAMMA_PRICE_FN void append_value_histogram(std::uint64_t* histogram, std::uint
     ++histogram[rest];
 }
 
-// Context of the literal at `position`: the high 3 bits of the previous
-// literal, like the LIT encoder with the default lit_ctx_bits.
+// Context of the literal at `position`: high bits of the previous literal.
+// 0..3 bits are exact; >=4 uses the same formula (no escape-selection), which
+// is an approximation of the encoder's order-1 model but matches its context.
 DIGAMMA_PRICE_FN std::uint8_t literal_context(const std::uint8_t* data,
-                                              std::uint32_t position) {
-    if (position == 0) {
+                                              std::uint32_t position,
+                                              std::uint8_t ctx_bits) {
+    if (position == 0 || ctx_bits == 0) {
         return 0;
     }
-    return static_cast<std::uint8_t>(data[position - 1] >> 5);
+    return static_cast<std::uint8_t>(data[position - 1] >> (8 - ctx_bits));
 }
 
-DIGAMMA_PRICE_FN void zero_histograms(Histograms& histograms) {
-    for (std::size_t context = 0; context < kContexts; ++context) {
+DIGAMMA_PRICE_FN std::size_t context_count_for(std::uint8_t ctx_bits) {
+    return std::size_t{1} << ctx_bits;
+}
+
+DIGAMMA_PRICE_FN void zero_histograms(Histograms& histograms, std::uint8_t ctx_bits) {
+    const std::size_t ctx_count = context_count_for(ctx_bits);
+    for (std::size_t context = 0; context < ctx_count; ++context) {
         for (std::size_t symbol = 0; symbol < 256; ++symbol) {
             histograms.lit[context][symbol] = 0;
         }
@@ -201,7 +211,7 @@ DIGAMMA_PRICE_FN std::uint32_t literal_price(const Model& prices,
     if (length == 0) {
         return 0;
     }
-    const std::uint8_t context = literal_context(data, position);
+    const std::uint8_t context = literal_context(data, position, prices.ctx_bits);
     const std::uint32_t first = prices.lit[context][data[position]];
     return first + (length - 1) * prices.literal_average;
 }
@@ -261,8 +271,9 @@ DIGAMMA_PRICE_FN bool better_by_price(const Candidate& candidate,
 template <typename Token>
 DIGAMMA_PRICE_FN void build_prices(const Token* tokens, std::uint32_t count,
                                    const std::uint8_t* data, Model& prices,
-                                   Histograms& histograms) {
-    zero_histograms(histograms);
+                                   Histograms& histograms, std::uint8_t ctx_bits) {
+    prices.ctx_bits = ctx_bits;
+    zero_histograms(histograms, ctx_bits);
 
     std::uint8_t previous = 0;
     for (std::uint32_t index = 0; index < count; ++index) {
@@ -270,7 +281,10 @@ DIGAMMA_PRICE_FN void build_prices(const Token* tokens, std::uint32_t count,
         if (static_cast<std::uint32_t>(token.kind) == 0) {
             for (std::uint32_t offset = 0; offset < token.length; ++offset) {
                 const std::uint8_t value = data[token.position + offset];
-                ++histograms.lit[static_cast<std::size_t>(previous >> 5)][value];
+                const std::uint8_t ctx = (ctx_bits == 0)
+                                             ? std::uint8_t{0}
+                                             : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
+                ++histograms.lit[static_cast<std::size_t>(ctx)][value];
                 previous = value;
             }
             append_value_histogram(histograms.ll, token.length);
@@ -288,8 +302,9 @@ DIGAMMA_PRICE_FN void build_prices(const Token* tokens, std::uint32_t count,
         }
     }
 
+    const std::size_t ctx_count = context_count_for(ctx_bits);
     std::uint64_t literals = 0;
-    for (std::size_t context = 0; context < kContexts; ++context) {
+    for (std::size_t context = 0; context < ctx_count; ++context) {
         fill_prices(histograms.lit[context], prices.lit[context], 256);
         for (std::size_t symbol = 0; symbol < 256; ++symbol) {
             literals += histograms.lit[context][symbol];
@@ -297,7 +312,7 @@ DIGAMMA_PRICE_FN void build_prices(const Token* tokens, std::uint32_t count,
     }
     // Weighted average literal price over the actual occurrences.
     std::uint64_t weighted = 0;
-    for (std::size_t context = 0; context < kContexts; ++context) {
+    for (std::size_t context = 0; context < ctx_count; ++context) {
         for (std::size_t symbol = 0; symbol < 256; ++symbol) {
             weighted += histograms.lit[context][symbol] * prices.lit[context][symbol];
         }
@@ -317,6 +332,7 @@ template <typename Token>
 DIGAMMA_PRICE_FN std::uint64_t token_price(const Token* tokens, std::uint32_t count,
                                            const std::uint8_t* data, const Model& prices,
                                            bool rep) {
+    const std::uint8_t ctx_bits = prices.ctx_bits;
     std::uint64_t price = 0;
     std::uint8_t previous = 0;
     for (std::uint32_t index = 0; index < count; ++index) {
@@ -325,7 +341,10 @@ DIGAMMA_PRICE_FN std::uint64_t token_price(const Token* tokens, std::uint32_t co
             price += value_price(prices.ll, token.length);
             for (std::uint32_t offset = 0; offset < token.length; ++offset) {
                 const std::uint8_t value = data[token.position + offset];
-                price += prices.lit[static_cast<std::size_t>(previous >> 5)][value];
+                const std::uint8_t ctx = (ctx_bits == 0)
+                                             ? std::uint8_t{0}
+                                             : static_cast<std::uint8_t>(previous >> (8 - ctx_bits));
+                price += prices.lit[ctx][value];
                 previous = value;
             }
         } else {

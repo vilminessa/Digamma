@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,6 +29,8 @@
 #include "digamma/format/footer.hpp"
 #include "digamma/format/metadata.hpp"
 #include "digamma/format/toc.hpp"
+#include "digamma/codec/media/media.hpp"
+#include "payload.hpp"
 #include "digamma/fs/file_io.hpp"
 #include "digamma/fs/path.hpp"
 #include "digamma/fs/walk.hpp"
@@ -38,6 +41,7 @@
 #include "error_map.hpp"
 #include "path_stat.hpp"
 #include "path_util.hpp"
+#include "writer_plan.hpp"
 
 namespace digamma::core {
 namespace {
@@ -269,6 +273,8 @@ void add_extent(std::vector<format::Extent>& extents, std::uint64_t block, std::
 struct PendingBlock {
     std::uint64_t index = 0;
     std::vector<std::byte> raw;
+    std::vector<std::byte> context;
+    std::vector<std::byte> alternate_context;
 };
 
 // One block after the compression stage: the payload to write (compressed or
@@ -282,6 +288,7 @@ struct FinishedBlock {
     std::uint32_t uncompressed_size = 0;
     std::uint32_t checksum = 0;
     std::size_t raw_bytes = 0;  // backpressure accounting
+    bool uses_media_schema2 = false;
 };
 
 // Solid block assembly with a parallel compression pipeline:
@@ -370,6 +377,36 @@ public:
         return {};
     }
 
+    // Adds one planned file range as its own block. Planned blocks never share
+    // a block with neighboring file data, and the per-block context travels
+    // with the job through the parallel compression pipeline.
+    Result<void> append_planned_block(std::span<const std::byte> data,
+                                      std::span<const std::byte> context,
+                                      std::span<const std::byte> alternate_context,
+                                      std::vector<format::Extent>& extents) {
+        if (data.empty() || data.size() > options_.block_size) {
+            return {CoreError::kInvalidArgument, "planned block is outside the configured size"};
+        }
+        if (const Result<void> flushed = flush(); !flushed.ok()) {
+            return flushed;
+        }
+        if (detail::is_cancelled(options_.cancel)) {
+            return cancelled();
+        }
+        PendingBlock job;
+        job.index = blocks_started_;
+        job.raw.assign(data.begin(), data.end());
+        job.context.assign(context.begin(), context.end());
+        job.alternate_context.assign(alternate_context.begin(), alternate_context.end());
+        const std::uint64_t block_index = job.index;
+        if (const Result<void> submitted = submit_job(std::move(job)); !submitted.ok()) {
+            return submitted;
+        }
+        add_extent(extents, block_index, 0, data.size());
+        packed_bytes_.fetch_add(data.size(), std::memory_order_relaxed);
+        return {};
+    }
+
     // Called once per packed file, before the next file starts.
     void note_file_done() { files_done_.fetch_add(1, std::memory_order_relaxed); }
 
@@ -392,6 +429,10 @@ public:
 
     [[nodiscard]] std::uint64_t packed_bytes() const noexcept {
         return packed_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool uses_media_schema2() const noexcept {
+        return media_schema2_committed_;
     }
 
 private:
@@ -417,6 +458,10 @@ private:
         job.raw.swap(buffer_);
         buffer_.reserve(options_.block_size);
 
+        return submit_job(std::move(job));
+    }
+
+    Result<void> submit_job(PendingBlock job) {
         {
             std::unique_lock lock(mutex_);
             space_cv_.wait(lock, [this] {
@@ -464,8 +509,12 @@ private:
             return done;
         }
         std::vector<std::byte> compressed;
-        const Status status =
-            codec->compress(job.raw, options_.compression == Compression::kMax, compressed);
+        const bool max_preset = options_.compression == Compression::kMax;
+        const Status status = codec->compress_with_context != nullptr
+                                  ? codec->compress_with_context(
+                                        job.raw, max_preset, job.context,
+                                        job.alternate_context, compressed)
+                                  : codec->compress(job.raw, max_preset, compressed);
         if (!status.ok()) {
             done.status = status;
             return done;
@@ -475,6 +524,9 @@ private:
         if (compressed.size() < job.raw.size()) {
             done.codec_id = codec->id;
             done.flags |= format::kBlkfCompressed;
+            done.uses_media_schema2 =
+                codec->id == codec::media::kCodecMedia &&
+                codec::media::detail::payload_uses_png_schema2(compressed);
             done.payload = std::move(compressed);
         } else {
             done.payload = std::move(job.raw);
@@ -618,6 +670,8 @@ private:
         entry.checksum_alg = 1;  // CRC32C of the uncompressed payload
         entry.checksum = block.checksum;
         block_entries_.push_back(entry);
+        media_schema2_committed_ =
+            media_schema2_committed_ || block.uses_media_schema2;
 
         offset_ = start + format::kBlockHeaderSize + block.payload.size();
 
@@ -666,6 +720,7 @@ private:
 
     // Writer thread only.
     std::vector<format::BlockIndexEntry> block_entries_;
+    bool media_schema2_committed_ = false;
 
     // Pipeline state, guarded by mutex_.
     std::mutex mutex_;
@@ -706,6 +761,20 @@ std::int64_t now_ns() {
     using namespace std::chrono;
     const auto since_epoch = system_clock::now().time_since_epoch();
     return duration_cast<nanoseconds>(since_epoch).count();
+}
+
+bool has_png_signature(std::string_view path) {
+    constexpr std::array<std::byte, 8> kPngSignature{
+        std::byte{0x89}, std::byte{'P'}, std::byte{'N'}, std::byte{'G'},
+        std::byte{0x0D}, std::byte{0x0A}, std::byte{0x1A}, std::byte{0x0A}};
+    fs::IoStatus io;
+    fs::FileHandle handle = fs::FileHandle::open_for_read(path, io);
+    if (!io.ok()) {
+        return false;
+    }
+    std::array<std::byte, kPngSignature.size()> signature{};
+    const std::size_t received = handle.read(signature, io);
+    return io.ok() && received == signature.size() && signature == kPngSignature;
 }
 
 }  // namespace
@@ -817,6 +886,9 @@ Result<void> create_archive(const std::filesystem::path& archive,
         }
     }
     SolidWriter solid(out, offset, options, files_total, bytes_total);
+    const bool media_planning =
+        options.codec.has_value() && *options.codec == codec::media::kCodecMedia &&
+        options.compression != Compression::kStore;
     for (const std::uint64_t node_index : order) {
         SourceNode& node = tree.nodes[node_index];
         if (node.is_dir) {
@@ -827,6 +899,87 @@ Result<void> create_archive(const std::filesystem::path& archive,
         }
         format::TocEntry& entry = toc.entries[static_cast<std::size_t>(node.toc_index)];
         std::vector<format::Extent>& extents = *entry.extents;
+
+        if (media_planning && has_png_signature(node.fs_path)) {
+            Result<detail::SourceSnapshot> snapshot =
+                detail::snapshot_source_file(detail::path_from_utf8(node.fs_path), options.cancel);
+            if (snapshot) {
+                detail::SourceSnapshot stable = std::move(snapshot).value();
+                Result<detail::PngSourcePlan> planned =
+                    detail::plan_png_source_file(stable, options.block_size, options.cancel);
+                if (!planned) {
+                    return planned.status();
+                }
+                entry.size = stable.size();
+
+                if (planned.value().media_png_transform) {
+                    std::ifstream input(stable.path(), std::ios::binary);
+                    if (!input) {
+                        return {CoreError::kIoError, "cannot read the stable PNG snapshot"};
+                    }
+                    for (const detail::PlannedBlock& block :
+                         planned.value().file_blocks.blocks) {
+                        if (block.ranges.size() != 1 || block.ranges[0].file_index != 0 ||
+                            block.ranges[0].length > options.block_size ||
+                            block.ranges[0].length > std::numeric_limits<std::size_t>::max()) {
+                            return {CoreError::kFormatError, "invalid planned PNG block"};
+                        }
+                        const detail::SourceRange& range = block.ranges[0];
+                        if (detail::is_cancelled(options.cancel)) {
+                            return {CoreError::kInterrupted, "archive creation cancelled"};
+                        }
+                        const Result<void> packed = detail::read_and_commit_planned_range(
+                            input, range, options.cancel,
+                            [&](std::span<const std::byte> raw) {
+                                return solid.append_planned_block(
+                                    raw, block.context, block.alternate_context, extents);
+                            });
+                        if (!packed.ok()) {
+                            return packed;
+                        }
+                    }
+                    solid.note_file_done();
+                    continue;
+                }
+
+                // Unsupported/malformed PNGs use ordinary MEDIA recipe 0,
+                // but still pack from the one stable snapshot.
+                std::ifstream input(stable.path(), std::ios::binary);
+                if (!input) {
+                    return {CoreError::kIoError, "cannot read the stable source snapshot"};
+                }
+                std::array<std::byte, 64 * 1024> buffer{};
+                std::uint64_t total = 0;
+                for (;;) {
+                    if (detail::is_cancelled(options.cancel)) {
+                        return {CoreError::kInterrupted, "archive creation cancelled"};
+                    }
+                    input.read(reinterpret_cast<char*>(buffer.data()),
+                               static_cast<std::streamsize>(buffer.size()));
+                    const std::streamsize got = input.gcount();
+                    if (got < 0 || (got == 0 && !input.eof())) {
+                        return {CoreError::kIoError, "read the stable source snapshot"};
+                    }
+                    if (got == 0) {
+                        break;
+                    }
+                    const std::size_t received = static_cast<std::size_t>(got);
+                    if (const Result<void> packed =
+                            solid.append(std::span(buffer).first(received), extents);
+                        !packed.ok()) {
+                        return packed;
+                    }
+                    total += received;
+                }
+                entry.size = total;
+                solid.note_file_done();
+                continue;
+            }
+            if (snapshot.error() != CoreError::kTooLarge) {
+                return snapshot.status();
+            }
+            // Over-cap candidates retain the existing bounded streaming path.
+        }
 
         fs::IoStatus io;
         fs::FileHandle handle = fs::FileHandle::open_for_read(node.fs_path, io);
@@ -983,6 +1136,10 @@ Result<void> create_archive(const std::filesystem::path& archive,
     header.creator_version = (static_cast<std::uint32_t>(DIGAMMA_VERSION_MAJOR) << 16) |
                              (static_cast<std::uint32_t>(DIGAMMA_VERSION_MINOR) << 8) |
                              static_cast<std::uint32_t>(DIGAMMA_VERSION_PATCH);
+    if (std::find(used_codecs.begin(), used_codecs.end(), codec::media::kCodecMedia) !=
+        used_codecs.end()) {
+        header.min_reader_version = solid.uses_media_schema2() ? 8 : 7;
+    }
 
     std::array<std::byte, format::kFileHeaderSize> header_bytes{};
     if (format::encode_file_header(header, header_bytes) != format::FormatError::kOk) {

@@ -90,5 +90,5 @@ TEST(registry_dglz2_validate_params) {
     REQUIRE_EQ(validate_codec_table_entry(kDglz2Id, garbage).code(), CoreError::kCodecError);
 
     // Unknown codec ids are accepted until the codec is used.
-    REQUIRE(validate_codec_table_entry(0x12, garbage).ok());
+    REQUIRE(validate_codec_table_entry(0x13, garbage).ok());
 }

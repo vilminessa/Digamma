@@ -21,11 +21,13 @@ namespace digamma::cuda {
 // The hash chains of one block, as the sequential MatchFinder builds them
 // after inserting every position: prev[p] is the previous position with the
 // same 5-byte hash (kNil = 0xFFFFFFFF when none), head[b] the last position of
-// bucket b.
+// bucket b. prev4[p] is the previous position with the same 4-byte hash
+// (chainless head probe), matching the CPU MatchFinder's head4_ at query time.
 struct MatchFinderTables {
     std::uint32_t hash_bits = 16;
     std::vector<std::uint32_t> prev;
     std::vector<std::uint32_t> head;
+    std::vector<std::uint32_t> prev4;
 };
 
 // Builds the chains on the GPU. `kernel_ms` (optional) receives the summed

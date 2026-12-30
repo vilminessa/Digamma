@@ -37,6 +37,11 @@ struct ParseParams {
     std::uint32_t max_match = 1u << 20;
     bool rep = true;
     bool search_all_reps = false;
+    // 0 = greedy (default), 1 = windowed optimal DP (bit-identical to CPU
+    // ParseMode::kOptimal). Optimal is only meaningful for cost-aware parses.
+    std::uint8_t parse_mode = 0;
+    std::uint8_t lit_ctx_bits = 3;
+    std::uint32_t optimal_window = 4096;
 };
 
 // One block to parse.

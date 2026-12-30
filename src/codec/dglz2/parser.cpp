@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 #include "digamma/codec/detail/dglz2/price_model.hpp"
@@ -79,13 +80,15 @@ static_assert(price::kMinMatch == lz::kMinMatch, "the shared price model takes t
     return reinterpret_cast<const std::uint8_t*>(data.data());
 }
 
-[[nodiscard]] PriceModel build_prices(const std::vector<Token>& tokens,
-                                      std::span<const std::byte> data) {
-    PriceModel prices{};
+struct PriceWorkspace {
+    PriceModel model{};
     price::Histograms histograms{};
+};
+
+void build_prices(const std::vector<Token>& tokens, std::span<const std::byte> data,
+                  std::uint8_t ctx_bits, PriceWorkspace& ws) {
     price::build_prices(tokens.data(), static_cast<std::uint32_t>(tokens.size()), bytes_of(data),
-                        prices, histograms);
-    return prices;
+                        ws.model, ws.histograms, ctx_bits);
 }
 
 using price::match_price;
@@ -287,7 +290,7 @@ struct DpNode {
 std::uint32_t literal_byte_price(const PriceModel& prices, std::span<const std::byte> data,
                                  std::uint32_t position) noexcept {
     const std::uint8_t* const bytes = bytes_of(data);
-    const std::uint8_t context = price::literal_context(bytes, position);
+    const std::uint8_t context = price::literal_context(bytes, position, prices.ctx_bits);
     return prices.lit[context][bytes[position]];
 }
 
@@ -539,20 +542,28 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
     // Optimal DP is strictly opt-in: the max preset keeps the cost-aware
     // greedy walk by default (the DP is tens to hundreds of times slower).
     const bool optimal = options.parse_mode == ParseMode::kOptimal;
+    const std::uint8_t ctx_bits = options.lit_ctx_bits;
 
     // Second pass: price the first parse under its own entropy model, re-parse
     // with those prices, then score every candidate under its own model too
     // (the payload's tables are rebuilt from its tokens) and keep the cheapest.
     // Ties keep the earlier candidate, so the result is deterministic: the
     // length-based parse first, then the greedy priced one, then the DP.
-    const PriceModel first_model = build_prices(tokens, data);
+    auto ws1 = std::make_unique<PriceWorkspace>();
+    auto ws2 = std::make_unique<PriceWorkspace>();
+    build_prices(tokens, data, ctx_bits, *ws1);
+    const PriceModel& first_model = ws1->model;
     std::vector<Token> best = std::move(tokens);
-    std::uint64_t best_price = token_price(best, data, first_model, options.rep);
+    std::uint64_t best_price = price::token_price(best.data(), static_cast<std::uint32_t>(best.size()),
+                                                  bytes_of(data), first_model, options.rep);
 
     std::vector<Token> priced = parse_pass(data, options, &first_model);
     {
-        const PriceModel model = build_prices(priced, data);
-        const std::uint64_t price = token_price(priced, data, model, options.rep);
+        build_prices(priced, data, ctx_bits, *ws2);
+        const PriceModel& model = ws2->model;
+        const std::uint64_t price = price::token_price(
+            priced.data(), static_cast<std::uint32_t>(priced.size()), bytes_of(data), model,
+            options.rep);
         if (price < best_price) {
             best_price = price;
             best = std::move(priced);
@@ -561,8 +572,11 @@ std::vector<Token> parse(std::span<const std::byte> data, const ParseOptions& op
 
     if (optimal) {
         std::vector<Token> optimal_tokens = parse_optimal(data, options, first_model);
-        const PriceModel model = build_prices(optimal_tokens, data);
-        const std::uint64_t price = token_price(optimal_tokens, data, model, options.rep);
+        build_prices(optimal_tokens, data, ctx_bits, *ws2);
+        const PriceModel& model = ws2->model;
+        const std::uint64_t price = price::token_price(
+            optimal_tokens.data(), static_cast<std::uint32_t>(optimal_tokens.size()),
+            bytes_of(data), model, options.rep);
         if (price < best_price) {
             best = std::move(optimal_tokens);
         }

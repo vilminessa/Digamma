@@ -82,13 +82,18 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
         const std::size_t wave_count = wave.size();
         std::vector<std::size_t> data_offsets(wave_count);
         std::vector<std::size_t> head_offsets(wave_count);
+        std::vector<std::size_t> head4_offsets(wave_count);
         std::vector<std::size_t> prev_offsets(wave_count);
         std::vector<std::size_t> token_offsets(wave_count);
+        std::vector<std::size_t> scratch_offsets(wave_count);
         std::vector<std::uint32_t> token_capacities(wave_count);
         std::size_t data_bytes = 0;
         std::size_t head_bytes = 0;
+        std::size_t head4_bytes = 0;
         std::size_t prev_bytes = 0;
         std::size_t token_bytes = 0;
+        std::size_t scratch_bytes = 0;
+        const std::size_t scratch_per_block = detail::lz_priced_scratch_bytes();
         for (std::size_t local = 0; local < wave_count; ++local) {
             const ParseBlock& block = blocks[wave[local]];
             data_offsets[local] = data_bytes;
@@ -96,19 +101,26 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
             head_offsets[local] = head_bytes;
             head_bytes +=
                 align_up(std::size_t{1} << block.params.hash_bits) * sizeof(std::uint32_t);
+            head4_offsets[local] = head4_bytes;
+            head4_bytes += align_up(std::size_t{1} << (block.params.hash_bits - 2)) *
+                           sizeof(std::uint32_t);
             prev_offsets[local] = prev_bytes;
             prev_bytes += align_up(block.data.size()) * sizeof(std::uint32_t);
             token_capacities[local] = capacities[wave[local]];
             token_offsets[local] = token_bytes;
             token_bytes += detail::token_arena_bytes(token_capacities[local]);
+            scratch_offsets[local] = scratch_bytes;
+            scratch_bytes += align_up(scratch_per_block);
         }
-        // One buffer, regions in order: all data, all hash heads, all chains,
-        // all token arenas, then the counters and the descriptors.
+        // One buffer, regions in order: all data, all hash heads, all 4-byte heads,
+        // all chains, all token arenas, all price scratch, then counters/descriptors.
         const std::size_t data_region = 0;
         const std::size_t head_region = align_up(data_bytes);
-        const std::size_t prev_region = head_region + align_up(head_bytes);
+        const std::size_t head4_region = head_region + align_up(head_bytes);
+        const std::size_t prev_region = head4_region + align_up(head4_bytes);
         const std::size_t token_region = prev_region + align_up(prev_bytes);
-        const std::size_t counts_offset = token_region + align_up(token_bytes);
+        const std::size_t scratch_region = token_region + align_up(token_bytes);
+        const std::size_t counts_offset = scratch_region + align_up(scratch_bytes);
         const std::size_t errors_offset =
             counts_offset + align_up(wave_count * sizeof(std::uint32_t));
         const std::size_t descriptors_offset =
@@ -159,6 +171,13 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
                 return detail::to_resource_error(status);
             }
             if (const cudaError_t status = cudaMemsetAsync(
+                    base + head4_region + head4_offsets[local], 0xFF,
+                    (std::size_t{1} << (block.params.hash_bits - 2)) * sizeof(std::uint32_t),
+                    stream.handle());
+                status != cudaSuccess) {
+                return detail::to_resource_error(status);
+            }
+            if (const cudaError_t status = cudaMemsetAsync(
                     base + prev_region + prev_offsets[local], 0xFF,
                     std::size_t{size} * sizeof(std::uint32_t), stream.handle());
                 status != cudaSuccess) {
@@ -176,8 +195,12 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
             descriptor.max_match = block.params.max_match;
             descriptor.rep = block.params.rep ? 1 : 0;
             descriptor.search_all_reps = block.params.search_all_reps ? 1 : 0;
+            descriptor.parse_mode = block.params.parse_mode;
+            descriptor.optimal_window = block.params.optimal_window;
             descriptor.head =
                 reinterpret_cast<std::uint32_t*>(base + head_region + head_offsets[local]);
+            descriptor.head4 =
+                reinterpret_cast<std::uint32_t*>(base + head4_region + head4_offsets[local]);
             descriptor.prev =
                 reinterpret_cast<std::uint32_t*>(base + prev_region + prev_offsets[local]);
             descriptor.tokens = reinterpret_cast<detail::LzParseToken*>(
@@ -185,6 +208,9 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
             descriptor.token_capacity = token_capacities[local];
             descriptor.token_count = counts + local;
             descriptor.error = errors + local;
+            descriptor.lit_ctx_bits = block.params.lit_ctx_bits;
+            descriptor.scratch = base + scratch_region + scratch_offsets[local];
+            descriptor.scratch_bytes = static_cast<std::uint32_t>(scratch_per_block);
         }
         const std::uint32_t zero = 0;
         for (std::size_t local = 0; local < wave_count; ++local) {
@@ -259,7 +285,8 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
         rest.reserve(pending.size());
         std::size_t wave_token_bytes = 0;
         for (const std::size_t index : pending) {
-            const std::size_t bytes = detail::token_arena_bytes(capacities[index]);
+            const std::size_t bytes = detail::token_arena_bytes(capacities[index]) +
+                                      align_up(detail::lz_priced_scratch_bytes());
             if (!wave.empty() && !detail::token_arena_wave_fits(wave_token_bytes, bytes)) {
                 rest.push_back(index);
                 continue;

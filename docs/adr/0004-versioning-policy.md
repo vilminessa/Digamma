@@ -23,7 +23,7 @@ Two version fields with different jobs (`docs/FORMAT.md` §2.1):
   newer capability carries `6`; the writer emits the minimum, never the
   reader capability it happens to be built with.
 * A reader accepts an archive when `format_version == 6` (the family it
-  implements) **and** `min_reader_version <= reader capability` (currently 6).
+  implements) **and** `min_reader_version <= reader capability` (currently 8).
 * Additive evolution is governed by flags and registries: required flag bits
   are hard errors, optional bits are ignored; unknown TOC `pid >= 0x8000` is a
   hard error while `pid < 0x8000` is skipped; codec ids are never reused. In

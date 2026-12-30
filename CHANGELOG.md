@@ -30,11 +30,15 @@ of the first unreleased version.
   payload, and the DGLZ2 second-generation codec (`0x11`, repeat distances,
   contextual literals). The codec registry lives in `core` and knows STORE
   `0x00`, DGLZ `0x10` and DGLZ2 `0x11`.
-- **media wrapper codec** (`0x12`, `docs/MEDIA.md`, ADR 0007): a
-  self-describing, versioned payload with per-entry recipes. Recipe 0 wraps one
-  DGLZ2 stream per entry (its `Params` is the DGLZ2 v2 parameter block) and
-  falls back to STORE when the compressed stream is not smaller. The container
-  registration is a separate PR.
+- **media wrapper codec** (`0x12`, `docs/MEDIA.md`, ADR 0007): v1-compatible
+  decoder and v2 recipe-0/PNG recipe-1 payload support registered in `.v6`.
+  Explicit `--codec=media` adds MEDIA v2 recipe-0 blocks and plans supported
+  static PNG stored-DEFLATE ranges from a bounded source snapshot. RGB16 static
+  non-interlaced PNG ranges additionally try M2PN schema 2's high/low byte
+  permutation; the writer compares all complete payload candidates and falls
+  back to recipe 0 or STORE when not strictly smaller. Committed compressed
+  recipe 0 or schema 1 requires reader revision 7, schema 2 requires 8, and
+  STORE-only archives remain at 6.
 - **codec streams**: `digamma/codec/stream.hpp` in the umbrella header -
   `CompressStream` and `DecompressStream` (`push`/`flush`/`finish`/`next`,
   block boundaries found from the payload prefix, `push_block` for STORE,
@@ -96,11 +100,12 @@ of the first unreleased version.
   CPU reference and a CUDA implementation.
 - **GPU selection in the CLI**: `--device`, `--cpu-fallback` /
   `--no-cpu-fallback`, `--gpu-max-memory`, and resource reporting in `dgm i`.
-- **codec selection in the CLI**: `dgm a --codec=<store|dglz|dglz2>` picks the
+- **codec selection in the CLI**: `dgm a --codec=<store|dglz|dglz2|media>` picks the
   block codec (default DGLZ v1, so existing behaviour is unchanged) and
   `AddOptions` carries the codec id to the writer. Unknown or unavailable
-  codecs are usage errors; the TOC codec table gets real DGLZ2 parameters from
-  the encoder configuration.
+  codecs are usage errors; the TOC codec table gets real parameters from the
+  selected encoder configuration. MEDIA is opt-in and does not change the
+  default DGLZ v1 behavior.
 - **core**: `CoreError::kOutOfMemory` (machine name `out_of_memory`, exit
   code 2).
 - **fs**: a saturating FILETIME/Unix-ns conversion helper

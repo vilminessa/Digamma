@@ -57,7 +57,7 @@ metadata needed to decode it. For every block keep:
 
 | field | type | notes |
 | --- | --- | --- |
-| codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` media wrapper (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`); `0x12` is not in the umbrella dispatcher or the `.v6` registry yet |
+| codec id | `std::uint8_t` | `0x00` STORE, `0x10` DGLZ, `0x11` DGLZ2, `0x12` MEDIA (`kCodecStore`, `kCodecDglz`, `kCodecDglz2`, `media::kCodecMedia`); MEDIA payload API remains in its own header and is registered by the archiver |
 | uncompressed size | `std::uint32_t` | required by the block entry points, `push_block` and the batch decoder (the streaming `push` takes it from the payload prefix) |
 | codec params | 24 bytes | `dglz::CodecParams`, `dglz2::CodecParams` or `media::Params` (the inner DGLZ2 parameter block), serialised with `encode_params` |
 
@@ -92,11 +92,11 @@ The umbrella header is `digamma/codec/dglz.hpp`. It includes:
   `BatchBlock`, `BatchItemResult`, `BatchDecoder`, `decode_batch` (see
   "Streaming and batch" below).
 
-The media wrapper codec (`0x12`, `docs/MEDIA.md`) is **not** part of the
-umbrella: include it explicitly with `#include "digamma/codec/media/media.hpp"`
-(it provides `media::Params`, `Config`, `compress`, `decompress`, `params_of`
-and `encode_params`/`decode_params`). It is not registered in the `.v6`
-container or in the umbrella dispatcher yet.
+The media wrapper codec (`0x12`, `docs/MEDIA.md`) is registered by the `.v6`
+archiver and can be selected explicitly with `--codec=media`; it is **not** part
+of the standalone umbrella dispatcher. Include it explicitly with
+`#include "digamma/codec/media/media.hpp"` (it provides `media::Params`,
+`Config`, `compress`, `decompress`, `params_of` and `encode_params`/`decode_params`).
 
 The C++ namespace is `digamma::codec` (with `dglz`, `dglz2`, `media`, `rans`
 and `lz` sub-namespaces). Each codec has two call shapes:

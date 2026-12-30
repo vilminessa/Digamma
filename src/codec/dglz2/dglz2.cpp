@@ -27,6 +27,7 @@
 #include "digamma/codec/detail/rans/model.hpp"
 #include "digamma/codec/detail/rans/serialize.hpp"
 #include "digamma/codec/rans/codec.hpp"
+#include "compress_internal.hpp"
 #include "rans_ctx.hpp"
 #include "tables.hpp"
 #include "workspace.hpp"
@@ -1174,7 +1175,8 @@ struct PackScratch {
 }
 
 Result compress_impl(std::span<const std::byte> data, const Config& config,
-                     Backend* entropy_backend, ParseBackend* parse_backend) {
+                     Backend* entropy_backend, ParseBackend* parse_backend,
+                     const MatchFinderParams* match_finder_override = nullptr) {
     if (data.empty()) {
         return {Status::kInvalid, {}};
     }
@@ -1214,7 +1216,10 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
     for (const std::uint32_t window : windows) {
         Config window_config = config;
         window_config.optimal_window = window;
-        const ParseOptions parse_options = parse_options_for(window_config);
+        ParseOptions parse_options = parse_options_for(window_config);
+        if (match_finder_override != nullptr) {
+            parse_options.match_finder = *match_finder_override;
+        }
         const std::vector<Token> tokens =
             parse_with_backend(parse_backend, data, parse_options, window_config.segment_shift);
         const BlockStats stats = stats_of(tokens, static_cast<std::uint32_t>(data.size()));
@@ -1902,6 +1907,16 @@ Result compress(std::span<const std::byte> data, const Config& config,
                 Backend* entropy_backend, ParseBackend* parse_backend) {
     try {
         return compress_impl(data, config, entropy_backend, parse_backend);
+    } catch (const std::bad_alloc&) {
+        return {Status::kOutOfMemory, {}};
+    }
+}
+
+Result detail::compress_with_match_finder(std::span<const std::byte> data,
+                                          const Config& config,
+                                          MatchFinderParams match_finder) {
+    try {
+        return compress_impl(data, config, nullptr, nullptr, &match_finder);
     } catch (const std::bad_alloc&) {
         return {Status::kOutOfMemory, {}};
     }

@@ -40,8 +40,8 @@ struct AddOptions {
     // ones. Any other value is rejected with kInvalidArgument.
     std::uint32_t block_alignment = default_block_alignment;
     Compression compression = Compression::kAuto;
-    // Codec id for block payloads: 0x00 STORE, 0x10 DGLZ, 0x11 DGLZ2. Empty
-    // keeps the default (DGLZ v1). STORE never compresses, whatever the
+    // Codec id for block payloads: 0x00 STORE, 0x10 DGLZ, 0x11 DGLZ2, or
+    // 0x12 MEDIA. Empty keeps the default (DGLZ v1). STORE never compresses, whatever the
     // compression policy says; another id must be registered in this build
     // with a compressor (create_archive rejects it with kUnsupportedEntry
     // otherwise). The codec table of the TOC describes every codec actually
@@ -89,12 +89,12 @@ struct AddOptions {
                                          std::span<const std::filesystem::path> items,
                                          const AddOptions& options = {});
 
-// Resolves a codec name ("store", "dglz", "dglz2") to its numeric id. Returns
+// Resolves a codec name ("store", "dglz", "dglz2", "media") to its numeric id. Returns
 // nullopt for a name this build does not know.
 [[nodiscard]] std::optional<std::uint16_t> codec_id_by_name(std::string_view name) noexcept;
 
 // Lists the codecs this build knows in registry order, e.g.
-// "store, dglz or dglz2" (for help and error messages).
+// "store, dglz, dglz2 or media" (for help and error messages).
 [[nodiscard]] std::string codec_name_list();
 
 // True when the writer can produce blocks with codec `id` in this build: the

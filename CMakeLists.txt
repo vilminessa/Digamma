@@ -98,6 +98,9 @@ if(DIGAMMA_BUILD_ARCHIVER)
         digamma_codec
         digamma_fs
         digamma_util)
+    if(WIN32)
+        target_link_libraries(digamma_core PUBLIC advapi32)
+    endif()
     # The archiver targets must compile as C++20 even when the embedding
     # project sets an older CMAKE_CXX_STANDARD (the codec targets state the
     # same requirement on their own).

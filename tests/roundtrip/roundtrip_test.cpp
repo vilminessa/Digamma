@@ -683,7 +683,7 @@ TEST(unsupported_checksum_policy) {
 TEST(unknown_block_codec_is_rejected) {
     TempTree tree;
     const std::vector<std::byte> data = pattern_bytes(64 * 1024);
-    constexpr std::uint16_t kUnknownCodec = 0x12;
+    constexpr std::uint16_t kUnknownCodec = 0x13;
 
     // A block using an unregistered codec id, with a table entry for it.
     {

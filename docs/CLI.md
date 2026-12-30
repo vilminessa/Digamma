@@ -96,7 +96,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
 | `--max-decode-memory=SIZE` | `--max-decode-memory=SIZE`, `-max-decode-memory=SIZE` | cap the estimated peak memory of decoding a block; K/M/G binary suffix, no suffix = MiB (§4.5) |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
-| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz` or `dglz2` (§4.4) |
+| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz`, `dglz2` or explicit opt-in `media` (§4.4) |
 | `--block-alignment=SIZE` | `--block-alignment=SIZE`, `-block-alignment=SIZE` | `a`: alignment of block starts, `512`, `4096` (default) or `65536` bytes; K/M suffix accepted (§4.6) |
 | `--block-size=SIZE` | `--block-size=SIZE`, `-block-size=SIZE` | `a`: target size of one solid block, `256K`..`256M` bytes and a multiple of 4096 (default `4M` = 4 MiB); K/M/G suffix accepted, no suffix = bytes (§4.7) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
@@ -194,17 +194,20 @@ resolve.
 | `store` | `0x00` | store blocks uncompressed |
 | `dglz` | `0x10` | DGLZ v1 |
 | `dglz2` | `0x11` | DGLZ2 |
+| `media` | `0x12` | MEDIA wrapper (explicit opt-in) |
 
 `--codec=store` (like `-mx=0`) never compresses: every block is STORE and the
 TOC codec table stays empty, because STORE is implicit. With any other codec a
 block that does not get strictly smaller is still stored. DGLZ2 requires a TOC
 codec table entry, so an archive with DGLZ2 blocks carries its parameter block
-(visible in `dgm i`). The option is accepted by `a` only; another command
-rejects it with `option '--codec' is not supported by command '<name>'`.
+(visible in `dgm i`). `--codec=media` explicitly opts into the MEDIA wrapper;
+omitting `--codec` keeps the default DGLZ v1 behavior. The option is accepted
+by `a` only; another command rejects it with
+`option '--codec' is not supported by command '<name>'`.
 
 An unknown name, or a codec that is not registered in this build, is a usage
 error (exit 3):
-`unknown codec 'lzma' (expected store, dglz or dglz2)` or
+`unknown codec 'lzma' (expected store, dglz, dglz2 or media)` or
 `codec 'dglz2' is not available in this build`.
 
 The compression level wins over the codec: with `-mx=0` (or `--codec=store`)

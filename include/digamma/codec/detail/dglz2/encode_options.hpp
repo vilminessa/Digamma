@@ -42,6 +42,7 @@ namespace digamma::codec::dglz2 {
         options.parse_mode = config.parse_mode;
     }
     options.optimal_window = config.optimal_window;
+    options.lit_ctx_bits = config.lit_ctx_bits;
     return options;
 }
 

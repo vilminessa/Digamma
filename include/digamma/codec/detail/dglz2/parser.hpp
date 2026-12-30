@@ -95,6 +95,9 @@ struct ParseOptions {
     // Look-ahead window (positions) of the optimal DP (ParseMode::kOptimal).
     // Clamped to [64, 65536]; 4096 is the ratio/speed compromise.
     std::uint32_t optimal_window = 4096;
+    // LIT context width used by the price model (0..8). Mirrors the encoder's
+    // lit_ctx_bits so the parser prices literals with the same context model.
+    std::uint8_t lit_ctx_bits = 3;
 };
 
 // Splits data into tokens. A literal run of length 0 is emitted between two
