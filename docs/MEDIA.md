@@ -24,7 +24,8 @@
   поддерживать: неизвестный `recipe_id` даёт `kUnsupported` (§5).
 
 `0x12` зарегистрирован в `.v6` writer/reader. CLI включает его только по
-явному `--codec=media`; отсутствие `--codec` по-прежнему выбирает DGLZ v1.
+явному `--codec=media`; отсутствие `--codec` выбирает DGLZ2 (`0x11`), а DGLZ v1
+остаётся доступен через явный `--codec=dglz`.
 Compressed MEDIA с recipe 0 или recipe 1 / M2PN schema 1 требует reader
 revision 7; если записанный compressed MEDIA recipe 1 фактически использует
 M2PN schema 2, требуется revision 8. При смешанных schema 1/2 нужно 8.

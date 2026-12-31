@@ -61,11 +61,13 @@ payload. The normative payload rules are `docs/MEDIA.md`.
   licensed codecs, with the dependency recorded in `THIRD_PARTY_NOTICES.md`
   (ADR 0005). The CPU build and recipe 0 never depend on one.
 
-* **Opt-in writer and capability.** Empty codec selection keeps DGLZ v1. MEDIA
-  is chosen only explicitly; the writer requires reader revision 7 when a
-  compressed MEDIA recipe-0 or M2PN schema-1 block is committed, and revision 8
-  when schema 2 is committed. A MEDIA selection that produces only STORE blocks
-  keeps the revision-6 minimum and omits the MEDIA table entry.
+* **Opt-in writer and capability.** Empty codec selection uses the current
+  default codec (DGLZ2 after the master merge; DGLZ v1 was the default when
+  this ADR was accepted). MEDIA is chosen only explicitly; the writer requires
+  reader revision 7 when a compressed MEDIA recipe-0 or M2PN schema-1 block is
+  committed, and revision 8 when schema 2 is committed. A MEDIA selection that
+  produces only STORE blocks keeps the revision-6 minimum and omits the MEDIA
+  table entry.
 * **Bounded PNG transform.** Static PNG files with supported stored-DEFLATE
   streams can be planned into independent ranges, capped at the requested block
   target and 256 MiB. The additive RGB16 schema-2 layout is limited to static,
