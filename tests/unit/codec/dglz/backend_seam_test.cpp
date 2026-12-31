@@ -1,10 +1,12 @@
 // Backend seam tests: the rANS stage can be handed to a backend, the job
 // mirrors the frame directory, and every fallback rule holds.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include "dglz_test_support.hpp"
@@ -223,4 +225,59 @@ TEST(seam_cpu_backend_metrics) {
     const RansBackendMetrics again = cpu->take_metrics();
     REQUIRE_EQ(again.calls, std::uint64_t{0});
     REQUIRE_EQ(again.frames, std::uint64_t{0});
+}
+
+TEST(seam_cpu_backend_is_thread_safe) {
+    // Parallel extraction workers share one CPU backend instance: concurrent
+    // decode() calls must not corrupt each other's LUTs or output, and every
+    // call must be counted exactly once.
+    const std::vector<std::byte> data = mixed_bytes();
+    const std::vector<std::byte> payload = compress_ok(data, Config{});
+    const std::uint32_t size = static_cast<std::uint32_t>(data.size());
+    const std::unique_ptr<RansBackend> cpu = make_cpu_rans_backend();
+    REQUIRE(cpu != nullptr);
+
+    constexpr unsigned kThreads = 4;
+    constexpr unsigned kRepeats = 4;
+    Config config;
+    config.rans_backend = cpu.get();
+    config.min_accel_payload = 0;
+    config.min_accel_raw = 0;
+
+    std::vector<std::vector<Status>> statuses(
+        kThreads, std::vector<Status>(kRepeats, Status::kInvalid));
+    std::vector<std::vector<std::vector<std::byte>>> outputs(
+        kThreads, std::vector<std::vector<std::byte>>(kRepeats));
+    std::atomic<unsigned> ready{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (unsigned worker = 0; worker < kThreads; ++worker) {
+        workers.emplace_back([&, worker]() {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            for (unsigned repeat = 0; repeat < kRepeats; ++repeat) {
+                const auto result = decompress(payload, size, config);
+                statuses[worker][repeat] = result.status;
+                outputs[worker][repeat] = result.bytes;
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != kThreads) {
+    }
+    start.store(true, std::memory_order_release);
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+
+    const RansBackendMetrics metrics = cpu->take_metrics();
+    REQUIRE_EQ(metrics.calls, std::uint64_t{kThreads} * kRepeats);
+    REQUIRE_EQ(metrics.accelerated_calls, std::uint64_t{kThreads} * kRepeats);
+    for (unsigned worker = 0; worker < kThreads; ++worker) {
+        for (unsigned repeat = 0; repeat < kRepeats; ++repeat) {
+            REQUIRE_EQ(statuses[worker][repeat], Status::kOk);
+            REQUIRE(outputs[worker][repeat] == data);
+        }
+    }
 }

@@ -6,10 +6,10 @@
 
 #if DIGAMMA_HAS_CUDA
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -31,34 +31,32 @@ using codec::dglz2::Status;
 using codec::dglz2::Token;
 using detail::DeviceGuard;
 
-// Conservative peak of one parse. The stages do not overlap, so their peak -
-// not the sum - bounds the call:
-//  - match finder: build_match_finder stages data plus four u32 arrays per
-//    position (hash, sorted, temp, prev) and three bucket arrays
-//    (offsets, cursor, head): 17 * size + 12 * buckets; find_best_all stages
-//    data plus three u32 arrays: 13 * size;
-//  - decision: data + chain matches (8 bytes/pos) + prev (4 bytes/pos for
-//    cost-aware blocks) + the token arena. The arena no longer reserves the
-//    worst case (size + 2 tokens = 20 * size bytes); it starts from
-//    detail::initial_token_capacity() (size / 4 + 16, ...
-//    token_arena.hpp) and only doubles for a block whose parse overflows it,
-//    up to the old worst case. The estimate uses the initial arena, plus a
-//    constant for the 256-byte region alignment and the descriptors.
-//  - optimal: one DpNode[optimal_window+1] scratch buffer per block.
+// Conservative peak of one parse for the VRAM budget gate. It starts from
+// detail::parse_peak_estimate (token_arena.hpp), which already budgets the
+// WORST-CASE token arena (size + 2 tokens) and the full match-finder / decision
+// staging, so --gpu-max-memory stays a hard limit and a job that would fail with
+// cudaMalloc OOM is declined up front. On top of that shared peak it adds the
+// dev-b cost-aware scratch the master estimate does not model:
+//  - prev4: one u32 per position for the 4-byte head/prev probe;
+//  - optimal mode: the windowed-DP scratch (DP nodes + backtrack steps + two
+//    price Models + one Histograms, see lz_optimal_scratch_bytes);
+//  - priced mode: one price Model + Histograms (lz_priced_scratch_bytes).
+// The extra scratch is added conservatively to the shared peak; the result is
+// an upper bound, never an under-estimate.
 [[nodiscard]] std::uint64_t parse_estimate(std::size_t size, std::uint32_t hash_bits,
-                                          bool optimal, std::uint32_t optimal_window) noexcept {
-    const std::uint64_t positions = size;
-    const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
-    // match finder: data+hash+sorted+temp+prev+prev4 (6*u32/pos) + offsets/cursor/head buckets
-    // plus lengths+distances during find_best: 21 * positions + 12 * buckets.
-    const std::uint64_t match_finder = 21 * positions + 12 * buckets;
-    // decision: data + chain matches + prev + prev4 (cost-aware) + token arena.
-    const std::uint64_t decide_staging = 17 * positions;
-    const std::uint64_t token_arena =
-        detail::token_arena_bytes(detail::initial_token_capacity(size));
-    const std::uint64_t dp =
-        optimal ? static_cast<std::uint64_t>(detail::lz_optimal_scratch_bytes(optimal_window)) : 0;
-    return std::max(match_finder, decide_staging + token_arena + dp) + 65536;
+                                          bool cost_aware, bool optimal,
+                                          std::uint32_t optimal_window) noexcept {
+    std::uint64_t bytes = detail::parse_peak_estimate(size, hash_bits);
+    if (cost_aware) {
+        bytes += static_cast<std::uint64_t>(size) * sizeof(std::uint32_t);  // prev4
+        if (optimal) {
+            bytes += static_cast<std::uint64_t>(
+                detail::lz_optimal_scratch_bytes(optimal_window));
+        } else {
+            bytes += static_cast<std::uint64_t>(detail::lz_priced_scratch_bytes());
+        }
+    }
+    return bytes;
 }
 
 class CudaParseBackend final : public codec::dglz2::ParseBackend {
@@ -70,6 +68,9 @@ public:
 
     [[nodiscard]] ParseOutcome parse(const ParseJob& job,
                                      std::vector<Token>& tokens) override {
+        // The parse backend may be shared by parallel compression workers;
+        // serialize access to the shared stream and metrics.
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         const std::uint32_t hash_bits = codec::dglz2::hash_bits_for_size(job.data.size());
         if (job.data.empty() ||
@@ -105,7 +106,7 @@ public:
         if (job.options.parse_mode == codec::dglz2::ParseMode::kOptimal && !cpu_cost_aware) {
             return {BackendError::kDeclined, Status::kOk};
         }
-        if (!budget_allows(parse_estimate(job.data.size(), hash_bits, optimal,
+        if (!budget_allows(parse_estimate(job.data.size(), hash_bits, cpu_cost_aware, optimal,
                                           job.options.optimal_window))) {
             return {BackendError::kDeclined, Status::kOk};
         }
@@ -152,6 +153,7 @@ public:
     }
 
     [[nodiscard]] ParseMetrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(mutex_);
         const ParseMetrics result = metrics_;
         metrics_ = ParseMetrics{};
         return result;
@@ -171,6 +173,7 @@ private:
     std::uint64_t vram_budget_ = kUnlimitedVramBytes;
     int device_ = -1;
     Stream stream_;  // null stream by default: a valid handle
+    mutable std::mutex mutex_;  // serializes parse/take_metrics on a shared instance
     ParseMetrics metrics_{};
 };
 

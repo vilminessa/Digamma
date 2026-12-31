@@ -414,7 +414,7 @@ TEST(media_writer_recipe0_fallback_does_not_claim_schema2_capability) {
     REQUIRE(saw_compressed_media);
 }
 
-TEST(default_writer_codec_and_reader_requirement_remain_unchanged) {
+TEST(default_writer_uses_dglz2_and_reader_6) {
     TempDir temp;
     const auto source = temp.path() / "default.txt";
     {
@@ -426,9 +426,11 @@ TEST(default_writer_codec_and_reader_requirement_remain_unchanged) {
     REQUIRE(core::create_archive(archive, items).ok());
     const core::Result<core::ArchiveInfo> info = core::inspect_archive(archive);
     REQUIRE(info.ok());
+    // The merged default is DGLZ2 (0x11); no MEDIA block is committed, so the
+    // baseline reader requirement (6) is unchanged.
     REQUIRE_EQ(info.value().min_reader_version, std::uint16_t{6});
     REQUIRE(std::any_of(info.value().codecs.begin(), info.value().codecs.end(),
                         [](const core::CodecSummary& codec) {
-                            return codec.codec_id == format::kCodecDglz;
+                            return codec.codec_id == format::kCodecDglz2;
                         }));
 }

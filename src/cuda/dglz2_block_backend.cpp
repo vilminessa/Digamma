@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -111,6 +112,9 @@ public:
                                      std::span<std::byte> out,
                                      std::span<codec::dglz2::Status> statuses) override {
         using codec::dglz2::Status;
+        // The backend instance (and its shared entropy backend, stream and
+        // workspace) is reused by every worker of a parallel extraction.
+        const std::lock_guard<std::mutex> lock(mutex_);
         ++metrics_.calls;
         if (statuses.size() != blocks.size()) {
             return BackendError::kDeclined;  // malformed call: let the CPU path answer
@@ -284,6 +288,7 @@ public:
     }
 
     [[nodiscard]] BlockMetrics take_metrics() noexcept override {
+        const std::lock_guard<std::mutex> lock(mutex_);
         const BlockMetrics result = metrics_;
         metrics_ = BlockMetrics{};
         return result;
@@ -304,6 +309,7 @@ private:
     int device_ = -1;
     Stream stream_;  // null stream by default: a valid handle
     std::unique_ptr<codec::dglz2::Backend> entropy_;
+    mutable std::mutex mutex_;  // serializes decode/take_metrics on a shared instance
     BlockMetrics metrics_{};
 };
 

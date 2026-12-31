@@ -64,10 +64,13 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
     // Per-block token capacity: starts at a guess far below the worst case
     // (size + 2) and doubles only for blocks whose parse overflows it.
     std::vector<std::uint32_t> capacities(block_count);
+    std::vector<std::uint32_t> max_capacities(block_count);
     std::vector<std::size_t> pending;
     pending.reserve(block_count);
     for (std::size_t index = 0; index < block_count; ++index) {
-        capacities[index] = detail::initial_token_capacity(blocks[index].data.size());
+        const std::size_t size = blocks[index].data.size();
+        capacities[index] = detail::initial_token_capacity(size);
+        max_capacities[index] = detail::max_token_capacity(size);
         pending.push_back(index);
     }
 
@@ -78,7 +81,7 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
     const auto run_wave = [&](const std::vector<std::size_t>& wave,
                                std::vector<std::uint32_t>& host_counts,
                                std::vector<std::uint32_t>& host_errors)
-        -> core::Result<void, core::ResourceError> {
+        -> core::ResourceError {
         const std::size_t wave_count = wave.size();
         std::vector<std::size_t> data_offsets(wave_count);
         std::vector<std::size_t> head_offsets(wave_count);
@@ -273,51 +276,33 @@ core::Result<std::vector<std::vector<ParseToken>>, core::ResourceError> lz_parse
                 return copied.error();
             }
         }
-        return {};
+        return core::ResourceError::kOk;
     };
 
-    while (!pending.empty()) {
-        // Greedy wave packing under the token-arena budget. A single block
-        // larger than the budget still runs, alone in its wave.
-        std::vector<std::size_t> wave;
-        std::vector<std::size_t> rest;
-        wave.reserve(pending.size());
-        rest.reserve(pending.size());
-        std::size_t wave_token_bytes = 0;
-        for (const std::size_t index : pending) {
-            const std::size_t bytes = detail::token_arena_bytes(capacities[index]) +
-                                      align_up(detail::lz_priced_scratch_bytes());
-            if (!wave.empty() && !detail::token_arena_wave_fits(wave_token_bytes, bytes)) {
-                rest.push_back(index);
-                continue;
-            }
-            wave.push_back(index);
-            wave_token_bytes += bytes;
-        }
-
-        std::vector<std::uint32_t> host_counts;
-        std::vector<std::uint32_t> host_errors;
-        const core::Result<void, core::ResourceError> ran =
-            run_wave(wave, host_counts, host_errors);
-        if (!ran) {
-            return ran.error();
-        }
-
-        pending = std::move(rest);
-        for (std::size_t local = 0; local < wave.size(); ++local) {
-            const std::size_t index = wave[local];
-            if (host_errors[local] != 0) {
-                const std::size_t size = blocks[index].data.size();
-                if (capacities[index] >= detail::max_token_capacity(size)) {
-                    // Even the worst-case arena overflowed: report as before.
-                    return core::ResourceError::kDeviceError;
-                }
-                capacities[index] = detail::grow_token_capacity(capacities[index], size);
-                pending.push_back(index);
-            } else if (host_counts[local] > capacities[index]) {
-                return core::ResourceError::kDeviceError;
-            }
-        }
+    // The wave budget counts the complete device staging of a wave, not only
+    // the token arenas: data, the hash heads, the 4-byte heads, the prev chain
+    // links, the per-block price scratch and the token arenas.
+    const auto block_bytes = [&blocks](std::size_t index, std::uint32_t capacity) noexcept {
+        const ParseBlock& block = blocks[index];
+        const std::size_t size = block.data.size();
+        const std::size_t head_bytes =
+            align_up(std::size_t{1} << block.params.hash_bits) * sizeof(std::uint32_t);
+        const std::size_t head4_bytes =
+            align_up(std::size_t{1} << (block.params.hash_bits - 2)) * sizeof(std::uint32_t);
+        const std::size_t prev_bytes = align_up(size) * sizeof(std::uint32_t);
+        const std::size_t price_scratch = align_up(detail::lz_priced_scratch_bytes());
+        return align_up(size) + head_bytes + head4_bytes + prev_bytes + price_scratch +
+               detail::token_arena_bytes(capacity);
+    };
+    const auto wave_overhead = [](std::size_t count) noexcept {
+        return detail::token_arena_align(count * sizeof(std::uint32_t)) +
+               detail::token_arena_align(count * sizeof(std::uint32_t)) +
+               detail::token_arena_align(count * sizeof(detail::LzParseBlock));
+    };
+    const core::ResourceError error = detail::run_token_arena_waves(
+        capacities, max_capacities, std::move(pending), block_bytes, wave_overhead, run_wave);
+    if (error != core::ResourceError::kOk) {
+        return error;
     }
     return result;
 }

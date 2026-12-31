@@ -10,11 +10,13 @@
 //  - each block starts with a modest guess (initial_token_capacity), and a
 //    block whose kernel reported a token overflow is retried with its capacity
 //    doubled, up to the worst case (grow_token_capacity). The kernels check
-//    `count + N > capacity` before writing and are deterministic, so a retry
-//    writes the exact same tokens as a single worst-case run;
-//  - a batch is split into waves whose aligned token arenas sum to at most
-//    kTokenArenaBudgetBytes. A single block whose arena alone is larger than
-//    the budget still runs, alone in its wave.
+//    `capacity < 2 || capacity - count < 2` (and `< 1` for the trailing literal
+//    run) before writing and are deterministic, so a retry writes the exact same
+//    tokens as a single worst-case run;
+//  - a batch is split into waves whose COMPLETE device staging (block data,
+//    hash/chain/prev arrays, token arenas, counters and descriptors) fits
+//    kWaveBudgetBytes. A single block whose staging alone is larger than the
+//    budget still runs, alone in its wave.
 //
 // Callers validate the block size (<= UINT32_MAX - 2) before using these
 // helpers, so capacity arithmetic never wraps a u32 and the byte math (done in
@@ -24,7 +26,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
+#include "digamma/core/resources.hpp"
 #include "lz_internal.hpp"
 
 namespace digamma::cuda::detail {
@@ -32,9 +37,9 @@ namespace digamma::cuda::detail {
 // A small block still gets this many tokens, capped at size + 2.
 inline constexpr std::uint32_t kMinTokenCapacity = 1024;
 
-// Token-arena budget of one wave: the sum of the 256-byte-aligned per-block
-// token arenas in one device allocation.
-inline constexpr std::size_t kTokenArenaBudgetBytes = std::size_t{64} << 20;
+// Device-staging budget of one wave: data + hash/chain/prev + token arenas +
+// counters + descriptors.
+inline constexpr std::size_t kWaveBudgetBytes = std::size_t{64} << 20;
 
 inline constexpr std::size_t kTokenArenaAlignment = 256;
 
@@ -60,22 +65,44 @@ inline constexpr std::size_t kTokenArenaAlignment = 256;
     return static_cast<std::uint32_t>(std::clamp(guess, floor, maximum));
 }
 
-// Next capacity after an overflow: double, capped at size + 2. Returns
-// `current` (the worst case) when there is nothing left to grow.
-[[nodiscard]] inline constexpr std::uint32_t grow_token_capacity(std::uint32_t current,
-                                                                std::size_t size) noexcept {
-    const std::uint32_t maximum = max_token_capacity(size);
-    if (current >= maximum) {
-        return maximum;
+// Next capacity after an overflow: double, capped at max_capacity. Returns
+// `current` when the worst case is already reached.
+[[nodiscard]] inline constexpr std::uint32_t grow_token_capacity(
+    std::uint32_t current, std::uint32_t max_capacity) noexcept {
+    if (current >= max_capacity) {
+        return max_capacity;
     }
     const std::uint64_t doubled = static_cast<std::uint64_t>(current) * 2;
-    return static_cast<std::uint32_t>(std::min<std::uint64_t>(doubled, maximum));
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(doubled, max_capacity));
 }
 
-[[nodiscard]] inline constexpr bool token_arena_wave_fits(std::size_t used_bytes,
-                                                         std::size_t next_bytes) noexcept {
-    return used_bytes <= kTokenArenaBudgetBytes &&
-           next_bytes <= kTokenArenaBudgetBytes - used_bytes;
+[[nodiscard]] inline constexpr bool token_arena_wave_fits(
+    std::size_t used_bytes, std::size_t next_bytes,
+    std::size_t budget = kWaveBudgetBytes) noexcept {
+    return used_bytes <= budget && next_bytes <= budget - used_bytes;
+}
+
+// Conservative peak of one parse, used for the VRAM budget check. The stages
+// do not overlap, so their peak - not the sum - bounds the call:
+//  - match finder: build_match_finder stages data plus four u32 arrays per
+//    position (hash, sorted, temp, prev) and three bucket arrays
+//    (offsets, cursor, head): 17 * size + 12 * buckets; find_best_all stages
+//    data plus three u32 arrays: 13 * size;
+//  - decision: data + chain matches (8 bytes/pos, non-cost-aware only) or
+//    prev (4 bytes/pos, cost-aware only) + the WORST-CASE token arena of
+//    size + 2 tokens (20 * size bytes). The arena usually stays at the initial
+//    guess (size / 4 + 16), but it may grow up to the worst case, and the
+//    budget check must cover the real peak so it never admits a job that can
+//    exceed the user's --gpu-max-memory.
+// Plus a constant for the 256-byte region alignment and the descriptors.
+[[nodiscard]] inline constexpr std::uint64_t parse_peak_estimate(
+    std::size_t size, std::uint32_t hash_bits) noexcept {
+    const std::uint64_t positions = size;
+    const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
+    const std::uint64_t match_finder = 17 * positions + 12 * buckets;
+    const std::uint64_t decision =
+        13 * positions + token_arena_bytes(max_token_capacity(size));
+    return std::max(match_finder, decision) + 65536;
 }
 
 // Peak token-arena and total device-buffer sizes observed since the last
@@ -111,6 +138,81 @@ inline void reset_token_arena_stats() noexcept {
     stats.peak_token_bytes.store(0, std::memory_order_relaxed);
     stats.peak_arena_bytes.store(0, std::memory_order_relaxed);
     stats.allocations.store(0, std::memory_order_relaxed);
+}
+
+// Packs one wave from `pending`: greedily adds blocks while their staging
+// bytes plus the wave overhead of the resulting block count fit `budget`.
+// The first pending block is always taken, even when it alone exceeds the
+// budget, so every pending block makes progress.
+template <typename BlockBytes, typename WaveOverhead>
+inline void select_token_arena_wave(const std::vector<std::size_t>& pending,
+                                     BlockBytes block_bytes,
+                                     WaveOverhead wave_overhead,
+                                     std::size_t budget,
+                                     std::vector<std::size_t>& wave,
+                                     std::vector<std::size_t>& rest) {
+    wave.clear();
+    rest.clear();
+    wave.reserve(pending.size());
+    rest.reserve(pending.size());
+    std::size_t used = 0;
+    for (const std::size_t index : pending) {
+        const std::size_t bytes = block_bytes(index);
+        if (!wave.empty() &&
+            (!token_arena_wave_fits(used, bytes, budget) ||
+             wave_overhead(wave.size() + 1) > budget - used - bytes)) {
+            rest.push_back(index);
+            continue;
+        }
+        wave.push_back(index);
+        used += bytes;
+    }
+}
+
+// Runs `pending` waves through `run_wave`, retrying blocks that reported a
+// token overflow with a doubled capacity until they fit or the worst case
+// still overflows (kDeviceError). `block_bytes(index, capacity)` is the full
+// staging cost of one block in a wave; `wave_overhead(count)` is the
+// per-wave counters/descriptors cost; both are compared against `budget`.
+template <typename BlockBytes, typename WaveOverhead, typename RunWave>
+[[nodiscard]] inline core::ResourceError run_token_arena_waves(
+    std::vector<std::uint32_t>& capacities,
+    const std::vector<std::uint32_t>& max_capacities,
+    std::vector<std::size_t> pending,
+    BlockBytes block_bytes,
+    WaveOverhead wave_overhead,
+    RunWave run_wave,
+    std::size_t budget = kWaveBudgetBytes) {
+    std::vector<std::size_t> wave;
+    std::vector<std::size_t> rest;
+    std::vector<std::uint32_t> host_counts;
+    std::vector<std::uint32_t> host_errors;
+    while (!pending.empty()) {
+        select_token_arena_wave(
+            pending,
+            [&](std::size_t index) { return block_bytes(index, capacities[index]); },
+            wave_overhead, budget, wave, rest);
+        const core::ResourceError error = run_wave(wave, host_counts, host_errors);
+        if (error != core::ResourceError::kOk) {
+            return error;
+        }
+        pending = std::move(rest);
+        for (std::size_t local = 0; local < wave.size(); ++local) {
+            const std::size_t index = wave[local];
+            if (host_errors[local] != 0) {
+                if (capacities[index] >= max_capacities[index]) {
+                    // Even the worst-case arena overflowed: report as before.
+                    return core::ResourceError::kDeviceError;
+                }
+                capacities[index] =
+                    grow_token_capacity(capacities[index], max_capacities[index]);
+                pending.push_back(index);
+            } else if (host_counts[local] > capacities[index]) {
+                return core::ResourceError::kDeviceError;
+            }
+        }
+    }
+    return core::ResourceError::kOk;
 }
 
 }  // namespace digamma::cuda::detail

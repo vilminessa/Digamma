@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -69,6 +70,7 @@ struct CudaRansBackend::Impl {
 
     RansWorkspace workspace;  // persistent device and pinned staging
     Stream stream;            // owned, created once
+    std::mutex mutex;         // serializes decode/take_metrics on a shared instance
     std::uint64_t vram_budget = kUnlimitedVramBytes;
     int device = -1;
     RansBackendError init_error = RansBackendError::kOk;
@@ -153,6 +155,9 @@ const char* CudaRansBackend::name() const noexcept {
 }
 
 RansDecodeOutcome CudaRansBackend::decode(const RansDecodeJob& job, std::span<std::byte> out) {
+    // The rANS backend is shared by the parallel extraction workers; guard the
+    // shared stream, workspace and metrics.
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
     ++impl_->metrics.calls;
     if (impl_->init_error != RansBackendError::kOk) {
         return {impl_->init_error, Status::kOk};
@@ -283,6 +288,7 @@ RansDecodeOutcome CudaRansBackend::decode(const RansDecodeJob& job, std::span<st
 }
 
 RansBackendMetrics CudaRansBackend::take_metrics() noexcept {
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
     const RansBackendMetrics result = impl_->metrics;
     impl_->metrics = RansBackendMetrics{};
     return result;

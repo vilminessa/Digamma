@@ -54,7 +54,10 @@ default:
   payload 6381 -> 2266 B (-64.5%), and the ratio gate found no corpus worse;
 - order-1 literal contexts on `cum + coarse`: **implemented, opt-in** -
   `lit_ctx_bits` 4..8 (up to 256 contexts, compact cum+coarse model, escape to
-  context 0); the default stays 3;
+  context 0); the default stays 3. The ratio report gates on >= 3% micro gain
+  and `micro - MDE > 0` by default, `DIGAMMA_ORDER1_GATE=1` additionally
+  enforces the 1.5% MDE budget, and `DIGAMMA_ORDER1_JSON=<path>` exports the
+  summary for `bench/perf_gate.py`;
 - `lenState` distance models;
 - REP/new separation;
 - per-segment LIT.
@@ -95,6 +98,9 @@ bitwise max mode under a separate id.
 0. Baseline first: the R11 benchmark on the Chorolith corpus (zstd-3 baseline,
    16 KiB-2 MiB blocks), registration of the media wrapper `0x12` in the
    container, and DGLZ2 as the write default once the gates pass.
+   - DGLZ2 as the write default: **done** (2026-12-24) — the ratio gate passed
+     (no corpus worse than DGLZ v1 `max`), so `0x11` is the default write
+     codec and DGLZ v1 `0x10` stays available with `--codec=dglz`.
 1. Ratio quick wins: the encoder-only items of track 1 (sparse tables
    landed with params v3 and are on by default).
 2. Speed: the parallel block pipeline; then the GPU LIT, M4b and decision

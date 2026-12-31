@@ -8,7 +8,21 @@ if(TARGET Digamma::codec)
     return()
 endif()
 
-project(Digamma VERSION 0.1.0 LANGUAGES CXX)
+# Release builds can stamp the version from a tag (e.g. -DDIGAMMA_RELEASE_VERSION=v0.2.0).
+# The numeric part feeds project(VERSION ...) / CMake package compatibility; the full
+# string (including optional prerelease suffix) is exposed as DIGAMMA_VERSION_STRING.
+set(DIGAMMA_RELEASE_VERSION "" CACHE STRING "Override release version (e.g. v0.2.0 or 0.2.0-rc.1)")
+set(_digamma_default_version "0.1.0")
+if(DIGAMMA_RELEASE_VERSION MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)(.*)$")
+    set(_digamma_version_numeric "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+    set(_digamma_version_full "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}${CMAKE_MATCH_4}")
+else()
+    set(_digamma_version_numeric "${_digamma_default_version}")
+    set(_digamma_version_full "${_digamma_default_version}")
+endif()
+
+project(Digamma VERSION ${_digamma_version_numeric} LANGUAGES CXX)
+set(DIGAMMA_VERSION_FULL "${_digamma_version_full}")
 
 # The module directory is appended, never prepended, and every module carries a
 # Digamma prefix, so a host project's Options.cmake/Warnings.cmake cannot be

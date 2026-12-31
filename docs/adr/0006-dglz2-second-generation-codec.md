@@ -99,3 +99,6 @@ normative bitstream is `docs/DGLZ2.md`.
   true`; `false` keeps the v2 dense layout), order-1 contexts (4..8) are
   implemented as an opt-in (`Config::lit_ctx_bits`, compact cum+coarse model,
   escape to context 0), and version 2 blocks stay readable.
+- 2026-12-24: DGLZ2 (`0x11`) is now the default writer codec (params v3);
+  DGLZ v1 (`0x10`) remains available with `--codec=dglz`. The earlier notes
+  saying DGLZ v1 is still the default are historical.

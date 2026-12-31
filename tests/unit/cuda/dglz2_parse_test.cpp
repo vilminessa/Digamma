@@ -137,19 +137,150 @@ TEST(cuda_dglz2_token_arena_policy) {
                std::size_t{20} * 1024 * 1024 + 512);
     REQUIRE(token_arena_bytes(4u << 20) < token_arena_bytes(max_token_capacity(4u << 20)));
     // Growth doubles and never exceeds size + 2.
-    REQUIRE_EQ(grow_token_capacity(1048592u, 4u << 20), 2097184u);
-    REQUIRE_EQ(grow_token_capacity(2097184u, 4u << 20), 4194306u);
-    REQUIRE_EQ(grow_token_capacity(4194306u, 4u << 20), 4194306u);
-    REQUIRE_EQ(grow_token_capacity(initial_token_capacity(1), 1), 3u);
-    // Wave packing respects the budget (a single oversized block is handled
-    // by the caller, which always starts a wave with one block).
-    REQUIRE(token_arena_wave_fits(0, kTokenArenaBudgetBytes));
-    REQUIRE(token_arena_wave_fits(kTokenArenaBudgetBytes - 1, 1));
-    REQUIRE(!token_arena_wave_fits(kTokenArenaBudgetBytes, 1));
-    REQUIRE(!token_arena_wave_fits(kTokenArenaBudgetBytes, kTokenArenaBudgetBytes));
+    REQUIRE_EQ(grow_token_capacity(1048592u, max_token_capacity(4u << 20)), 2097184u);
+    REQUIRE_EQ(grow_token_capacity(2097184u, max_token_capacity(4u << 20)), 4194306u);
+    REQUIRE_EQ(grow_token_capacity(4194306u, max_token_capacity(4u << 20)), 4194306u);
+    REQUIRE_EQ(grow_token_capacity(initial_token_capacity(1), 3u), 3u);
+    // Wave packing respects the full-staging budget; a single oversized block
+    // is handled by the callers, which always start a wave with one block.
+    REQUIRE_EQ(kWaveBudgetBytes, std::size_t{64} << 20);
+    REQUIRE(token_arena_wave_fits(0, kWaveBudgetBytes));
+    REQUIRE(token_arena_wave_fits(kWaveBudgetBytes - 1, 1));
+    REQUIRE(!token_arena_wave_fits(kWaveBudgetBytes, 1));
+    REQUIRE(!token_arena_wave_fits(kWaveBudgetBytes, kWaveBudgetBytes));
+    // The VRAM estimate covers the worst-case token arena (size + 2 tokens).
+    for (const std::size_t size :
+         {std::size_t{64 * 1024}, std::size_t{4u << 20}, std::size_t{16u << 20}}) {
+        const std::uint32_t hash_bits = digamma::codec::dglz2::hash_bits_for_size(size);
+        const std::uint64_t buckets = std::uint64_t{1} << hash_bits;
+        const std::uint64_t match_finder = 17 * std::uint64_t{size} + 12 * buckets;
+        const std::uint64_t worst_decision =
+            13 * std::uint64_t{size} + token_arena_bytes(max_token_capacity(size));
+        REQUIRE_EQ(parse_peak_estimate(size, hash_bits),
+                   std::max(match_finder, worst_decision) + 65536);
+        REQUIRE(parse_peak_estimate(size, hash_bits) >= worst_decision);
+        REQUIRE(parse_peak_estimate(size, hash_bits) >
+                std::max(match_finder,
+                         13 * std::uint64_t{size} +
+                             token_arena_bytes(initial_token_capacity(size))) +
+                    65536);
+    }
+}
+
+TEST(cuda_dglz2_token_arena_wave_planner) {
+    using namespace digamma::cuda::detail;
+    // Greedy packing under an artificial budget, including per-wave overhead:
+    // block = 40 bytes, overhead = 10 bytes per block -> two blocks = 100.
+    std::vector<std::size_t> pending{0, 1, 2, 3};
+    std::vector<std::size_t> wave;
+    std::vector<std::size_t> rest;
+    select_token_arena_wave(
+        pending, [](std::size_t) { return std::size_t{40}; },
+        [](std::size_t count) { return count * 10; }, 100, wave, rest);
+    REQUIRE_EQ(wave.size(), std::size_t{2});
+    REQUIRE_EQ(wave[0], std::size_t{0});
+    REQUIRE_EQ(wave[1], std::size_t{1});
+    REQUIRE_EQ(rest.size(), std::size_t{2});
+    REQUIRE_EQ(rest[0], std::size_t{2});
+    REQUIRE_EQ(rest[1], std::size_t{3});
+    const std::vector<std::size_t> second_pending = rest;
+    select_token_arena_wave(
+        second_pending, [](std::size_t) { return std::size_t{40}; },
+        [](std::size_t count) { return count * 10; }, 100, wave, rest);
+    REQUIRE_EQ(wave.size(), std::size_t{2});
+    REQUIRE_EQ(wave[0], std::size_t{2});
+    REQUIRE_EQ(wave[1], std::size_t{3});
+    REQUIRE(rest.empty());
+
+    // A single block larger than the budget still goes alone into a wave.
+    select_token_arena_wave(
+        pending, [](std::size_t index) { return index == 0 ? std::size_t{150} : std::size_t{10}; },
+        [](std::size_t) { return std::size_t{0}; }, 100, wave, rest);
+    REQUIRE_EQ(wave.size(), std::size_t{1});
+    REQUIRE_EQ(wave[0], std::size_t{0});
+    REQUIRE_EQ(rest.size(), std::size_t{3});
+    REQUIRE_EQ(rest[0], std::size_t{1});
+    REQUIRE_EQ(rest[1], std::size_t{2});
+    REQUIRE_EQ(rest[2], std::size_t{3});
+
+    // Several consecutive doublings, then success: 10 -> 20 -> 40 -> 80 ->
+    // 160 -> 320 -> 640 (the block succeeds at 640).
+    std::vector<std::uint32_t> capacities{10, 10};
+    const std::vector<std::uint32_t> max_capacities{1000, 1000};
+    std::vector<std::uint32_t> attempted;
+    const digamma::core::ResourceError grown = run_token_arena_waves(
+        capacities, max_capacities, std::vector<std::size_t>{0, 1},
+        [](std::size_t, std::uint32_t) { return std::size_t{1}; },
+        [](std::size_t) { return std::size_t{0}; },
+        [&](const std::vector<std::size_t>& current, std::vector<std::uint32_t>& counts,
+            std::vector<std::uint32_t>& errors) {
+            counts.assign(current.size(), 0);
+            errors.assign(current.size(), 0);
+            attempted.push_back(capacities[current[0]]);
+            for (std::size_t local = 0; local < current.size(); ++local) {
+                const std::size_t index = current[local];
+                if (capacities[index] < 500) {
+                    errors[local] = 1;
+                } else {
+                    counts[local] = 1;
+                }
+            }
+            return digamma::core::ResourceError::kOk;
+        },
+        std::size_t{1} << 20);
+    REQUIRE_EQ(grown, digamma::core::ResourceError::kOk);
+    const std::vector<std::uint32_t> expected_attempts{10, 20, 40, 80, 160, 320, 640};
+    REQUIRE_EQ(attempted, expected_attempts);
+    REQUIRE_EQ(capacities[0], 640u);
+    REQUIRE_EQ(capacities[1], 640u);
+
+    // Overflow at the worst-case capacity is still an error, after exactly
+    // the doubling chain up to the cap.
+    std::vector<std::uint32_t> capped_capacities{10};
+    const std::vector<std::uint32_t> capped_max{80};
+    attempted.clear();
+    const digamma::core::ResourceError capped = run_token_arena_waves(
+        capped_capacities, capped_max, std::vector<std::size_t>{0},
+        [](std::size_t, std::uint32_t) { return std::size_t{1}; },
+        [](std::size_t) { return std::size_t{0}; },
+        [&](const std::vector<std::size_t>& current, std::vector<std::uint32_t>& counts,
+            std::vector<std::uint32_t>& errors) {
+            counts.assign(current.size(), 0);
+            errors.assign(current.size(), 1);
+            attempted.push_back(capped_capacities[current[0]]);
+            return digamma::core::ResourceError::kOk;
+        },
+        std::size_t{1} << 20);
+    REQUIRE_EQ(capped, digamma::core::ResourceError::kDeviceError);
+    const std::vector<std::uint32_t> expected_capped{10, 20, 40, 80};
+    REQUIRE_EQ(attempted, expected_capped);
+    REQUIRE_EQ(capped_capacities[0], 80u);
+
+    // The scheduler itself packs a batch into waves under the budget.
+    std::vector<std::uint32_t> batch_capacities(4, 1);
+    const std::vector<std::uint32_t> batch_max(4, 100);
+    std::vector<std::size_t> wave_sizes;
+    const digamma::core::ResourceError packed = run_token_arena_waves(
+        batch_capacities, batch_max, std::vector<std::size_t>{0, 1, 2, 3},
+        [](std::size_t, std::uint32_t) { return std::size_t{40}; },
+        [](std::size_t count) { return count * 10; },
+        [&](const std::vector<std::size_t>& current, std::vector<std::uint32_t>& counts,
+            std::vector<std::uint32_t>& errors) {
+            wave_sizes.push_back(current.size());
+            counts.assign(current.size(), 1);
+            errors.assign(current.size(), 0);
+            return digamma::core::ResourceError::kOk;
+        },
+        100);
+    REQUIRE_EQ(packed, digamma::core::ResourceError::kOk);
+    const std::vector<std::size_t> expected_waves{2, 2};
+    REQUIRE_EQ(wave_sizes, expected_waves);
 }
 
 TEST(cuda_dglz2_parse_rejects_oversized_block) {
+    if (!require_gpu(__func__)) {
+        return;
+    }
     // The token arena is size + 2 tokens: a block size near UINT32_MAX is
     // rejected during validation, before any allocation, and the bogus data
     // pointer is never dereferenced.
@@ -257,7 +388,8 @@ TEST(cuda_dglz2_parse_token_arena_grows_and_matches_oracle) {
     REQUIRE(stats.peak_token_bytes.load() < worst_case);
     REQUIRE(stats.peak_token_bytes.load() >=
             digamma::cuda::detail::token_arena_bytes(
-                digamma::cuda::detail::grow_token_capacity(initial, data.size())));
+                digamma::cuda::detail::grow_token_capacity(
+                    initial, digamma::cuda::detail::max_token_capacity(data.size()))));
 
     const std::vector<digamma::cuda::ParseToken>& gpu_oracle = oracle.value()[0];
     const std::vector<digamma::cuda::ParseToken>& gpu_decided = decided.value()[0];

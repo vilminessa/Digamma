@@ -38,3 +38,10 @@ target_link_libraries(digamma_media_writer_test PRIVATE digamma_core digamma_tes
 target_include_directories(digamma_media_writer_test PRIVATE "${PROJECT_SOURCE_DIR}/src/codec/media")
 digamma_set_warnings(digamma_media_writer_test)
 add_test(NAME unit.core_media_writer COMMAND digamma_media_writer_test)
+
+add_executable(digamma_parallel_block_source_test parallel_block_source_test.cpp)
+target_link_libraries(digamma_parallel_block_source_test PRIVATE digamma_core digamma_test_support)
+# parallel_block_source.hpp is an internal header living next to the core sources.
+target_include_directories(digamma_parallel_block_source_test PRIVATE "${PROJECT_SOURCE_DIR}/src/core")
+digamma_set_warnings(digamma_parallel_block_source_test)
+add_test(NAME unit.core_parallel_block_source COMMAND digamma_parallel_block_source_test)

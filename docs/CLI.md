@@ -66,7 +66,7 @@ Canonical long names are used in JSON documents and progress events.
 treats `help` as an item name.
 
 `dgm i <archive>` prints the TOC codec table with hexadecimal codec ids and
-the parameter size, for example `codec dglz (id 0x10, params 24 B)`.
+the parameter size, for example `codec dglz2 (id 0x11, params 24 B)`.
 
 ---
 
@@ -96,7 +96,7 @@ separators listed below. Long names may be written with **one or two dashes**
 | `--strict-checksums` | `--strict-checksums`, `-strict-checksums` | `x`, `e`, `t`: fail on checksums this build cannot verify |
 | `--max-decode-memory=SIZE` | `--max-decode-memory=SIZE`, `-max-decode-memory=SIZE` | cap the estimated peak memory of decoding a block; K/M/G binary suffix, no suffix = MiB (§4.5) |
 | `--device=SPEC` | `--device=SPEC`, `-device=SPEC` | `auto`, `cpu`, `gpu`, `gpu:N` or `N` (§4.3) |
-| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | block codec for `a`: `store`, `dglz`, `dglz2` or explicit opt-in `media` (§4.4) |
+| `--codec=NAME` | `--codec=NAME`, `-codec=NAME` | `a`: block codec `store`, `dglz`, `dglz2` or explicit opt-in `media` (default `dglz2`) (§4.4) |
 | `--block-alignment=SIZE` | `--block-alignment=SIZE`, `-block-alignment=SIZE` | `a`: alignment of block starts, `512`, `4096` (default) or `65536` bytes; K/M suffix accepted (§4.6) |
 | `--block-size=SIZE` | `--block-size=SIZE`, `-block-size=SIZE` | `a`: target size of one solid block, `256K`..`256M` bytes and a multiple of 4096 (default `4M` = 4 MiB); K/M/G suffix accepted, no suffix = bytes (§4.7) |
 | `--no-cpu-fallback` | `--no-cpu-fallback`, `-no-cpu-fallback` | forbid falling back to the CPU |
@@ -190,18 +190,26 @@ resolve.
 
 | `NAME` | Id | Meaning |
 |--------|----|---------|
-| absent | `0x10` | DGLZ v1 (default; behaviour unchanged) |
+| absent | `0x11` | DGLZ2 (default; parameter block version 3) |
 | `store` | `0x00` | store blocks uncompressed |
 | `dglz` | `0x10` | DGLZ v1 |
 | `dglz2` | `0x11` | DGLZ2 |
 | `media` | `0x12` | MEDIA wrapper (explicit opt-in) |
 
+Without `--codec` the writer uses DGLZ2 (`0x11`) with parameter block version 3
+(sparse tables). `--codec=dglz` selects DGLZ v1 (`0x10`) explicitly.
+
 `--codec=store` (like `-mx=0`) never compresses: every block is STORE and the
 TOC codec table stays empty, because STORE is implicit. With any other codec a
 block that does not get strictly smaller is still stored. DGLZ2 requires a TOC
 codec table entry, so an archive with DGLZ2 blocks carries its parameter block
-(visible in `dgm i`). `--codec=media` explicitly opts into the MEDIA wrapper;
-omitting `--codec` keeps the default DGLZ v1 behavior. The option is accepted
+(visible in `dgm i`). `--codec=media` explicitly opts into the MEDIA wrapper
+(it is never selected by default); omitting `--codec` keeps the DGLZ2 default.
+The archive's `min_reader_version` follows the codecs actually committed:
+compressed MEDIA schema1/recipe0 blocks require reader 7, a committed MEDIA
+schema2 block (the RGB16 per-row high/low shuffle) raises it to 8, and an
+archive with no compressed MEDIA blocks (including the DGLZ2 default and a
+`--codec=media -mx=0` STORE-only run) keeps reader 6. The option is accepted
 by `a` only; another command rejects it with
 `option '--codec' is not supported by command '<name>'`.
 
@@ -236,13 +244,19 @@ applies to DGLZ2 blocks (the only codec that can estimate its peak). Without
 the option, or with a value above the estimate, decoding is unchanged: every
 archive that decoded before still decodes.
 
+The CLI applies the value as the process-wide codec default
+(`codec::set_decode_memory_limit()`) for the duration of the run; the
+equivalent embedding API is `StreamLimits::max_decode_memory`
+(`docs/EMBEDDING.md`).
+
 ### 4.6 Block alignment
 
 `--block-alignment=SIZE` sets the alignment of block starts in the archive
-written by `add`. `SIZE` is a byte count with an optional binary suffix
-(`K` = KiB, `M` = MiB, case-insensitive); only the alignments the format allows
-are valid: `512`, `4096` (the default) or `65536`. An empty value, any other
-number or trailing garbage is a usage error (exit 3).
+written by `add` (`AddOptions::block_alignment`). `SIZE` is a byte count with
+an optional binary suffix (`K` = KiB, `M` = MiB, case-insensitive); only the
+alignments the format allows are valid: `512`, `4096` (the default) or
+`65536`. An empty value, any other number or trailing garbage is a usage error
+(exit 3).
 
 The alignment trades padding against I/O friendliness: every block starts on an
 alignment boundary, so the 4096 default wastes a few kilobytes of padding in a

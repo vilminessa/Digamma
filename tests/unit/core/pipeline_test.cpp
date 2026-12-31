@@ -186,7 +186,8 @@ TEST(writer_is_deterministic_across_thread_counts) {
     REQUIRE_EQ(info.value().default_block_size, std::uint32_t{256u * 1024u});
     REQUIRE(std::any_of(info.value().codecs.begin(), info.value().codecs.end(),
                         [](const digamma::core::CodecSummary& codec) {
-                            return codec.codec_id == digamma::format::kCodecDglz;
+                            // DGLZ2 (0x11) is the default write codec.
+                            return codec.codec_id == digamma::format::kCodecDglz2;
                         }));
 }
 

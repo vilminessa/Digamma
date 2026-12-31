@@ -134,7 +134,7 @@ TEST(store_blocks_roundtrip) {
     REQUIRE(test_archive(archive).ok());
 }
 
-TEST(dglz_blocks_roundtrip_fast_and_max) {
+TEST(default_codec_blocks_roundtrip_fast_and_max) {
     for (const bool fast : {true, false}) {
         TempTree tree;
         tree.write_bytes("text/data.txt", pattern_bytes(200 * 1024));
@@ -148,20 +148,20 @@ TEST(dglz_blocks_roundtrip_fast_and_max) {
 
         const InspectedArchive inspected = inspect_container(archive);
         REQUIRE(!inspected.blocks.empty());
-        bool any_dglz = false;
+        bool any_dglz2 = false;
         for (const digamma::format::BlockIndexEntry& block : inspected.blocks) {
-            any_dglz = any_dglz || block.codec_id == digamma::format::kCodecDglz;
+            any_dglz2 = any_dglz2 || block.codec_id == digamma::format::kCodecDglz2;
         }
-        REQUIRE(any_dglz);
+        REQUIRE(any_dglz2);
 
-        // The writer made the archive self-describing: DGLZ parameters are in
-        // the TOC codec table and inspect_archive surfaces them.
+        // The writer made the archive self-describing: DGLZ2 parameters are
+        // in the TOC codec table and inspect_archive surfaces them.
         const Result<ArchiveInfo> info = inspect_archive(archive);
         REQUIRE(info.ok());
         REQUIRE(!info.value().codecs.empty());
-        REQUIRE_EQ(info.value().codecs[0].codec_id, digamma::format::kCodecDglz);
-        REQUIRE_EQ(info.value().codecs[0].name, std::string("dglz"));
-        REQUIRE_EQ(info.value().codecs[0].version, std::uint8_t{1});
+        REQUIRE_EQ(info.value().codecs[0].codec_id, digamma::format::kCodecDglz2);
+        REQUIRE_EQ(info.value().codecs[0].name, std::string("dglz2"));
+        REQUIRE_EQ(info.value().codecs[0].version, std::uint8_t{3});
         REQUIRE_EQ(info.value().compression_mode, std::optional<std::string>(fast ? "fast" : "max"));
 
         ExtractOptions extract;
@@ -170,6 +170,37 @@ TEST(dglz_blocks_roundtrip_fast_and_max) {
         require_same_tree(source, extract.out_dir / "text");
         REQUIRE(test_archive(archive).ok());
     }
+}
+
+TEST(explicit_dglz_v1_codec_roundtrip) {
+    TempTree tree;
+    tree.write_bytes("text/data.txt", pattern_bytes(200 * 1024));
+    const std::filesystem::path source = tree.root() / "text";
+    const std::filesystem::path archive = tree.root() / "dglz.v6";
+    AddOptions options;
+    options.block_size = 256u * 1024u;
+    options.codec = digamma::format::kCodecDglz;
+    const std::array<std::filesystem::path, 1> items{source};
+    REQUIRE(create_archive(archive, items, options).ok());
+
+    const InspectedArchive inspected = inspect_container(archive);
+    REQUIRE(!inspected.blocks.empty());
+    for (const digamma::format::BlockIndexEntry& block : inspected.blocks) {
+        REQUIRE_EQ(block.codec_id, digamma::format::kCodecDglz);
+    }
+
+    const Result<ArchiveInfo> info = inspect_archive(archive);
+    REQUIRE(info.ok());
+    REQUIRE_EQ(info.value().codecs.size(), std::size_t{1});
+    REQUIRE_EQ(info.value().codecs[0].codec_id, digamma::format::kCodecDglz);
+    REQUIRE_EQ(info.value().codecs[0].name, std::string("dglz"));
+    REQUIRE_EQ(info.value().codecs[0].version, std::uint8_t{1});
+
+    ExtractOptions extract;
+    extract.out_dir = tree.root() / "out";
+    REQUIRE(extract_archive(archive, extract).ok());
+    require_same_tree(source, extract.out_dir / "text");
+    REQUIRE(test_archive(archive).ok());
 }
 
 TEST(corrupt_block_payload_is_detected) {
@@ -356,18 +387,18 @@ TEST(compression_modes) {
 
         const InspectedArchive inspected = inspect_container(archive);
         REQUIRE(!inspected.blocks.empty());
-        bool any_dglz = false;
+        bool any_dglz2 = false;
         bool any_store = false;
         for (const digamma::format::BlockIndexEntry& block : inspected.blocks) {
-            any_dglz = any_dglz || block.codec_id == digamma::format::kCodecDglz;
+            any_dglz2 = any_dglz2 || block.codec_id == digamma::format::kCodecDglz2;
             any_store = any_store || block.codec_id == digamma::format::kCodecStore;
         }
         if (mode == Compression::kStore) {
-            REQUIRE(!any_dglz);
+            REQUIRE(!any_dglz2);
             REQUIRE(any_store);
             REQUIRE(inspected.toc.codecs.empty());
         } else {
-            REQUIRE(any_dglz);
+            REQUIRE(any_dglz2);
         }
 
         ExtractOptions extract;
@@ -729,7 +760,8 @@ TEST(resources_and_rans_metrics) {
     TempTree tree;
     // Large enough for the rANS backend thresholds of the DGLZ decoder
     // (>= 512 KiB compressed payload, >= 1 MiB raw), still compressible so the
-    // block is DGLZ and not STORE.
+    // block is DGLZ and not STORE. The codec is explicit: this test checks the
+    // DGLZ v1 rANS backend metrics; DGLZ2 reports through its own block backend.
     std::vector<std::byte> data = random_bytes(1536 * 1024, 21);
     const std::vector<std::byte> compressible = pattern_bytes(256 * 1024);
     std::copy(compressible.begin(), compressible.end(), data.begin());
@@ -737,7 +769,9 @@ TEST(resources_and_rans_metrics) {
     const std::filesystem::path source = tree.root() / "text";
     const std::filesystem::path archive = tree.root() / "a.v6";
     const std::array<std::filesystem::path, 1> items{source};
-    REQUIRE(create_archive(archive, items, AddOptions{}).ok());
+    AddOptions options;
+    options.codec = digamma::format::kCodecDglz;
+    REQUIRE(create_archive(archive, items, options).ok());
 
     // Forcing the CPU (device = -1) behaves exactly like the default.
     ExtractOptions extract;

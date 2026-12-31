@@ -697,7 +697,7 @@ TEST(run_cli_info_shows_codecs) {
 
     const RunResult info = run({"dgm", "i", archive.c_str()});
     REQUIRE_EQ(info.code, ExitCode::kOk);
-    REQUIRE(contains(info.out, "codec dglz (id 0x10, params 24 B)"));
+    REQUIRE(contains(info.out, "codec dglz2 (id 0x11, params 24 B)"));
 }
 
 TEST(run_cli_add_codec_selection) {
@@ -729,7 +729,8 @@ TEST(run_cli_add_codec_selection) {
     REQUIRE_EQ(read_file(temp.path() / "out" / "data.txt"), data);
 
     // MEDIA is selected only explicitly and requires reader revision 7 when a
-    // compressed MEDIA block is actually present.
+    // compressed MEDIA schema1/recipe0 block is actually present (schema2
+    // raises the requirement to revision 8).
     const std::string media_archive = temp.utf8() + "/media.v6";
     REQUIRE_EQ(run({"dgm", "a", "--codec=media", media_archive.c_str(), file.c_str()}).code,
                ExitCode::kOk);
@@ -755,11 +756,19 @@ TEST(run_cli_add_codec_selection) {
     REQUIRE(contains(media_store_info.out, "min reader 6"));
     REQUIRE(contains(media_store_info.out, "codecs: none"));
 
-    // No --codec keeps the DGLZ v1 default.
+    // Explicit DGLZ v1 stays available.
+    const std::string dglz_archive = temp.utf8() + "/dglz.v6";
+    REQUIRE_EQ(run({"dgm", "a", "--codec=dglz", dglz_archive.c_str(), file.c_str()}).code,
+               ExitCode::kOk);
+    const RunResult dglz_info = run({"dgm", "i", dglz_archive.c_str()});
+    REQUIRE_EQ(dglz_info.code, ExitCode::kOk);
+    REQUIRE(contains(dglz_info.out, "codec dglz (id 0x10, params 24 B)"));
+
+    // No --codec keeps the DGLZ2 default.
     const std::string default_archive = temp.utf8() + "/default.v6";
     REQUIRE_EQ(run({"dgm", "a", default_archive.c_str(), file.c_str()}).code, ExitCode::kOk);
     const RunResult default_info = run({"dgm", "i", default_archive.c_str()});
-    REQUIRE(contains(default_info.out, "codec dglz (id 0x10"));
+    REQUIRE(contains(default_info.out, "codec dglz2 (id 0x11"));
 }
 
 TEST(run_cli_unknown_codec) {
