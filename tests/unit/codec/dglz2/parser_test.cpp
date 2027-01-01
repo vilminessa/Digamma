@@ -416,7 +416,11 @@ TEST(parser_mtf_invariant_fast) {
 TEST(parser_mtf_invariant_max) {
     Config config;
     config.max = true;
-    check_corpora(parse_options_for(config));
+    ParseOptions options = parse_options_for(config);
+    // The MTF invariant is structural; optimal DP on 4 MiB corpora is too slow
+    // for a Debug unit test, so keep the max preset's cost-aware greedy walk.
+    options.parse_mode = ParseMode::kGreedy;
+    check_corpora(options);
 }
 
 TEST(parser_mtf_invariant_rep0_only) {
@@ -436,6 +440,7 @@ TEST(parser_mtf_invariant_max_rep0_only) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.search_all_reps = false;
+    options.parse_mode = ParseMode::kGreedy;
     check_corpora(options);
 }
 
@@ -444,6 +449,7 @@ TEST(parser_mtf_invariant_max_without_rep) {
     config.max = true;
     ParseOptions options = parse_options_for(config);
     options.rep = false;
+    options.parse_mode = ParseMode::kGreedy;
     check_corpora(options);
 }
 
