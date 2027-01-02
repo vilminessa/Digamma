@@ -291,6 +291,89 @@ struct FinishedBlock {
     bool uses_media_schema2 = false;
 };
 
+// Cheap incompressibility probe: sample a few positions and count 4-byte LZ
+// matches plus byte-distribution uniformity. Blocks with almost no matches and
+// near-uniform bytes (already-compressed/encrypted/media payloads like
+// JPG/MP4/CR3/AVI) are stored directly, saving full LZ+entropy work. Text and
+// structured data (many matches or skewed distribution) are never skipped.
+bool looks_incompressible(std::span<const std::byte> data) {
+    if (data.size() < 4096) {
+        return false;
+    }
+    static constexpr std::size_t kSampleBytes = 4096;
+    static constexpr std::size_t kSamples = 4;
+    static constexpr std::uint32_t kHashSize = 1u << 12;  // 4096 entries
+
+    const std::size_t step = data.size() / kSamples;
+    std::size_t total = 0;
+    std::size_t matched = 0;
+    std::array<std::uint32_t, 256> counts{};
+    std::array<std::int32_t, kHashSize> table{};
+
+    for (std::size_t s = 0; s < kSamples; ++s) {
+        const std::size_t start = std::min(s * step, data.size());
+        const std::size_t count = std::min(kSampleBytes, data.size() - start);
+        if (count < 8) {
+            continue;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            ++counts[std::to_integer<unsigned char>(data[start + i])];
+        }
+        table.fill(-1);
+        std::size_t i = 0;
+        const std::size_t limit = count - 4;
+        while (i < limit) {
+            const std::uint32_t v =
+                static_cast<std::uint32_t>(std::to_integer<unsigned char>(data[start + i])) |
+                (static_cast<std::uint32_t>(std::to_integer<unsigned char>(data[start + i + 1])) << 8) |
+                (static_cast<std::uint32_t>(std::to_integer<unsigned char>(data[start + i + 2])) << 16) |
+                (static_cast<std::uint32_t>(std::to_integer<unsigned char>(data[start + i + 3])) << 24);
+            const std::uint32_t h = (v * 2654435761u) >> 20;  // top 12 bits
+            const std::int32_t prev = table[h];
+            table[h] = static_cast<std::int32_t>(i);
+            if (prev >= 0) {
+                const std::size_t p = static_cast<std::size_t>(prev);
+                std::size_t mlen = 0;
+                const std::size_t maxl = std::min<std::size_t>(count - i, 64);
+                while (mlen < maxl && data[start + p + mlen] == data[start + i + mlen]) {
+                    ++mlen;
+                }
+                if (mlen >= 4) {
+                    matched += mlen;
+                    total += mlen;
+                    i += mlen;
+                    continue;
+                }
+            }
+            ++total;
+            ++i;
+        }
+        total += (count - std::min(i, count));
+    }
+
+    if (total == 0) {
+        return false;
+    }
+    // Fewer than 2% matched bytes means LZ cannot pay off its overhead.
+    if (matched * 50u >= total) {
+        return false;
+    }
+    // Also require near-uniform byte distribution (high entropy). This keeps
+    // slightly skewed payloads (where rANS can still win) on the normal path.
+    std::uint64_t sum_sq = 0;
+    std::size_t hist_total = 0;
+    for (const std::uint32_t c : counts) {
+        sum_sq += static_cast<std::uint64_t>(c) * c;
+        hist_total += c;
+    }
+    if (hist_total == 0) {
+        return false;
+    }
+    // ratio = sum_sq * 256 / hist_total^2; skip only when ratio <= 1.08.
+    return sum_sq * 256u <= static_cast<std::uint64_t>(hist_total) *
+                               static_cast<std::uint64_t>(hist_total) * 108u / 100u;
+}
+
 // Solid block assembly with a parallel compression pipeline:
 //
 //   packing thread (append) -> bounded job queue -> compression pool
@@ -506,6 +589,13 @@ private:
             done.status = {CoreError::kUnsupportedEntry,
                            "compression codec " + std::to_string(requested_codec) +
                                " is not available in this build"};
+            return done;
+        }
+        // Fast path for already-compressed/encrypted payloads (jpg/mp4/cr3/avi/...):
+        // skip expensive LZ parsing when sampled data is clearly incompressible.
+        const bool lz_family = codec->id == format::kCodecDglz || codec->id == format::kCodecDglz2;
+        if (lz_family && looks_incompressible(job.raw)) {
+            done.payload = std::move(job.raw);
             return done;
         }
         std::vector<std::byte> compressed;
