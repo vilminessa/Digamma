@@ -249,6 +249,21 @@ public:
         return [this](const core::ProgressEvent& event) { handle(event); };
     }
 
+    // A human-readable stage marker for long operations. Emitted only in
+    // text/bar modes (stderr); JSON mode stays machine-only and kNone stays
+    // silent.
+    void stage(std::string_view message) {
+        if (mode_ == ProgressMode::kNone || mode_ == ProgressMode::kJson ||
+            mode_ == ProgressMode::kAuto) {
+            return;
+        }
+        if (bar_open_) {
+            err_ << '\n';
+            bar_open_ = false;
+        }
+        err_ << "dgm: " << message << '\n';
+    }
+
     void finish() {
         if (bar_open_) {
             err_ << '\n';
@@ -257,6 +272,30 @@ public:
     }
 
 private:
+    static std::string_view phase_verb(core::ProgressPhase phase) noexcept {
+        switch (phase) {
+            case core::ProgressPhase::kPack:
+                return "packing";
+            case core::ProgressPhase::kExtract:
+                return "extracting";
+            case core::ProgressPhase::kVerify:
+                return "testing";
+        }
+        return "working";
+    }
+
+    static std::string_view entries_label(core::ProgressPhase phase) noexcept {
+        switch (phase) {
+            case core::ProgressPhase::kPack:
+                return "files";
+            case core::ProgressPhase::kExtract:
+                return "entries";
+            case core::ProgressPhase::kVerify:
+                return "blocks";
+        }
+        return "items";
+    }
+
     void handle(const core::ProgressEvent& event) {
         switch (mode_) {
             case ProgressMode::kNone:
@@ -265,11 +304,21 @@ private:
             case ProgressMode::kBar:
                 err_ << '\r' << std::setw(3) << percent_of(event) << "% "
                      << format_bytes(event.bytes_done) << '/' << format_bytes(event.bytes_total)
-                     << std::flush;
+                     << ' ' << phase_verb(event.phase);
+                if (event.entries_total != 0) {
+                    err_ << ' ' << event.entries_done << '/' << event.entries_total << ' '
+                         << entries_label(event.phase);
+                }
+                err_ << "   " << std::flush;
                 bar_open_ = true;
                 return;
             case ProgressMode::kPlain:
-                err_ << percent_of(event) << "% " << format_bytes(event.bytes_done) << '/'
+                err_ << phase_verb(event.phase);
+                if (event.entries_total != 0) {
+                    err_ << ' ' << event.entries_done << '/' << event.entries_total << ' '
+                         << entries_label(event.phase);
+                }
+                err_ << ' ' << percent_of(event) << "% " << format_bytes(event.bytes_done) << '/'
                      << format_bytes(event.bytes_total) << '\n';
                 return;
             case ProgressMode::kJson:
@@ -669,6 +718,7 @@ ExitCode run_add(const ParsedArgs& args, Session& session) {
     options.cancel = session.cancel;
     options.resources = args.options.resources;
 
+    progress.stage("scanning inputs...");
     const core::Result<void> result = core::create_archive(native_path(archive), items, options);
     progress.finish();
     if (!result.ok()) {
@@ -712,6 +762,7 @@ ExitCode run_extract(const ParsedArgs& args, Session& session, bool strip_paths)
     options.cancel = session.cancel;
     options.resources = args.options.resources;
 
+    progress.stage("opening archive...");
     const core::Result<void> result = core::extract_archive(native_path(archive), options);
     progress.finish();
     if (!result.ok()) {
@@ -775,6 +826,7 @@ ExitCode run_test(const ParsedArgs& args, Session& session) {
     options.cancel = session.cancel;
     options.resources = args.options.resources;
 
+    progress.stage("opening archive...");
     const core::Result<core::TestReport> result =
         core::test_archive_report(native_path(archive), options);
     progress.finish();
