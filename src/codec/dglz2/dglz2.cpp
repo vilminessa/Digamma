@@ -1253,8 +1253,30 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         if (!window_config.adaptive) {
             candidates.push_back({window_config.rep, window_config.lit_ctx_bits > 0});
         } else if (data.size() <= kAutoTrialLimit) {
-            candidates.push_back({false, false});              // tried first: wins ties
-            candidates.push_back({window_config.rep, window_config.lit_ctx_bits > 0});
+            // Small blocks: exact trial is cheap, so try all four REP x LIT_CTX
+            // combinations (deduped when a feature is disabled by config).
+            candidates.push_back({false, false});  // wins ties (simpler payload)
+            candidates.push_back({true, false});
+            candidates.push_back({false, true});
+            candidates.push_back({true, true});
+            std::vector<Features> deduped;
+            for (const Features& f : candidates) {
+                if ((f.rep && !window_config.rep) ||
+                    (f.lit_ctx && window_config.lit_ctx_bits == 0)) {
+                    continue;
+                }
+                bool seen = false;
+                for (const Features& d : deduped) {
+                    if (d == f) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    deduped.push_back(f);
+                }
+            }
+            candidates.swap(deduped);
         } else {
             // Context presence needs the literal order and the segment bounds
             // only, not a full token-stream build.
@@ -1272,7 +1294,7 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
             const bool has_short = stats.short_matches > 0;
             const std::vector<Features> estimated = choose_features_estimated(
                 tokens, has_short ? expanded_view() : tokens, has_short, data, stats,
-                window_config, context_count_present, base.num_segments, /*limit=*/2);
+                window_config, context_count_present, base.num_segments, /*limit=*/4);
             candidates.insert(candidates.end(), estimated.begin(), estimated.end());
         }
 
@@ -1283,9 +1305,6 @@ Result compress_impl(std::span<const std::byte> data, const Config& config,
         Features packed_features{};
         bool have_best = false;
         for (const Features& features : candidates) {
-            if (have_best && features == packed_features) {
-                continue;
-            }
             const bool use_expanded = !features.rep && stats.short_matches > 0;
             const std::vector<Token>& token_list = use_expanded ? expanded_view() : tokens;
             const BlockStats& token_stats = use_expanded ? expanded_stats : stats;
