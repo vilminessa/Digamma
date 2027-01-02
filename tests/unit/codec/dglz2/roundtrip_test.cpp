@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <vector>
 
 #include "dglz2_test_support.hpp"
@@ -49,6 +50,10 @@ TEST(roundtrip_corpora_fast) {
 }
 
 TEST(roundtrip_corpora_max) {
+    if (!dglz2_test::heavy_tests_enabled()) {
+        std::cout << "[ SKIP ] roundtrip_corpora_max: heavy dglz2 test skipped (DIGAMMA_FAST_TESTS=1)\n";
+        return;
+    }
     Config config;
     config.max = true;
     for (const Corpus& corpus : all_corpora()) {
@@ -57,6 +62,10 @@ TEST(roundtrip_corpora_max) {
 }
 
 TEST(roundtrip_optimal_parse) {
+    if (!dglz2_test::heavy_tests_enabled()) {
+        std::cout << "[ SKIP ] roundtrip_optimal_parse: heavy dglz2 test skipped (DIGAMMA_FAST_TESTS=1)\n";
+        return;
+    }
     // ParseMode::kOptimal is a Config opt-in. parse_options_for must turn the
     // cost-aware pass on for it: with CostMode::kAuto the DP only runs when the
     // max preset also searches every REP candidate, and the default preset does
@@ -81,6 +90,10 @@ TEST(roundtrip_optimal_parse) {
 }
 
 TEST(optimal_window_trial_roundtrip_and_not_worse) {
+    if (!dglz2_test::heavy_tests_enabled()) {
+        std::cout << "[ SKIP ] optimal_window_trial_roundtrip_and_not_worse: heavy dglz2 test skipped (DIGAMMA_FAST_TESTS=1)\n";
+        return;
+    }
     using digamma::codec::dglz2::ParseMode;
     const std::vector<std::byte> data = dglz2_test::prose_bytes(60000);
     Config base;
@@ -174,7 +187,10 @@ TEST(roundtrip_corpora_sparse_tables) {
 
 TEST(roundtrip_without_rep_or_contexts) {
     const std::vector<std::byte> data = dglz2_test::mixed_bytes();
-    for (const bool use_max : {false, true}) {
+    const std::vector<bool> max_modes =
+        dglz2_test::heavy_tests_enabled() ? std::vector<bool>{false, true}
+                                           : std::vector<bool>{false};
+    for (const bool use_max : max_modes) {
         for (const bool rep : {false, true}) {
             for (const std::uint8_t ctx : {std::uint8_t{0}, std::uint8_t{1}, std::uint8_t{2},
                                            std::uint8_t{3}}) {
@@ -191,7 +207,10 @@ TEST(roundtrip_without_rep_or_contexts) {
 
 TEST(roundtrip_single_segment_mode) {
     const std::vector<std::byte> data = text_bytes(70000);
-    for (const bool use_max : {false, true}) {
+    const std::vector<bool> max_modes =
+        dglz2_test::heavy_tests_enabled() ? std::vector<bool>{false, true}
+                                           : std::vector<bool>{false};
+    for (const bool use_max : max_modes) {
         for (const bool adaptive : {false, true}) {
             Config config;
             config.max = use_max;
@@ -205,7 +224,10 @@ TEST(roundtrip_single_segment_mode) {
 TEST(roundtrip_multi_segment) {
     const std::vector<std::byte> data = dglz2_test::mixed_bytes();
     REQUIRE(data.size() > 3 * 64 * 1024);
-    for (const bool use_max : {false, true}) {
+    const std::vector<bool> max_modes =
+        dglz2_test::heavy_tests_enabled() ? std::vector<bool>{false, true}
+                                           : std::vector<bool>{false};
+    for (const bool use_max : max_modes) {
         Config config;
         config.max = use_max;
         config.segment_shift = 16;
@@ -223,7 +245,10 @@ TEST(roundtrip_lanes) {
 }
 
 TEST(compress_is_deterministic) {
-    for (const bool use_max : {false, true}) {
+    const std::vector<bool> max_modes =
+        dglz2_test::heavy_tests_enabled() ? std::vector<bool>{false, true}
+                                           : std::vector<bool>{false};
+    for (const bool use_max : max_modes) {
         Config config;
         config.max = use_max;
         for (const std::vector<std::byte>& data :

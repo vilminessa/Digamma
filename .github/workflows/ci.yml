@@ -5,7 +5,13 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      run_debug:
+        description: 'Run optional Debug profile (slower; dglz2 heavy cases skipped)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,6 +58,26 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows-msvc-debug:
+    name: windows-msvc (debug, opt-in)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_debug
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Ninja
+        run: choco install ninja --no-progress -y
+      - name: Configure
+        run: cmake --preset msvc-debug
+      - name: Build
+        run: cmake --build --preset msvc-debug
+      - name: Test (fast profile; heavy dglz2 max/optimal cases skipped)
+        env:
+          DIGAMMA_FAST_TESTS: "1"
+        run: ctest --preset msvc-debug --output-on-failure
+
   linux-gcc:
     name: linux-gcc (release, cpu-only)
     runs-on: ubuntu-latest
@@ -66,5 +92,3 @@ jobs:
         run: cmake --build build/linux-release
       - name: Test
         run: ctest --test-dir build/linux-release --output-on-failure
-
-

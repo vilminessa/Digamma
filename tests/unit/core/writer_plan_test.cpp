@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -56,17 +57,36 @@ private:
     std::filesystem::path path_;
 };
 
-std::size_t snapshot_directory_count() {
-    std::size_t count = 0;
+std::vector<std::filesystem::path> snapshot_directory_names() {
+    std::vector<std::filesystem::path> names;
     const std::filesystem::path temp = std::filesystem::temp_directory_path();
     const auto prefix = std::filesystem::path("digamma-source-snapshot-").native();
     for (const std::filesystem::directory_entry& entry :
          std::filesystem::directory_iterator(temp)) {
         if (entry.is_directory() && entry.path().filename().native().starts_with(prefix)) {
-            ++count;
+            names.push_back(entry.path().filename());
         }
     }
-    return count;
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// Strict "no leak of our own snapshot dirs": every snapshot directory present
+// after the operation must have existed before it. We compare name sets (not a
+// count) so a leaked dir is detected even if an unrelated process removed some
+// other snapshot dir in the same window. Concurrent creation of unrelated
+// digamma-source-snapshot-* dirs by other processes may still race this check,
+// but these tests run as isolated ctest cases and the window is narrow.
+void require_no_new_snapshot_directories(
+    const std::vector<std::filesystem::path>& before,
+    const std::vector<std::filesystem::path>& after) {
+    for (const auto& name : after) {
+        if (!std::binary_search(before.begin(), before.end(), name)) {
+            digamma::test::fail(__FILE__, __LINE__,
+                                "no leaked snapshot directory",
+                                name.string());
+        }
+    }
 }
 
 #ifdef _WIN32
@@ -267,14 +287,12 @@ TEST(source_snapshot_spool_is_private) {
 
 TEST(source_snapshot_cleans_up_on_failure_and_cancellation) {
     TempDir temp;
-    const std::size_t before = snapshot_directory_count();
+    const auto before = snapshot_directory_names();
 
     const auto missing = snapshot_source_file(temp.path() / "missing.bin");
     REQUIRE(!missing.ok());
     REQUIRE_EQ(missing.error(), CoreError::kIoError);
-    // Other processes may create/delete unrelated snapshot dirs in the shared
-    // temp root; this operation must not leak its own.
-    REQUIRE(snapshot_directory_count() <= before);
+    require_no_new_snapshot_directories(before, snapshot_directory_names());
 
     const std::filesystem::path source = temp.path() / "source.bin";
     {
@@ -285,9 +303,7 @@ TEST(source_snapshot_cleans_up_on_failure_and_cancellation) {
     const auto cancelled = snapshot_source_file(source, &cancel);
     REQUIRE(!cancelled.ok());
     REQUIRE_EQ(cancelled.error(), CoreError::kInterrupted);
-    // Other processes may create/delete unrelated snapshot dirs in the shared
-    // temp root; this operation must not leak its own.
-    REQUIRE(snapshot_directory_count() <= before);
+    require_no_new_snapshot_directories(before, snapshot_directory_names());
 }
 
 TEST(png_planning_cancellation_aborts_and_snapshot_raii_removes_spool) {
@@ -299,7 +315,7 @@ TEST(png_planning_cancellation_aborts_and_snapshot_raii_removes_spool) {
         REQUIRE(static_cast<bool>(output));
     }
 
-    const std::size_t before = snapshot_directory_count();
+    const auto before = snapshot_directory_names();
     std::filesystem::path spool;
     {
         auto snapshot_result = snapshot_source_file(source);
@@ -314,9 +330,7 @@ TEST(png_planning_cancellation_aborts_and_snapshot_raii_removes_spool) {
         REQUIRE(std::filesystem::exists(spool));
     }
     REQUIRE(!std::filesystem::exists(spool));
-    // Other processes may create/delete unrelated snapshot dirs in the shared
-    // temp root; this operation must not leak its own.
-    REQUIRE(snapshot_directory_count() <= before);
+    require_no_new_snapshot_directories(before, snapshot_directory_names());
 }
 
 TEST(png_planned_range_cancellation_does_not_commit_partial_block_or_extent) {
@@ -329,7 +343,7 @@ TEST(png_planned_range_cancellation_does_not_commit_partial_block_or_extent) {
         REQUIRE(static_cast<bool>(output));
     }
 
-    const std::size_t before = snapshot_directory_count();
+    const auto before = snapshot_directory_names();
     std::filesystem::path spool;
     {
         auto snapshot_result = snapshot_source_file(source);
@@ -373,9 +387,7 @@ TEST(png_planned_range_cancellation_does_not_commit_partial_block_or_extent) {
         REQUIRE(std::filesystem::exists(spool));
     }
     REQUIRE(!std::filesystem::exists(spool));
-    // Other processes may create/delete unrelated snapshot dirs in the shared
-    // temp root; this operation must not leak its own.
-    REQUIRE(snapshot_directory_count() <= before);
+    require_no_new_snapshot_directories(before, snapshot_directory_names());
 }
 
 TEST(source_snapshot_enforces_a_bounded_size) {
@@ -389,13 +401,11 @@ TEST(source_snapshot_enforces_a_bounded_size) {
         REQUIRE(static_cast<bool>(output));
     }
 
-    const std::size_t before = snapshot_directory_count();
+    const auto before = snapshot_directory_names();
     const auto result = snapshot_source_file(source, nullptr, 4);
     REQUIRE(!result.ok());
     REQUIRE_EQ(result.error(), CoreError::kTooLarge);
-    // Other processes may create/delete unrelated snapshot dirs in the shared
-    // temp root; this operation must not leak its own.
-    REQUIRE(snapshot_directory_count() <= before);
+    require_no_new_snapshot_directories(before, snapshot_directory_names());
 }
 
 TEST(source_snapshot_rejects_symlinks_and_non_regular_files) {

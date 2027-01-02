@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
@@ -30,6 +31,23 @@ using digamma::codec::dglz2::kStreamCount;
 using digamma::codec::dglz2::params_of;
 using digamma::codec::dglz2::Result;
 using digamma::codec::dglz2::Status;
+
+// Heavy dglz2 cases (max/optimal over full corpora) are expensive in Debug.
+// Default: enabled, so normal local/CI runs keep full coverage. Set
+// DIGAMMA_FAST_TESTS=1 to skip them (used by the CI fast profile).
+inline bool heavy_tests_enabled() {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    const bool fast = _dupenv_s(&value, &length, "DIGAMMA_FAST_TESTS") == 0 && value != nullptr &&
+                      value[0] == '1' && value[1] == '\0';
+    std::free(value);
+    return !fast;
+#else
+    const char* value = std::getenv("DIGAMMA_FAST_TESTS");
+    return !(value != nullptr && value[0] == '1' && value[1] == '\0');
+#endif
+}
 
 // Lower-case hex, for byte-exact golden comparisons (a failing REQUIRE_EQ
 // then prints the whole payload).
