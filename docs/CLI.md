@@ -321,12 +321,18 @@ overwrite existing files? [y]es/[n]o/[a]ll/[s]kip/[r]ename:
 |------|-----------|
 | `auto` | `bar` when stderr is a terminal, `none` otherwise (default) |
 | `bar` | a progress bar on stderr; downgraded to `none` when stderr is not a terminal |
-| `plain` | one line per progress event on stderr |
+| `plain` | one human-readable line per progress event on stderr (stage, counters, percent, bytes) |
 | `none` | no progress (`-bd`) |
 | `json` | NDJSON `dgm.progress/1` events on stderr (§9.7) |
 
 TTY detection is `is_tty(fd)` around `_isatty`/`isatty`; the CLI checks stderr
 (fd 2). Progress never goes to stdout.
+
+In `bar` and `plain` modes the CLI also prints short stage markers on stderr
+(for example `scanning inputs...`, `opening archive...`) so long operations do
+not look hung before the first progress event. In `json` mode no extra text
+stage markers are added: only the existing `dgm.progress/1` events and
+ordinary diagnostics are emitted.
 
 In `json` mode stderr is not pure NDJSON: ordinary human-readable lines
 (warnings, the final summary such as `Checked 1 block`, `dgm: extracted ...`)

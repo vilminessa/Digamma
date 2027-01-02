@@ -151,14 +151,15 @@ of the first unreleased version.
   `--codec=dglz` (or `AddOptions::codec = 0x10`) still selects DGLZ v1,
   `--codec=media` (`0x12`) remains an explicit opt-in, and `--codec=store` /
   `-mx=0` still write STORE blocks.
-- DGLZ2 compression defaults: `max` + `ParseMode::kAuto` selects the windowed
-  optimal DP by default (`optimal_window = 65536`); `fast` stays on the greedy
-  (length-based) walk. An explicit `ParseMode` is respected. `lit_ctx_bits`
+- DGLZ2 compression defaults: `max` (and `ultra_match`) + `ParseMode::kAuto`
+  selects the windowed optimal DP by default (`optimal_window = 65536`); `fast`
+  stays on the greedy (length-based) walk. An explicit `ParseMode` is respected
+  (`kGreedy` forces the greedy walk; `kOptimal` forces optimal DP). `lit_ctx_bits`
   defaults to 7 (order-1), so the default `Config` writes a v3 parameter block
   (`sparse_tables` is also enabled by default). The current decoder reads v2
   and v3; an older v2-only decoder will not read archives written with the
-  default v3 parameters. v2 remains available explicitly (`lit_ctx_bits <= 3`
-  and `sparse_tables = false`). Measured effect (Release, one block):
+  default v3 parameters. A v2-safe payload/params layout remains available
+  explicitly (`lit_ctx_bits <= 3` and `sparse_tables = false`). Measured effect (Release, one block):
   `prose_4m` 39987 -> 13631 B, `prose_1m` 7069 -> 3636 B, `prose_256k` 4030
   -> 2066 B; `json`/`mixed`/`random`/`rep` unchanged. Cost: higher encode
   time (decode unchanged).

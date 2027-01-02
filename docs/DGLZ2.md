@@ -362,9 +362,10 @@ rANS: символ `i` обрабатывается дорожкой `i mod lane
 | max    | 2    | rep0..rep3    | 7                 | 0             | optimal DP (`ParseMode::kAuto`) |
 | ultra (opt-in, `Config::ultra_match`) | 3 | rep0..rep3 | 7 | 0 | optimal DP (`ParseMode::kAuto`) |
 
-- `ParseMode::kAuto` (дефолт): для `max` выбирается оконный optimal DP; для
-  `fast` остаётся жадный проход. Явный `ParseMode` (`kGreedy`/`kOptimal`)
-  уважается.
+- `ParseMode::kAuto` (дефолт): для `max` и `ultra_match` выбирается оконный
+  optimal DP; для `fast` остаётся жадный проход. Явный `ParseMode`
+  (`kGreedy`/`kOptimal`) уважается (`kGreedy` принудительно включает жадный
+  проход, `kOptimal` — optimal DP).
 - `Config::optimal_window` по умолчанию `65536` позиций (окно DP; значение
   ограничивается `[64, 65536]`).
 - `Config::optimal_window_trial` (opt-in, по умолчанию `false`, encoder-only):
@@ -548,10 +549,11 @@ master-парсер; в текущем дереве они не воспроиз
 - **SLOT** и `dist_mode != 0` — поток 7 зарезервирован; параметры с
   `dist_mode != 0` отвергаются как `kUnsupported`.
 - **Optimal parse**: оконный DP (`parse_optimal`) реализован и по умолчанию
-  выбирается для `max` при `ParseMode::kAuto` (`Config::parse_mode = kAuto`,
-  `Config::optimal_window = 65536`; `ParseOptions::optimal_window` по умолчанию
-  4096, но продакшен-конфиг задаёт 65536). `fast` остаётся на жадном проходе.
-  Явный `ParseMode` (`kGreedy`/`kOptimal`) переопределяет выбор. Цена optimal DP
-  — время кодирования (декод не меняется).
+  выбирается для `max` и `ultra_match` при `ParseMode::kAuto`
+  (`Config::parse_mode = kAuto`, `Config::optimal_window = 65536`;
+  `ParseOptions::optimal_window` по умолчанию 4096, но продакшен-конфиг задаёт
+  65536). `fast` при `kAuto` остаётся на жадном проходе. Явный `ParseMode`
+  (`kGreedy`/`kOptimal`) переопределяет выбор. Цена optimal DP — время
+  кодирования (декод не меняется).
 - **Двухфазный LIT и словарь между блоками** — не реализуются (приоритет
   GPU-декода).

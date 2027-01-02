@@ -54,10 +54,11 @@ struct Config {
     bool rep = true;
     std::uint8_t lit_ctx_bits = 7;
     bool adaptive = true;
-    // Parser selection (opt-in): kAuto keeps the greedy priced walk of the max
-    // preset, kOptimal runs the windowed optimal DP with `optimal_window`
-    // positions of look-ahead, kGreedy forces the walk. Informational in the
-    // parameter block: CodecParams::parse_mode stays 0/1 for fast/max.
+    // Parser selection: kAuto selects the windowed optimal DP for the max and
+    // ultra_match presets and the greedy walk for fast; kOptimal forces the
+    // windowed optimal DP (`optimal_window` positions of look-ahead); kGreedy
+    // forces the greedy walk. Informational in the parameter block:
+    // CodecParams::parse_mode stays 0/1 for fast/max.
     ParseMode parse_mode = ParseMode::kAuto;
     std::uint32_t optimal_window = 65536;
     // Encoder-only opt-in: when optimal parse is active, try several
