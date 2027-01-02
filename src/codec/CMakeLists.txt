@@ -11,6 +11,7 @@ add_subdirectory(lz)
 add_subdirectory(rans)
 add_subdirectory(dglz)
 add_subdirectory(dglz2)
+add_subdirectory(dglz3)
 add_subdirectory(media)
 add_subdirectory(stream)
 
@@ -22,6 +23,7 @@ add_library(digamma_codec STATIC
     $<TARGET_OBJECTS:digamma_codec_rans>
     $<TARGET_OBJECTS:digamma_codec_dglz>
     $<TARGET_OBJECTS:digamma_codec_dglz2>
+    $<TARGET_OBJECTS:digamma_codec_dglz3>
     $<TARGET_OBJECTS:digamma_codec_media>
     $<TARGET_OBJECTS:digamma_codec_stream>)
 # GNUInstallDirs is only included when Digamma installs (or is top-level), so
@@ -51,6 +53,7 @@ foreach(codec_object_target
         digamma_codec_rans
         digamma_codec_dglz
         digamma_codec_dglz2
+        digamma_codec_dglz3
         digamma_codec_media
         digamma_codec_stream)
     target_compile_features(${codec_object_target} PRIVATE cxx_std_20)

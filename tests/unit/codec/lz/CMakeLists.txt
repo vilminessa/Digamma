@@ -3,6 +3,7 @@
 # (digamma/codec/detail/lz/varint.hpp), so no other Digamma module is linked.
 add_executable(digamma_lz_test
     copy_match_test.cpp
+    dist_slot_test.cpp
     lz_roundtrip_test.cpp
     lz_validation_test.cpp
     lz_vectors_test.cpp)
